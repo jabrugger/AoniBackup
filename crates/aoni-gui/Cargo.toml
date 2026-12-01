@@ -1,0 +1,25 @@
+[package]
+name = "aoni-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "aoni-gui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+aoni-core = { path = "../aoni-core" }
+eframe.workspace = true
+image.workspace = true
+jiff.workspace = true
+rfd.workspace = true
+serde_json.workspace = true
+tray-icon.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg.workspace = true

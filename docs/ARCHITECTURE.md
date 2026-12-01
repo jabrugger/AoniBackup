@@ -29,7 +29,7 @@
 | **Estado, tareas y logs** | **SQLite** (modo WAL) | Dominio Público | Transaccional, archivo único, resistente a cortes de energía. |
 | **Archivos abiertos (Windows)** | **VSS** vía crate `windows` | MIT / Apache-2.0 | Captura consistente de archivos en uso (`AppData`, `Mailboxes`, bases de datos). |
 | **Backends remotos (Fase 3)** | **`opendal`** (+ `rclone` opcional) | Apache-2.0 / MIT | S3, Backblaze B2, Cloudflare R2, SFTP, WebDAV, pCloud, Google Drive, OneDrive. |
-| **Interfaz gráfica (Desktop)** | **Tauri v2** + TypeScript + React | MIT / Apache-2.0 | Binario liviano (~10–15 MB), usa WebView2 nativo de Windows, bandeja del sistema integrada. |
+| **Interfaz gráfica (Desktop)** | **Rust nativo (`eframe` / `egui`) + `rfd` + `tray-icon`** | MIT / Apache-2.0 | Arranque instantáneo (~40 ms), ~15–25 MB RAM, sin WebView2/Node/Electron, lista virtualizada a 120 FPS y acceso directo en memoria a `aoni-core`. |
 
 ---
 

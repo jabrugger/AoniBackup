@@ -5,9 +5,9 @@ use anyhow::{Context, Result};
 use rustic_backend::BackendOptions;
 use rustic_core::repofile::{NodeType, SnapshotFile, SnapshotId};
 use rustic_core::{
-    BackupOptions, CheckOptions, ConfigOptions, Credentials, KeyOptions, LocalDestination,
-    LsOptions, PathList, PruneOptions, Repository, RepositoryOptions, RestoreOptions,
-    SnapshotOptions,
+    BackupOptions, CheckOptions, ConfigOptions, Credentials, IndexedFullStatus, KeyOptions,
+    LocalDestination, LsOptions, PathList, PruneOptions, Repository, RepositoryOptions,
+    RestoreOptions, SnapshotOptions,
 };
 use serde::Serialize;
 
@@ -136,6 +136,19 @@ impl AoniEngine {
             .context("failed to initialize repository")?;
 
         Ok(())
+    }
+
+    /// Open and index the repository once, returning a reusable in-memory handle for
+    /// instant (~1-10 ms) snapshot browsing, in-memory previews, and single-file opens.
+    pub fn open_cached(&self) -> Result<OpenedRepo> {
+        let backends = self.backends()?;
+        let repo_opts = self.repo_options();
+        let repo = Repository::new(&repo_opts, &backends)?
+            .open(&self.credentials())
+            .context("failed to open repository")?
+            .to_indexed()
+            .context("failed to load repository index")?;
+        Ok(OpenedRepo { repo })
     }
 
     /// Run a deduplicated backup of one or more paths into the repository.
@@ -470,6 +483,166 @@ impl AoniEngine {
         let restore_opts = RestoreOptions::default();
         let plan = repo.prepare_restore(&restore_opts, ls.clone(), &dest, false)?;
         repo.restore(plan, &restore_opts, ls, &dest)?;
+
+        Ok(RestoreReport {
+            duration_ms: start.elapsed().as_millis(),
+            destination: destination.to_string_lossy().to_string(),
+        })
+    }
+}
+
+/// An already-opened, indexed repository kept in memory for instant browsing and previews
+/// without paying `scrypt` key derivation or index reload on every UI click.
+pub struct OpenedRepo {
+    repo: Repository<IndexedFullStatus>,
+}
+
+impl OpenedRepo {
+    pub fn list_snapshots(&self) -> Result<Vec<SnapshotSummary>> {
+        let mut snaps = self
+            .repo
+            .get_all_snapshots()
+            .context("failed to load snapshots")?;
+        snaps.sort_by(|a, b| b.time.cmp(&a.time));
+
+        Ok(snaps
+            .into_iter()
+            .map(|s| {
+                let id_str = s.id.to_string();
+                let short_id = id_str.chars().take(8).collect();
+                SnapshotSummary {
+                    id: id_str,
+                    short_id,
+                    tree_id: s.tree.to_string(),
+                    time: s.time.to_string(),
+                    hostname: s.hostname,
+                    paths: s.paths.iter().map(|p| p.to_string()).collect(),
+                    tags: s.tags.iter().map(|t| t.to_string()).collect(),
+                    total_files: s.summary.as_ref().map(|m| m.total_files_processed),
+                    total_bytes: s.summary.as_ref().map(|m| m.total_bytes_processed),
+                }
+            })
+            .collect())
+    }
+
+    pub fn list_files(
+        &self,
+        snapshot_id: &str,
+        subpath: Option<&str>,
+        recursive: bool,
+    ) -> Result<Vec<FileEntry>> {
+        let spec = match subpath {
+            Some(p) if !p.is_empty() => format!("{snapshot_id}:{p}"),
+            _ => snapshot_id.to_string(),
+        };
+        let node = self
+            .repo
+            .node_from_snapshot_path(&spec, |_| true)
+            .with_context(|| format!("failed to locate '{spec}'"))?;
+
+        let mut ls_opts = LsOptions::default();
+        ls_opts.recursive = recursive;
+
+        let mut entries = Vec::new();
+        for item in self.repo.ls(&node, &ls_opts)? {
+            let (path, n) = item?;
+            entries.push(FileEntry {
+                path: path.to_string_lossy().to_string(),
+                is_dir: matches!(n.node_type, NodeType::Dir),
+                size: n.meta.size,
+                mtime: n.meta.mtime.map(|t| t.to_string()),
+            });
+        }
+        Ok(entries)
+    }
+
+    pub fn read_file_bytes(
+        &self,
+        snapshot_id: &str,
+        file_path: &str,
+        offset: usize,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, u64, Duration)> {
+        let start = Instant::now();
+        let spec = format!("{snapshot_id}:{file_path}");
+        let node = self
+            .repo
+            .node_from_snapshot_path(&spec, |_| true)
+            .with_context(|| format!("failed to locate file '{spec}'"))?;
+
+        let total_size = node.meta.size;
+        let open_file = self.repo.open_file(&node)?;
+        let bytes = self.repo.read_file_at(&open_file, offset, max_bytes)?;
+        Ok((bytes.to_vec(), total_size, start.elapsed()))
+    }
+
+    pub fn extract_file_ephemeral(
+        &self,
+        snapshot_id: &str,
+        file_path: &str,
+    ) -> Result<(PathBuf, u64, Duration)> {
+        let start = Instant::now();
+        let spec = format!("{snapshot_id}:{file_path}");
+        let node = self
+            .repo
+            .node_from_snapshot_path(&spec, |_| true)
+            .with_context(|| format!("failed to locate file '{spec}'"))?;
+
+        let file_name = Path::new(file_path)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "aoni-preview.bin".to_string());
+
+        let temp_dir = std::env::temp_dir()
+            .join("AoniBackup-Open")
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&temp_dir)?;
+        let out_path = temp_dir.join(file_name);
+
+        {
+            let mut file = std::fs::File::create(&out_path)?;
+            self.repo.dump(&node, &mut file)?;
+        }
+
+        if let Ok(meta) = std::fs::metadata(&out_path) {
+            let mut perms = meta.permissions();
+            perms.set_readonly(true);
+            let _ = std::fs::set_permissions(&out_path, perms);
+        }
+
+        Ok((out_path, node.meta.size, start.elapsed()))
+    }
+
+    pub fn restore(
+        &self,
+        snapshot_id: &str,
+        subpath: Option<&str>,
+        destination: &Path,
+    ) -> Result<RestoreReport> {
+        let start = Instant::now();
+        let spec = match subpath {
+            Some(p) if !p.is_empty() => format!("{snapshot_id}:{p}"),
+            _ => snapshot_id.to_string(),
+        };
+        let node = self
+            .repo
+            .node_from_snapshot_path(&spec, |_| true)
+            .with_context(|| format!("failed to locate '{spec}'"))?;
+
+        let ls_opts = LsOptions::default();
+        let ls = self.repo.ls(&node, &ls_opts)?;
+
+        let dest = LocalDestination::new(
+            destination
+                .to_str()
+                .context("destination path is not valid UTF-8")?,
+            true,
+            !node.is_dir(),
+        )?;
+
+        let restore_opts = RestoreOptions::default();
+        let plan = self.repo.prepare_restore(&restore_opts, ls.clone(), &dest, false)?;
+        self.repo.restore(plan, &restore_opts, ls, &dest)?;
 
         Ok(RestoreReport {
             duration_ms: start.elapsed().as_millis(),

@@ -97,6 +97,9 @@ pub fn run_task(
         .get_task(task_id_or_name)?
         .ok_or_else(|| anyhow!("task '{task_id_or_name}' not found"))?;
 
+    // Keep the PC awake for the whole run (released automatically on return).
+    let _keep_awake = crate::power::KeepAwake::new();
+
     let run_id = Uuid::new_v4().to_string();
     let started_at = Timestamp::now().to_string();
 
