@@ -3,12 +3,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rustic_backend::BackendOptions;
-use rustic_core::repofile::{NodeType, SnapshotFile};
+use rustic_core::repofile::{NodeType, SnapshotFile, SnapshotId};
 use rustic_core::{
-    BackupOptions, ConfigOptions, Credentials, KeyOptions, LocalDestination, LsOptions, PathList,
-    Repository, RepositoryOptions, RestoreOptions, SnapshotOptions,
+    BackupOptions, CheckOptions, ConfigOptions, Credentials, KeyOptions, LocalDestination,
+    LsOptions, PathList, PruneOptions, Repository, RepositoryOptions, RestoreOptions,
+    SnapshotOptions,
 };
 use serde::Serialize;
+
+use crate::retention::RetentionCandidate;
 
 /// Summary of a completed backup run.
 #[derive(Debug, Clone, Serialize)]
@@ -54,6 +57,15 @@ pub struct FileEntry {
 pub struct RestoreReport {
     pub duration_ms: u128,
     pub destination: String,
+}
+
+/// Summary of a repository integrity check.
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckReport {
+    pub ok: bool,
+    pub duration_ms: u128,
+    pub read_data: bool,
+    pub details: String,
 }
 
 /// Core wrapper around `rustic_core` for AoniBackup repositories.
@@ -117,7 +129,6 @@ impl AoniEngine {
         let repo_opts = self.repo_options();
         let key_opts = KeyOptions::default();
         let mut config_opts = ConfigOptions::default();
-        // Enable zstd compression (default level 3 offers great speed/ratio balance).
         config_opts.set_compression = Some(compression_level.unwrap_or(3));
 
         Repository::new(&repo_opts, &backends)?
@@ -222,6 +233,94 @@ impl AoniEngine {
             .collect())
     }
 
+    /// Collect snapshots tagged with `required_tag` as retention candidates.
+    pub fn list_retention_candidates(&self, required_tag: &str) -> Result<Vec<RetentionCandidate>> {
+        let backends = self.backends()?;
+        let repo_opts = self.repo_options();
+
+        let repo = Repository::new(&repo_opts, &backends)?
+            .open(&self.credentials())
+            .context("failed to open repository")?;
+
+        let snaps = repo.get_all_snapshots()?;
+        let mut out = Vec::new();
+        for s in snaps {
+            let has_tag = s.tags.iter().any(|t| t == required_tag);
+            if !has_tag {
+                continue;
+            }
+            let is_partial = s.tags.iter().any(|t| t == "partial");
+            let is_parked = s.tags.iter().any(|t| t == "parked");
+            let year_month = format!("{:04}-{:02}", s.time.year(), s.time.month());
+            out.push(RetentionCandidate {
+                id: s.id.to_string(),
+                tree_id: s.tree.to_string(),
+                timestamp: s.time.timestamp(),
+                year_month,
+                is_partial,
+                is_parked,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Delete the given snapshot IDs and run lock-free prune to reclaim unreferenced packs.
+    pub fn delete_snapshots_and_prune(&self, snapshot_ids: &[String]) -> Result<usize> {
+        if snapshot_ids.is_empty() {
+            return Ok(0);
+        }
+        let backends = self.backends()?;
+        let repo_opts = self.repo_options();
+
+        let repo = Repository::new(&repo_opts, &backends)?
+            .open(&self.credentials())
+            .context("failed to open repository")?;
+
+        let mut parsed_ids: Vec<SnapshotId> = Vec::with_capacity(snapshot_ids.len());
+        for raw in snapshot_ids {
+            let id: SnapshotId = raw
+                .parse()
+                .with_context(|| format!("invalid snapshot id '{raw}'"))?;
+            parsed_ids.push(id);
+        }
+
+        let deleted_count = parsed_ids.len();
+        repo.delete_snapshots(&parsed_ids)
+            .context("failed to delete expired snapshots")?;
+
+        let prune_opts = PruneOptions::default();
+        let plan = repo
+            .prune_plan(&prune_opts)
+            .context("failed to compute prune plan")?;
+        repo.prune(&prune_opts, plan)
+            .context("failed to execute repository prune")?;
+
+        Ok(deleted_count)
+    }
+
+    /// Verify repository structure, index consistency, and optionally read all data blobs.
+    pub fn check(&self, read_data: bool) -> Result<CheckReport> {
+        let start = Instant::now();
+        let backends = self.backends()?;
+        let repo_opts = self.repo_options();
+
+        let repo = Repository::new(&repo_opts, &backends)?
+            .open(&self.credentials())
+            .context("failed to open repository")?;
+
+        let mut opts = CheckOptions::default();
+        opts.read_data = read_data;
+        let results = repo.check(opts).context("repository check failed")?;
+        let ok = results.is_ok().is_ok();
+
+        Ok(CheckReport {
+            ok,
+            duration_ms: start.elapsed().as_millis(),
+            read_data,
+            details: format!("{results:?}"),
+        })
+    }
+
     /// List entries inside a snapshot (optionally scoped to a subpath).
     pub fn list_files(
         &self,
@@ -286,6 +385,52 @@ impl AoniEngine {
         let bytes = repo.read_file_at(&open_file, offset, max_bytes)?;
 
         Ok((bytes.to_vec(), total_size, start.elapsed()))
+    }
+
+    /// Extract a single file into a protected read-only temporary path for instant opening
+    /// with its associated desktop application without extracting the whole backup.
+    pub fn extract_file_ephemeral(
+        &self,
+        snapshot_id: &str,
+        file_path: &str,
+    ) -> Result<(PathBuf, u64, Duration)> {
+        let start = Instant::now();
+        let backends = self.backends()?;
+        let repo_opts = self.repo_options();
+
+        let repo = Repository::new(&repo_opts, &backends)?
+            .open(&self.credentials())?
+            .to_indexed()?;
+
+        let spec = format!("{snapshot_id}:{file_path}");
+        let node = repo
+            .node_from_snapshot_path(&spec, |_| true)
+            .with_context(|| format!("failed to locate file '{spec}'"))?;
+
+        let file_name = Path::new(file_path)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "aoni-preview.bin".to_string());
+
+        let temp_dir = std::env::temp_dir()
+            .join("AoniBackup-Open")
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&temp_dir)?;
+        let out_path = temp_dir.join(file_name);
+
+        {
+            let mut file = std::fs::File::create(&out_path)?;
+            repo.dump(&node, &mut file)?;
+        }
+
+        // Mark read-only so users don't accidentally edit an ephemeral preview thinking it persists.
+        if let Ok(meta) = std::fs::metadata(&out_path) {
+            let mut perms = meta.permissions();
+            perms.set_readonly(true);
+            let _ = std::fs::set_permissions(&out_path, perms);
+        }
+
+        Ok((out_path, node.meta.size, start.elapsed()))
     }
 
     /// Restore a snapshot (or subpath) to a new destination directory.

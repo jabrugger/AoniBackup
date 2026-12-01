@@ -14,6 +14,8 @@ path = "src/main.rs"
 anyhow.workspace = true
 aoni-core = { path = "../aoni-core" }
 clap.workspace = true
+jiff.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
