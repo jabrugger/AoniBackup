@@ -163,12 +163,9 @@ Tres niveles complementarios dentro del Explorador de Snapshots:
 
 ---
 
-## 6. Decisiones Abiertas antes de Arrancar Fase 0
+## 6. Decisiones de Arquitectura Confirmadas
 
-1. **Granularidad de repositorios en cada destino:**
-   - **Opción A (Recomendada): Un repositorio por destino** (ej. `\\nas\backups\AoniBackup` y `P:\Cloud\AoniBackup`), separando las tareas con tags/rutas. *Ventaja:* deduplica incluso **entre tareas distintas** (ej. si un archivo existe en `Documentos` y en `Proyectos`, se guarda una sola vez).
-   - **Opción B: Un repositorio por tarea en cada destino.** *Ventaja:* aislamiento total si querés borrar o mover una sola tarea a mano.
-2. **Cifrado de repositorios:**
-   - **Recomendado:** siempre cifrado (estándar nativo de `rustic_core`), pero **invisible en el uso diario** guardando la clave en *Windows Credential Manager* + generando una **Recovery Key** imprimible/guardable al crear el repositorio.
-3. **Framework de UI para Tauri:**
-   - **React + TypeScript** (recomendado: ecosistema enorme, componentes de árbol virtualizado muy maduros) vs **Svelte + TypeScript**.
+1. **Granularidad de repositorios:** **Un repositorio unificado por destino** (ej. `\\nas\backups\AoniBackup`, `P:\Cloud\AoniBackup`, `E:\Backups\AoniBackup`), separando las tareas por tags y rutas. Esto permite deduplicación global incluso entre tareas distintas.
+2. **Cifrado de repositorios:** **Siempre activo y transparente** (estándar nativo de `rustic_core`), con la clave almacenada en *Windows Credential Manager* para el uso diario y generación de una **Recovery Key** exportable al crear cada repositorio.
+3. **Frontend de Tauri v2:** **React + TypeScript**.
+4. **Repositorio GitHub:** `jabrugger/AoniBackup` (inicialmente **privado**, con licencia **MIT** preparada para abrirlo al público cuando corresponda).
