@@ -1,0 +1,38 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Tauri UI
+node_modules/
+dist/
+.vite/
+*.local
+
+# SQLite / local runtime data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Logs & temp
+*.log
+/tmp/
+/scratch/
+
+# OS & IDEs
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+
+# Secrets / credentials (never commit)
+.env
+.env.*
+*.key
+*.pem
+*recovery*.txt
