@@ -74,8 +74,8 @@ export function App() {
       subtitle: "Navegá versiones, previsualizá en memoria y abrí archivos sin extraer el backup",
     },
     repositories: {
-      title: "Repositorios Destino",
-      subtitle: "Discos locales, carpetas de red SMB y unidades cloud con claves en Windows Vault",
+      title: "Destinos de Almacenamiento",
+      subtitle: "Discos locales/USB, carpetas compartidas en red (SMB) y almacenamiento en la nube",
     },
     runs: {
       title: "Historial y Logs",
@@ -112,7 +112,7 @@ export function App() {
           className={`nav-btn ${tab === "repositories" ? "active" : ""}`}
           onClick={() => setTab("repositories")}
         >
-          <HardDrive size={16} /> Repositorios
+          <HardDrive size={16} /> Destinos
         </button>
         <button
           className={`nav-btn ${tab === "runs" ? "active" : ""}`}
@@ -149,7 +149,11 @@ export function App() {
             />
           )}
           {tab === "explorer" && (
-            <ExplorerView repositories={repositories} onNotify={notify} />
+            <ExplorerView
+              repositories={repositories}
+              onRefresh={refreshAll}
+              onNotify={notify}
+            />
           )}
           {tab === "repositories" && (
             <RepositoriesView

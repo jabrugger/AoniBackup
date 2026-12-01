@@ -6,6 +6,7 @@ import {
   File,
   Folder,
   Loader2,
+  Plus,
   RefreshCw,
   Search,
 } from "lucide-react";
@@ -19,13 +20,16 @@ import {
   type RepositoryConfig,
   type SnapshotSummary,
 } from "../types";
+import { AddRepositoryModal } from "./AddRepositoryModal";
 
 interface Props {
   repositories: RepositoryConfig[];
+  onRefresh: () => Promise<void>;
   onNotify: (msg: string, kind?: "ok" | "error") => void;
 }
 
-export function ExplorerView({ repositories, onNotify }: Props) {
+export function ExplorerView({ repositories, onRefresh, onNotify }: Props) {
+  const [addRepoOpen, setAddRepoOpen] = useState(false);
   const [selectedRepoId, setSelectedRepoId] = useState<string>(repositories[0]?.id ?? "");
   const [snapshots, setSnapshots] = useState<SnapshotSummary[]>([]);
   const [loadingSnaps, setLoadingSnaps] = useState(false);
@@ -152,11 +156,32 @@ export function ExplorerView({ repositories, onNotify }: Props) {
 
   if (repositories.length === 0) {
     return (
-      <div className="empty-state">
-        <Folder size={36} />
-        <h3>Sin repositorios configurados</h3>
-        <p>Agregá un destino en <strong>Repositorios</strong> y ejecutá al menos un backup.</p>
-      </div>
+      <>
+        <div className="empty-state">
+          <Folder size={36} />
+          <h3>Todavía no hay destinos para explorar</h3>
+          <p>
+            Agregá un destino de almacenamiento nuevo o conectá uno existente con su Recovery Key
+            para explorar y restaurar snapshots.
+          </p>
+          <button
+            className="btn btn-primary"
+            style={{ marginTop: 12 }}
+            onClick={() => setAddRepoOpen(true)}
+          >
+            <Plus size={15} /> Agregar o conectar destino
+          </button>
+        </div>
+        <AddRepositoryModal
+          open={addRepoOpen}
+          onClose={() => setAddRepoOpen(false)}
+          onCreated={async (repo) => {
+            await onRefresh();
+            setSelectedRepoId(repo.id);
+          }}
+          onNotify={onNotify}
+        />
+      </>
     );
   }
 

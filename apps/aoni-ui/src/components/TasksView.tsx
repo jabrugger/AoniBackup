@@ -9,7 +9,6 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
-  HardDrive,
 } from "lucide-react";
 import { api } from "../api";
 import {
@@ -20,6 +19,7 @@ import {
   type TaskConfig,
   type TaskRunRecord,
 } from "../types";
+import { AddRepositoryModal } from "./AddRepositoryModal";
 
 interface Props {
   tasks: TaskConfig[];
@@ -42,6 +42,7 @@ export function TasksView({
 }: Props) {
   const [editing, setEditing] = useState<TaskConfig | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
+  const [addRepoOpen, setAddRepoOpen] = useState(false);
 
   // Form state
   const [name, setName] = useState("");
@@ -115,7 +116,9 @@ export function TasksView({
   const handleSave = async () => {
     if (!name.trim()) return onNotify("Ingresá un nombre para la tarea", "error");
     if (sources.length === 0) return onNotify("Agregá al menos una carpeta de origen", "error");
-    if (repoIds.length === 0) return onNotify("Elegí al menos un destino", "error");
+    if (repoIds.length === 0) {
+      return onNotify("Elegí o creá al menos un destino de almacenamiento", "error");
+    }
 
     setSaving(true);
     try {
@@ -156,7 +159,11 @@ export function TasksView({
   };
 
   const handleDelete = async (task: TaskConfig) => {
-    if (!window.confirm(`¿Eliminar la tarea "${task.name}"? Los snapshots ya guardados no se borran.`)) {
+    if (
+      !window.confirm(
+        `¿Eliminar la tarea "${task.name}"? Los snapshots ya guardados no se borran.`,
+      )
+    ) {
       return;
     }
     try {
@@ -176,27 +183,22 @@ export function TasksView({
         <span style={{ color: "var(--muted)", fontSize: 13 }}>
           {tasks.length} tarea(s) configurada(s) · Deduplicación + Zstandard + Cifrado AES-256 activos
         </span>
-        <button
-          className="btn btn-primary"
-          onClick={openNew}
-          disabled={repositories.length === 0}
-          title={repositories.length === 0 ? "Primero agregá al menos un destino en Repositorios" : undefined}
-        >
+        <button className="btn btn-primary" onClick={openNew}>
           <Plus size={15} /> Nueva tarea
         </button>
       </div>
 
-      {repositories.length === 0 ? (
-        <div className="empty-state">
-          <HardDrive size={36} />
-          <h3>Primero configurá un destino</h3>
-          <p>Andá a la pestaña <strong>Repositorios</strong> para agregar tu disco local, red SMB o pCloud.</p>
-        </div>
-      ) : tasks.length === 0 ? (
+      {tasks.length === 0 ? (
         <div className="empty-state">
           <FolderPlus size={36} />
-          <h3>Todavía no hay tareas</h3>
-          <p>Creá tu primera tarea eligiendo qué carpetas respaldar y en qué destinos guardarlas.</p>
+          <h3>Todavía no hay tareas de backup</h3>
+          <p>
+            Creá tu primera tarea ahora mismo: elegí qué carpetas respaldar y dónde guardarlas (podés
+            crear tus destinos dentro del mismo asistente).
+          </p>
+          <button className="btn btn-primary" style={{ marginTop: 12 }} onClick={openNew}>
+            <Plus size={15} /> Crear primera tarea
+          </button>
         </div>
       ) : (
         <div className="card-grid">
@@ -260,7 +262,11 @@ export function TasksView({
                       {isRunning ? <Loader2 size={13} className="spin" /> : <Play size={13} />}
                       Respaldar ahora
                     </button>
-                    <button className="btn btn-sm" onClick={() => openEdit(task)} disabled={isRunning}>
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => openEdit(task)}
+                      disabled={isRunning}
+                    >
                       <Pencil size={13} />
                     </button>
                     <button
@@ -292,26 +298,26 @@ export function TasksView({
                 <label>Nombre de la tarea</label>
                 <input
                   className="input"
-                  placeholder="Ej: Sistemas, Clarion, Documentos..."
+                  placeholder="Ej: Documentos, Proyectos, Trabajo..."
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                 />
               </div>
 
               <div className="field">
-                <label>Qué respaldar (carpetas locales o rutas UNC \\servidor\carpeta)</label>
+                <label>Qué respaldar (carpetas locales o rutas de red \\servidor\carpeta)</label>
                 <div className="row">
                   <input
                     className="input"
-                    placeholder="Ej: C:\sistemas o \\servidor\carpeta"
+                    placeholder="Ej: C:\Proyectos o \\servidor\carpeta"
                     value={newSource}
                     onChange={(e) => setNewSource(e.target.value)}
                     onKeyDown={(e) => e.key === "Enter" && addSourceManual()}
                   />
-                  <button className="btn" onClick={addSourceManual}>
+                  <button type="button" className="btn" onClick={addSourceManual}>
                     Agregar
                   </button>
-                  <button className="btn btn-primary" onClick={addSourceFolder}>
+                  <button type="button" className="btn btn-primary" onClick={addSourceFolder}>
                     <FolderPlus size={14} /> Elegir...
                   </button>
                 </div>
@@ -333,6 +339,7 @@ export function TasksView({
                       >
                         <span>{s}</span>
                         <button
+                          type="button"
                           className="btn btn-danger btn-sm"
                           onClick={() => setSources(sources.filter((x) => x !== s))}
                         >
@@ -345,32 +352,70 @@ export function TasksView({
               </div>
 
               <div className="field">
-                <label>Dónde guardar (podés marcar varios destinos simultáneos)</label>
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  {repositories.map((r) => (
-                    <label
-                      key={r.id}
-                      className="row"
-                      style={{
-                        padding: "8px 10px",
-                        borderRadius: 7,
-                        border: "1px solid var(--border)",
-                        background: repoIds.includes(r.id) ? "rgba(59,130,246,0.12)" : "#0b1120",
-                        cursor: "pointer",
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={repoIds.includes(r.id)}
-                        onChange={() => toggleRepo(r.id)}
-                      />
-                      <strong>{r.name}</strong>
-                      <span style={{ color: "var(--muted)", fontFamily: "var(--mono)", fontSize: 12 }}>
-                        {r.path}
-                      </span>
-                    </label>
-                  ))}
+                <div className="row" style={{ justifyContent: "space-between" }}>
+                  <label>Dónde guardar (uno o varios destinos simultáneos)</label>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setAddRepoOpen(true)}
+                  >
+                    <Plus size={13} /> Nuevo destino
+                  </button>
                 </div>
+
+                {repositories.length === 0 ? (
+                  <div
+                    style={{
+                      padding: "12px 14px",
+                      borderRadius: 8,
+                      border: "1px dashed var(--border)",
+                      background: "#0b1120",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                    }}
+                  >
+                    <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
+                      Todavía no agregaste ningún destino de almacenamiento.
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => setAddRepoOpen(true)}
+                    >
+                      <Plus size={13} /> Agregar destino ahora
+                    </button>
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {repositories.map((r) => (
+                      <label
+                        key={r.id}
+                        className="row"
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: 7,
+                          border: "1px solid var(--border)",
+                          background: repoIds.includes(r.id) ? "rgba(59,130,246,0.12)" : "#0b1120",
+                          cursor: "pointer",
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={repoIds.includes(r.id)}
+                          onChange={() => toggleRepo(r.id)}
+                        />
+                        <strong>{r.name}</strong>
+                        <span
+                          style={{ color: "var(--muted)", fontFamily: "var(--mono)", fontSize: 12 }}
+                        >
+                          {r.path}
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="grid-2">
@@ -436,6 +481,7 @@ export function TasksView({
 
               <div>
                 <button
+                  type="button"
                   className="btn btn-sm"
                   onClick={() => setShowAdvanced((v) => !v)}
                 >
@@ -449,7 +495,7 @@ export function TasksView({
                       className="textarea"
                       value={excludesText}
                       onChange={(e) => setExcludesText(e.target.value)}
-                      placeholder={"*.tmp\n**/Local/Temp/**"}
+                      placeholder={"*.tmp\n**/Temp/**"}
                     />
                   </div>
                 )}
@@ -467,6 +513,16 @@ export function TasksView({
           </div>
         </div>
       )}
+
+      <AddRepositoryModal
+        open={addRepoOpen}
+        onClose={() => setAddRepoOpen(false)}
+        onCreated={async (newRepo) => {
+          await onRefresh();
+          setRepoIds((prev) => (prev.includes(newRepo.id) ? prev : [...prev, newRepo.id]));
+        }}
+        onNotify={onNotify}
+      />
     </div>
   );
 }
