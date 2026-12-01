@@ -8,6 +8,7 @@ node_modules/
 dist/
 .vite/
 *.local
+src-tauri/gen/
 
 # SQLite / local runtime data
 *.db
