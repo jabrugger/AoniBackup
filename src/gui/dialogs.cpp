@@ -395,6 +395,7 @@ struct TaskDlgState {
     HWND edit_interval = nullptr;
     HWND edit_daily = nullptr;
     HWND edit_monthly = nullptr;
+    HWND chk_vss = nullptr;
     HWND edit_excludes = nullptr;
 };
 
@@ -486,6 +487,7 @@ LRESULT CALLBACK task_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 t.name = name;
                 t.enabled = (SendMessageW(st->chk_enabled, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                t.use_vss = (SendMessageW(st->chk_vss, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 t.sources = std::move(sources);
                 t.repository_ids = std::move(dest_ids);
 
@@ -554,7 +556,7 @@ std::optional<TaskConfig> show_task_editor_dialog(
     HWND dlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME, L"AoniTaskDlg", title.c_str(),
         WS_POPUP | WS_CAPTION | WS_SYSMENU,
-        0, 0, 620, 560, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+        0, 0, 620, 592, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
     SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
 
     int y = 12;
@@ -623,7 +625,15 @@ std::optional<TaskConfig> show_task_editor_dialog(
     st.edit_daily = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::to_wstring(existing ? existing->retention.daily_min_days : 35).c_str(), WS_CHILD | WS_VISIBLE | ES_NUMBER, 194, y, 70, 24, dlg, nullptr, nullptr, nullptr);
     CreateWindowW(L"STATIC", L"Mensuales distintas:", WS_CHILD | WS_VISIBLE, 290, y + 3, 140, 18, dlg, nullptr, nullptr, nullptr);
     st.edit_monthly = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::to_wstring(existing ? existing->retention.monthly_distinct_keep : 6).c_str(), WS_CHILD | WS_VISIBLE | ES_NUMBER, 434, y, 70, 24, dlg, nullptr, nullptr, nullptr);
-    y += 34;
+    y += 32;
+
+    st.chk_vss = CreateWindowW(
+        L"BUTTON",
+        L"Usar VSS (respaldar archivos abiertos / en uso — requiere ejecutar como Administrador)",
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+        16, y, 570, 22, dlg, nullptr, nullptr, nullptr);
+    SendMessageW(st.chk_vss, BM_SETCHECK, (existing && existing->use_vss) ? BST_CHECKED : BST_UNCHECKED, 0);
+    y += 30;
 
     CreateWindowW(L"STATIC", L"Exclusiones (una por línea, ej: *.tmp, */Temp/*):", WS_CHILD | WS_VISIBLE, 16, y, 570, 18, dlg, nullptr, nullptr, nullptr);
     y += 20;

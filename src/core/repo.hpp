@@ -16,6 +16,8 @@
 
 namespace aoni {
 
+class VssSnapshotSet;
+
 struct BackupCancelledError : public std::runtime_error {
     BackupCancelledError() : std::runtime_error("Backup cancelled by user") {}
 };
@@ -69,7 +71,8 @@ public:
         bool follow_symlinks = false,
         const ProgressCallback& on_progress = nullptr,
         std::atomic<bool>* cancel_flag = nullptr,
-        const std::string& destination_name = "");
+        const std::string& destination_name = "",
+        const VssSnapshotSet* vss = nullptr);
 
     std::vector<SnapshotSummary> list_snapshots(const std::string& filter_task_id = "") const;
     SnapshotFull load_snapshot(const std::string& snapshot_id) const;

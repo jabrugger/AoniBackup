@@ -8,6 +8,7 @@
 #include "core/runner.hpp"
 #include "core/scheduler.hpp"
 #include "core/store.hpp"
+#include "core/vss.hpp"
 
 #include <windows.h>
 
@@ -260,6 +261,50 @@ static void test_multi_destination_e2e() {
     std::cout << "  [OK] multi_destination_e2e\n";
 }
 
+static void test_vss_mapping_and_fallback() {
+    // Volume root extraction
+    REQUIRE(aoni::extract_local_fixed_volume_root("C:\\Windows") == L"C:\\");
+    REQUIRE(aoni::extract_local_fixed_volume_root("c:/Windows/System32") == L"C:\\");
+    REQUIRE(aoni::extract_local_fixed_volume_root("\\\\server\\share\\docs").empty());
+    REQUIRE(aoni::extract_local_fixed_volume_root("relative\\folder").empty());
+
+    // Synthetic mapping translation + round-trip untranslate
+    aoni::VssSnapshotSet vss;
+    vss.add_mapping_for_test(L"C:\\", L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy9");
+    REQUIRE(vss.active());
+    REQUIRE(vss.volume_count() == 1);
+
+    fs::path shadow = vss.translate_path(fs::path(L"c:/Users/Demo/AppData/file.db"));
+    REQUIRE(shadow.wstring() == L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy9\\Users\\Demo\\AppData\\file.db");
+
+    fs::path logical = vss.untranslate_path(shadow);
+    REQUIRE(logical.wstring() == L"C:\\Users\\Demo\\AppData\\file.db");
+
+    // UNC and unmapped drives pass through unchanged
+    fs::path unc(L"\\\\fileserver\\share\\doc.txt");
+    REQUIRE(vss.translate_path(unc) == unc);
+    REQUIRE(vss.untranslate_path(unc) == unc);
+
+    fs::path unmapped(L"Z:\\Archive\\data.bin");
+    REQUIRE(vss.translate_path(unmapped) == unmapped);
+
+    // UNC-only sources: no shadow copy needed, no warnings
+    aoni::VssSnapshotSet vss_unc;
+    std::vector<std::string> warnings;
+    REQUIRE(!vss_unc.create_for_sources({"\\\\fileserver\\share\\docs"}, warnings));
+    REQUIRE(warnings.empty());
+
+    // Non-elevated fallback produces a clear warning and never throws
+    if (!aoni::is_process_elevated()) {
+        aoni::VssSnapshotSet vss_local;
+        std::vector<std::string> w2;
+        REQUIRE(!vss_local.create_for_sources({"C:\\Windows"}, w2));
+        REQUIRE(!w2.empty());
+    }
+
+    std::cout << "  [OK] vss_mapping_and_fallback\n";
+}
+
 int main() {
     try {
         std::cout << "Running AoniBackup C++20 x64 test suite...\n";
@@ -270,7 +315,8 @@ int main() {
         test_retention_policy();
         test_scheduler();
         test_multi_destination_e2e();
-        std::cout << "ALL 7 TEST SUITES PASSED!\n";
+        test_vss_mapping_and_fallback();
+        std::cout << "ALL 8 TEST SUITES PASSED!\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "TEST FAILED: " << ex.what() << "\n";

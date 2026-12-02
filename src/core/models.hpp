@@ -156,6 +156,8 @@ struct BackupReport {
     uint64_t files_new = 0;
     uint64_t files_changed = 0;
     uint64_t files_unmodified = 0;
+    uint64_t files_failed = 0;
+    std::vector<std::string> failed_files;
     uint64_t total_files_processed = 0;
     uint64_t total_bytes_processed = 0;
     uint64_t data_added_bytes = 0;

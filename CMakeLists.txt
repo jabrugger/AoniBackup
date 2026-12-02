@@ -66,6 +66,7 @@ endif()
 add_library(aoni_core STATIC
     src/core/crypto.cpp
     src/core/chunker.cpp
+    src/core/vss.cpp
     src/core/repo.cpp
     src/core/store.cpp
     src/core/preflight.cpp
@@ -85,6 +86,7 @@ target_link_libraries(aoni_core PUBLIC
     advapi32
     shell32
     ole32
+    vssapi
 )
 
 # ---- CLI + Benchmark executable (aoni.exe) ----

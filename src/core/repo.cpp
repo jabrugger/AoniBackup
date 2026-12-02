@@ -1,5 +1,6 @@
 #include "core/repo.hpp"
 #include "core/chunker.hpp"
+#include "core/vss.hpp"
 
 #include <windows.h>
 
@@ -285,9 +286,11 @@ BackupReport AoniRepo::backup(
     bool follow_symlinks,
     const ProgressCallback& on_progress,
     std::atomic<bool>* cancel_flag,
-    const std::string& destination_name) {
+    const std::string& destination_name,
+    const VssSnapshotSet* vss) {
     auto start_tp = std::chrono::steady_clock::now();
     auto is_cancelled = [&]() { return cancel_flag && cancel_flag->load(std::memory_order_relaxed); };
+    const bool use_vss_map = (vss != nullptr && vss->active());
 
     // Load parent snapshot for fast metadata-based incremental skip (same path + size + mtime_ns)
     std::unordered_map<std::string, FileEntry> parent_map;
@@ -324,9 +327,9 @@ BackupReport AoniRepo::backup(
     auto dir_opts = fs::directory_options::skip_permission_denied;
     if (follow_symlinks) dir_opts |= fs::directory_options::follow_directory_symlink;
 
-    auto classify_file = [&](const fs::path& full_path, const fs::directory_entry& dentry) {
-        std::string norm = normalize_snapshot_path(full_path);
-        std::string fname = wide_to_utf8(full_path.filename().wstring());
+    auto classify_file = [&](const fs::path& read_path, const fs::path& logical_path, const fs::directory_entry& dentry) {
+        std::string norm = normalize_snapshot_path(logical_path);
+        std::string fname = wide_to_utf8(logical_path.filename().wstring());
         if (is_excluded(norm, fname, excludes)) return;
 
         std::error_code ec;
@@ -354,7 +357,7 @@ BackupReport AoniRepo::backup(
         }
 
         WorkItem wi;
-        wi.full_path = full_path;
+        wi.full_path = read_path;
         wi.norm_path = std::move(norm);
         wi.size = fsize;
         wi.mtime_ns = mtime;
@@ -366,16 +369,17 @@ BackupReport AoniRepo::backup(
 
     for (const auto& src_str : sources) {
         if (is_cancelled()) throw BackupCancelledError();
-        fs::path src(utf8_to_wide(src_str));
+        fs::path logical_src(utf8_to_wide(src_str));
+        fs::path read_src = use_vss_map ? vss->translate_path(logical_src) : logical_src;
         std::error_code ec;
-        if (!fs::exists(src, ec)) continue;
+        if (!fs::exists(read_src, ec)) continue;
 
-        if (fs::is_regular_file(src, ec)) {
-            classify_file(src, fs::directory_entry(src));
+        if (fs::is_regular_file(read_src, ec)) {
+            classify_file(read_src, logical_src, fs::directory_entry(read_src));
             continue;
         }
 
-        fs::recursive_directory_iterator it(src, dir_opts, ec);
+        fs::recursive_directory_iterator it(read_src, dir_opts, ec);
         fs::recursive_directory_iterator end;
         while (!ec && it != end) {
             if (is_cancelled()) throw BackupCancelledError();
@@ -387,8 +391,9 @@ BackupReport AoniRepo::backup(
                 it.increment(ec);
                 continue;
             }
-            std::string norm = normalize_snapshot_path(dentry.path());
-            std::string fname = wide_to_utf8(dentry.path().filename().wstring());
+            fs::path logical_path = use_vss_map ? vss->untranslate_path(dentry.path()) : dentry.path();
+            std::string norm = normalize_snapshot_path(logical_path);
+            std::string fname = wide_to_utf8(logical_path.filename().wstring());
             if (is_excluded(norm, fname, excludes)) {
                 if (dentry.is_directory(tec)) it.disable_recursion_pending();
                 it.increment(ec);
@@ -402,7 +407,7 @@ BackupReport AoniRepo::backup(
                 de.mtime_ns = file_mtime_ns(dentry);
                 entries.push_back(std::move(de));
             } else if (dentry.is_regular_file(tec)) {
-                classify_file(dentry.path(), dentry);
+                classify_file(dentry.path(), logical_path, dentry);
             }
             it.increment(ec);
         }
@@ -413,6 +418,7 @@ BackupReport AoniRepo::backup(
     for (const auto& wi : work_queue) bytes_unmodified -= wi.size;
 
     std::atomic<uint64_t> files_done{report.files_unmodified};
+    std::atomic<uint64_t> files_failed{0};
     std::atomic<uint64_t> bytes_done{bytes_unmodified};
     std::atomic<uint64_t> bytes_packed{0};
     std::atomic<uint64_t> data_added{0};
@@ -420,6 +426,7 @@ BackupReport AoniRepo::backup(
 
     std::mutex pack_mu;
     std::mutex progress_mu;
+    std::mutex failed_mu;
     auto last_progress_tp = start_tp;
 
     PackBuilder active_pack;
@@ -515,6 +522,11 @@ BackupReport AoniRepo::backup(
                 if (wi.size > 0) {
                     std::ifstream is(wi.full_path, std::ios::binary);
                     if (!is) {
+                        files_failed.fetch_add(1, std::memory_order_relaxed);
+                        {
+                            std::lock_guard<std::mutex> lk(failed_mu);
+                            if (report.failed_files.size() < 10) report.failed_files.push_back(wi.norm_path);
+                        }
                         files_done.fetch_add(1, std::memory_order_relaxed);
                         continue;
                     }
@@ -600,6 +612,7 @@ BackupReport AoniRepo::backup(
         if (processed_ok[i]) entries.push_back(std::move(processed_entries[i]));
     }
 
+    report.files_failed = files_failed.load(std::memory_order_relaxed);
     report.data_added_bytes = data_added.load(std::memory_order_relaxed);
     uint64_t total_packed_written = bytes_packed.load(std::memory_order_relaxed);
     emit_progress("", true);

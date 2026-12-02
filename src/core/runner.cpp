@@ -3,6 +3,7 @@
 #include "core/power.hpp"
 #include "core/preflight.hpp"
 #include "core/retention.hpp"
+#include "core/vss.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -138,6 +139,21 @@ TaskRunRecord run_task(
         store.append_log(run.id, "WARN", "Some source paths were missing; marking run as partial");
     }
 
+    // 2.5. Optional Windows VSS shadow copy (point-in-time snapshot for open/locked files)
+    VssSnapshotSet vss;
+    if (task.use_vss) {
+        std::vector<std::string> vss_warnings;
+        if (vss.create_for_sources(existing_sources, vss_warnings)) {
+            store.append_log(
+                run.id, "INFO",
+                "VSS activo: " + std::to_string(vss.volume_count()) +
+                " volumen(es) en instantanea (shadow copy)");
+        }
+        for (const auto& w : vss_warnings) {
+            store.append_log(run.id, "WARN", w);
+        }
+    }
+
     // 3. Multi-destination backup with fault isolation
     std::vector<std::string> tags = {"task:" + task.id};
     if (is_partial) tags.push_back("partial");
@@ -169,10 +185,25 @@ TaskRunRecord run_task(
             auto repo = open_repo_for_config(rcfg, creds);
             auto brep = repo->backup(
                 existing_sources, task.excludes, tags, task.id, task.name, task.follow_symlinks,
-                on_progress, cancel_flag, rcfg.name);
+                on_progress, cancel_flag, rcfg.name, vss.active() ? &vss : nullptr);
+
+            bool dest_partial = is_partial;
+            if (brep.files_failed > 0) {
+                dest_partial = true;
+                is_partial = true;
+                std::string sample;
+                for (size_t i = 0; i < brep.failed_files.size() && i < 3; ++i) {
+                    if (i > 0) sample += ", ";
+                    sample += brep.failed_files[i];
+                }
+                store.append_log(
+                    run.id, "WARN",
+                    "Destination '" + rcfg.name + "': " + std::to_string(brep.files_failed) +
+                    " archivo(s) bloqueado(s) o ilegible(s) (ej: " + sample + "); marcando como parcial y omitiendo rotacion.");
+            }
 
             succeeded++;
-            dres.status = is_partial ? RunStatus::Partial : RunStatus::Success;
+            dres.status = dest_partial ? RunStatus::Partial : RunStatus::Success;
             dres.snapshot_id = brep.snapshot_id;
             dres.tree_id = brep.tree_id;
             dres.files_new = brep.files_new;
@@ -229,6 +260,8 @@ TaskRunRecord run_task(
         }
         run.destination_results.push_back(std::move(dres));
     }
+
+    vss.release();
 
     run.status = (succeeded == 0)
         ? RunStatus::Failed
