@@ -97,6 +97,7 @@ target_link_libraries(aoni PRIVATE aoni_core)
 add_executable(AoniBackup WIN32
     src/gui/main.cpp
     src/gui/dialogs.cpp
+    src/gui/aoni.rc
     src/gui/AoniBackup.manifest
 )
 target_link_libraries(AoniBackup PRIVATE

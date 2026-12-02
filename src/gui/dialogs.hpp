@@ -12,11 +12,14 @@
 namespace aoni::gui {
 
 std::optional<std::string> pick_folder_dialog(HWND owner, const wchar_t* title);
+std::optional<std::string> pick_file_dialog(HWND owner, const wchar_t* title);
 std::optional<std::string> save_json_dialog(HWND owner, const wchar_t* default_name);
 void copy_text_to_clipboard(HWND owner, const std::string& text);
 
 bool get_autostart();
 bool set_autostart(bool enabled);
+bool get_dark_mode();
+void set_dark_mode(bool dark);
 
 struct NewRepoFormResult {
     std::string name;
@@ -31,6 +34,13 @@ std::optional<NewRepoFormResult> show_add_repo_dialog(HWND owner, HFONT font);
 
 /// Modal dialog displaying the newly generated Recovery Key with Copy button.
 void show_recovery_key_dialog(HWND owner, HFONT font, const std::string& repo_name, const std::string& key);
+
+/// Modal dialog to configure Pre-backup and Post-backup hooks (commands, args, exit code 2 = partial).
+bool show_hooks_editor_dialog(
+    HWND owner,
+    HFONT font,
+    std::vector<HookConfig>& pre_hooks,
+    std::vector<HookConfig>& post_hooks);
 
 /// Modal dialog to create or edit a task, with an inline "+ Nuevo destino" callback so the user
 /// can create destinations right inside the task flow without leaving the dialog.

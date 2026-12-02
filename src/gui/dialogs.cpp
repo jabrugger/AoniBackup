@@ -87,6 +87,37 @@ std::optional<std::string> pick_folder_dialog(HWND owner, const wchar_t* title) 
     return result;
 }
 
+std::optional<std::string> pick_file_dialog(HWND owner, const wchar_t* title) {
+    IFileOpenDialog* pfd = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pfd)))) {
+        return std::nullopt;
+    }
+    DWORD opts = 0;
+    pfd->GetOptions(&opts);
+    pfd->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+    COMDLG_FILTERSPEC spec[] = {
+        {L"Scripts y ejecutables (*.exe;*.ps1;*.bat;*.cmd)", L"*.exe;*.ps1;*.bat;*.cmd"},
+        {L"Todos los archivos (*.*)", L"*.*"}
+    };
+    pfd->SetFileTypes(2, spec);
+    if (title) pfd->SetTitle(title);
+
+    std::optional<std::string> result;
+    if (SUCCEEDED(pfd->Show(owner))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(pfd->GetResult(&item))) {
+            PWSTR psz = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &psz))) {
+                result = wide_to_utf8(psz);
+                CoTaskMemFree(psz);
+            }
+            item->Release();
+        }
+    }
+    pfd->Release();
+    return result;
+}
+
 std::optional<std::string> save_json_dialog(HWND owner, const wchar_t* default_name) {
     IFileSaveDialog* pfd = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pfd)))) {
@@ -159,6 +190,26 @@ bool set_autostart(bool enabled) {
     }
     RegCloseKey(hk);
     return ok;
+}
+
+bool get_dark_mode() {
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\AoniBackup", 0, KEY_READ, &hk) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD val = 0, sz = sizeof(val);
+    bool dark = (RegQueryValueExW(hk, L"DarkMode", nullptr, nullptr, reinterpret_cast<LPBYTE>(&val), &sz) == ERROR_SUCCESS && val != 0);
+    RegCloseKey(hk);
+    return dark;
+}
+
+void set_dark_mode(bool dark) {
+    HKEY hk = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\AoniBackup", 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+        DWORD val = dark ? 1 : 0;
+        RegSetValueExW(hk, L"DarkMode", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
+        RegCloseKey(hk);
+    }
 }
 
 // ============================================================================
@@ -372,7 +423,246 @@ void show_recovery_key_dialog(HWND owner, HFONT font, const std::string& repo_na
 }
 
 // ============================================================================
-// Modal 3: Task Editor (with inline "+ Nuevo destino" button!)
+// Modal 3: Visual Pre/Post Hook Editor
+// ============================================================================
+
+namespace {
+struct HookRow {
+    bool is_post = false;
+    HookConfig cfg;
+};
+
+std::vector<std::string> split_args_string(const std::string& input) {
+    std::vector<std::string> out;
+    std::string cur;
+    bool in_quotes = false;
+    for (char c : input) {
+        if (c == '"') {
+            in_quotes = !in_quotes;
+        } else if ((c == ' ' || c == '\t') && !in_quotes) {
+            if (!cur.empty()) {
+                out.push_back(cur);
+                cur.clear();
+            }
+        } else {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+std::string join_args_string(const std::vector<std::string>& args) {
+    std::string s;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i > 0) s += ' ';
+        bool needs_q = args[i].find(' ') != std::string::npos;
+        if (needs_q) s += '"';
+        s += args[i];
+        if (needs_q) s += '"';
+    }
+    return s;
+}
+
+struct HooksDlgState {
+    bool running = true;
+    bool accepted = false;
+    std::vector<HookRow> rows;
+
+    HWND lv_hooks = nullptr;
+    HWND combo_phase = nullptr;
+    HWND edit_cmd = nullptr;
+    HWND edit_args = nullptr;
+    HWND edit_timeout = nullptr;
+    HWND chk_cancel_err = nullptr;
+    HWND chk_skip_err = nullptr;
+};
+
+void refresh_hooks_lv(HooksDlgState* st) {
+    ListView_DeleteAllItems(st->lv_hooks);
+    for (size_t i = 0; i < st->rows.size(); ++i) {
+        const auto& r = st->rows[i];
+        std::wstring phase = r.is_post ? L"Post-backup" : L"Pre-backup";
+        std::wstring cmd = utf8_to_wide(r.cfg.command);
+        std::wstring args = utf8_to_wide(join_args_string(r.cfg.args));
+        std::wstring tmo = std::to_wstring(r.cfg.timeout_secs) + L" s";
+        std::wstring opts = r.is_post
+            ? (r.cfg.skip_on_error ? L"Omitir si falla" : L"Ejecutar siempre")
+            : (r.cfg.cancel_on_error ? L"Cancelar si falla · Parcial=2" : L"Continuar si falla · Parcial=2");
+
+        LVITEMW item{};
+        item.mask = LVIF_TEXT;
+        item.iItem = static_cast<int>(i);
+        item.pszText = phase.data();
+        ListView_InsertItem(st->lv_hooks, &item);
+        ListView_SetItemText(st->lv_hooks, static_cast<int>(i), 1, cmd.data());
+        ListView_SetItemText(st->lv_hooks, static_cast<int>(i), 2, args.data());
+        ListView_SetItemText(st->lv_hooks, static_cast<int>(i), 3, tmo.data());
+        ListView_SetItemText(st->lv_hooks, static_cast<int>(i), 4, opts.data());
+    }
+}
+
+LRESULT CALLBACK hooks_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<HooksDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_COMMAND: {
+            if (!st) break;
+            int id = LOWORD(wp);
+            if (id == 401) { // Pick script/exe
+                if (auto p = pick_file_dialog(hwnd, L"Elegir script o ejecutable para el hook")) {
+                    // If user picked a .ps1 file, wrap with pwsh/powershell automatically for convenience
+                    std::string low = *p;
+                    std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    if (low.size() >= 4 && low.substr(low.size() - 4) == ".ps1") {
+                        SetWindowTextW(st->edit_cmd, L"powershell.exe");
+                        std::string a = "-NoProfile -ExecutionPolicy Bypass -File \"" + *p + "\"";
+                        SetWindowTextW(st->edit_args, utf8_to_wide(a).c_str());
+                    } else {
+                        SetWindowTextW(st->edit_cmd, utf8_to_wide(*p).c_str());
+                    }
+                }
+            } else if (id == 402) { // Add hook
+                std::string cmd = get_win_text(st->edit_cmd);
+                if (cmd.empty()) {
+                    MessageBoxW(hwnd, L"Ingresá un comando o elegí un script.", L"AoniBackup", MB_ICONWARNING);
+                    return 0;
+                }
+                HookRow row;
+                row.is_post = (SendMessageW(st->combo_phase, CB_GETCURSEL, 0, 0) == 1);
+                row.cfg.command = cmd;
+                row.cfg.args = split_args_string(get_win_text(st->edit_args));
+                try { row.cfg.timeout_secs = std::max<uint64_t>(5, std::stoull(get_win_text(st->edit_timeout))); } catch (...) { row.cfg.timeout_secs = 300; }
+                row.cfg.partial_exit_codes = {2};
+                row.cfg.cancel_on_error = (SendMessageW(st->chk_cancel_err, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                row.cfg.skip_on_error = (SendMessageW(st->chk_skip_err, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                st->rows.push_back(std::move(row));
+                refresh_hooks_lv(st);
+                SetWindowTextW(st->edit_cmd, L"");
+                SetWindowTextW(st->edit_args, L"");
+            } else if (id == 403) { // Remove selected
+                int sel = ListView_GetNextItem(st->lv_hooks, -1, LVNI_SELECTED);
+                if (sel >= 0 && static_cast<size_t>(sel) < st->rows.size()) {
+                    st->rows.erase(st->rows.begin() + sel);
+                    refresh_hooks_lv(st);
+                }
+            } else if (id == IDOK) {
+                st->accepted = true;
+                st->running = false;
+            } else if (id == IDCANCEL) {
+                st->running = false;
+            }
+            return 0;
+        }
+        case WM_CLOSE:
+            if (st) st->running = false;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+} // namespace
+
+bool show_hooks_editor_dialog(
+    HWND owner,
+    HFONT font,
+    std::vector<HookConfig>& pre_hooks,
+    std::vector<HookConfig>& post_hooks) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = hooks_dlg_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"AoniHooksDlg";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+
+    HooksDlgState st;
+    for (const auto& h : pre_hooks) st.rows.push_back({false, h});
+    for (const auto& h : post_hooks) st.rows.push_back({true, h});
+
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"AoniHooksDlg", L"Hooks Pre / Post Backup",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        0, 0, 680, 440, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
+
+    int y = 12;
+    CreateWindowW(
+        L"STATIC",
+        L"Variables disponibles en argumentos: {TASK_ID}, {TASK_NAME}, {RUN_ID}, {STATUS} · Exit code 2 = Parcial (no rota).",
+        WS_CHILD | WS_VISIBLE, 16, y, 636, 18, dlg, nullptr, nullptr, nullptr);
+    y += 24;
+
+    st.lv_hooks = CreateWindowExW(
+        WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+        WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        16, y, 636, 160, dlg, nullptr, nullptr, nullptr);
+    ListView_SetExtendedListViewStyle(st.lv_hooks, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+    auto add_col = [&](int idx, const wchar_t* title, int w) {
+        LVCOLUMNW c{};
+        c.mask = LVCF_TEXT | LVCF_WIDTH;
+        c.pszText = const_cast<wchar_t*>(title);
+        c.cx = w;
+        ListView_InsertColumn(st.lv_hooks, idx, &c);
+    };
+    add_col(0, L"Momento", 90);
+    add_col(1, L"Comando", 145);
+    add_col(2, L"Argumentos", 180);
+    add_col(3, L"Timeout", 65);
+    add_col(4, L"Comportamiento", 145);
+    refresh_hooks_lv(&st);
+    y += 168;
+
+    CreateWindowW(L"STATIC", L"Momento:", WS_CHILD | WS_VISIBLE, 16, y + 3, 64, 18, dlg, nullptr, nullptr, nullptr);
+    st.combo_phase = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP, 84, y, 165, 90, dlg, nullptr, nullptr, nullptr);
+    SendMessageW(st.combo_phase, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Pre-backup (antes)"));
+    SendMessageW(st.combo_phase, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Post-backup (después)"));
+    SendMessageW(st.combo_phase, CB_SETCURSEL, 0, 0);
+
+    CreateWindowW(L"STATIC", L"Timeout (seg):", WS_CHILD | WS_VISIBLE, 268, y + 3, 92, 18, dlg, nullptr, nullptr, nullptr);
+    st.edit_timeout = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"300", WS_CHILD | WS_VISIBLE | ES_NUMBER | WS_TABSTOP, 364, y, 76, 24, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Quitar seleccionado", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 502, y, 150, 24, dlg, reinterpret_cast<HMENU>(403), nullptr, nullptr);
+    y += 32;
+
+    CreateWindowW(L"STATIC", L"Comando:", WS_CHILD | WS_VISIBLE, 16, y + 3, 64, 18, dlg, nullptr, nullptr, nullptr);
+    st.edit_cmd = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 84, y, 470, 24, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Elegir...", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 562, y, 90, 24, dlg, reinterpret_cast<HMENU>(401), nullptr, nullptr);
+    y += 30;
+
+    CreateWindowW(L"STATIC", L"Args:", WS_CHILD | WS_VISIBLE, 16, y + 3, 64, 18, dlg, nullptr, nullptr, nullptr);
+    st.edit_args = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 84, y, 470, 24, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"+ Agregar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 562, y, 90, 24, dlg, reinterpret_cast<HMENU>(402), nullptr, nullptr);
+    y += 32;
+
+    st.chk_cancel_err = CreateWindowW(L"BUTTON", L"Pre-hook: cancelar backup si falla", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 16, y, 250, 22, dlg, nullptr, nullptr, nullptr);
+    SendMessageW(st.chk_cancel_err, BM_SETCHECK, BST_CHECKED, 0);
+    st.chk_skip_err = CreateWindowW(L"BUTTON", L"Post-hook: omitir si el backup falló", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 280, y, 260, 22, dlg, nullptr, nullptr, nullptr);
+    SendMessageW(st.chk_skip_err, BM_SETCHECK, BST_CHECKED, 0);
+    y += 36;
+
+    CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 444, y, 98, 28, dlg, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Aplicar hooks", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, 550, y, 102, 28, dlg, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
+
+    set_font_all(dlg, font);
+    center_window(dlg, owner);
+    run_modal_loop(dlg, owner, st.running);
+
+    if (st.accepted) {
+        pre_hooks.clear();
+        post_hooks.clear();
+        for (const auto& r : st.rows) {
+            if (r.is_post) post_hooks.push_back(r.cfg);
+            else pre_hooks.push_back(r.cfg);
+        }
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
+// Modal 4: Task Editor (with inline "+ Nuevo destino" & Hooks Editor!)
 // ============================================================================
 
 namespace {
@@ -381,8 +671,11 @@ struct TaskDlgState {
     bool accepted = false;
     TaskConfig result;
     std::optional<TaskConfig> existing;
+    std::vector<HookConfig> pre_hooks;
+    std::vector<HookConfig> post_hooks;
     std::vector<RepositoryConfig>* repos = nullptr;
     const std::function<std::optional<RepositoryConfig>(HWND)>* on_create_repo = nullptr;
+    HFONT font = nullptr;
 
     HWND edit_name = nullptr;
     HWND chk_enabled = nullptr;
@@ -395,6 +688,7 @@ struct TaskDlgState {
     HWND edit_interval = nullptr;
     HWND edit_daily = nullptr;
     HWND edit_monthly = nullptr;
+    HWND btn_hooks = nullptr;
     HWND chk_vss = nullptr;
     HWND edit_excludes = nullptr;
 };
@@ -451,6 +745,12 @@ LRESULT CALLBACK task_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         refresh_dest_checklist(st, checked);
                     }
                 }
+            } else if (id == 305) { // Pre/Post Hooks Editor
+                if (show_hooks_editor_dialog(hwnd, st->font, st->pre_hooks, st->post_hooks)) {
+                    size_t total_h = st->pre_hooks.size() + st->post_hooks.size();
+                    std::wstring lbl = L"Hooks (" + std::to_wstring(total_h) + L")...";
+                    SetWindowTextW(st->btn_hooks, lbl.c_str());
+                }
             } else if (id == IDOK) {
                 std::string name = get_win_text(st->edit_name);
                 if (name.empty()) {
@@ -488,6 +788,8 @@ LRESULT CALLBACK task_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 t.name = name;
                 t.enabled = (SendMessageW(st->chk_enabled, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 t.use_vss = (SendMessageW(st->chk_vss, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                t.pre_hooks = st->pre_hooks;
+                t.post_hooks = st->post_hooks;
                 t.sources = std::move(sources);
                 t.repository_ids = std::move(dest_ids);
 
@@ -549,8 +851,13 @@ std::optional<TaskConfig> show_task_editor_dialog(
 
     TaskDlgState st;
     st.existing = existing;
+    if (existing) {
+        st.pre_hooks = existing->pre_hooks;
+        st.post_hooks = existing->post_hooks;
+    }
     st.repos = &repos;
     st.on_create_repo = &on_create_repo_inline;
+    st.font = font;
 
     std::wstring title = existing ? (L"Editar tarea: " + utf8_to_wide(existing->name)) : L"Nueva tarea de backup";
     HWND dlg = CreateWindowExW(
@@ -622,9 +929,11 @@ std::optional<TaskConfig> show_task_editor_dialog(
     y += 34;
 
     CreateWindowW(L"STATIC", L"Retención diaria mín (días):", WS_CHILD | WS_VISIBLE, 16, y + 3, 175, 18, dlg, nullptr, nullptr, nullptr);
-    st.edit_daily = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::to_wstring(existing ? existing->retention.daily_min_days : 35).c_str(), WS_CHILD | WS_VISIBLE | ES_NUMBER, 194, y, 70, 24, dlg, nullptr, nullptr, nullptr);
-    CreateWindowW(L"STATIC", L"Mensuales distintas:", WS_CHILD | WS_VISIBLE, 290, y + 3, 140, 18, dlg, nullptr, nullptr, nullptr);
-    st.edit_monthly = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::to_wstring(existing ? existing->retention.monthly_distinct_keep : 6).c_str(), WS_CHILD | WS_VISIBLE | ES_NUMBER, 434, y, 70, 24, dlg, nullptr, nullptr, nullptr);
+    st.edit_daily = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::to_wstring(existing ? existing->retention.daily_min_days : 35).c_str(), WS_CHILD | WS_VISIBLE | ES_NUMBER, 194, y, 60, 24, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"STATIC", L"Mensuales distintas:", WS_CHILD | WS_VISIBLE, 266, y + 3, 134, 18, dlg, nullptr, nullptr, nullptr);
+    st.edit_monthly = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::to_wstring(existing ? existing->retention.monthly_distinct_keep : 6).c_str(), WS_CHILD | WS_VISIBLE | ES_NUMBER, 404, y, 56, 24, dlg, nullptr, nullptr, nullptr);
+    std::wstring hooks_lbl = L"Hooks (" + std::to_wstring(st.pre_hooks.size() + st.post_hooks.size()) + L")...";
+    st.btn_hooks = CreateWindowW(L"BUTTON", hooks_lbl.c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP, 474, y, 112, 24, dlg, reinterpret_cast<HMENU>(305), nullptr, nullptr);
     y += 32;
 
     st.chk_vss = CreateWindowW(

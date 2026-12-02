@@ -1,0 +1,3 @@
+#include "resource.h"
+
+IDI_AONI_APP ICON "../../assets/aoni.ico"

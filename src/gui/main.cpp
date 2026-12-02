@@ -5,6 +5,8 @@
 #include "core/scheduler.hpp"
 #include "core/store.hpp"
 #include "gui/dialogs.hpp"
+#include "gui/resource.h"
+#include "gui/theme.hpp"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -35,8 +37,12 @@ constexpr UINT WM_APP_TRAY = WM_APP + 1;
 constexpr UINT WM_APP_UI_CALLBACK = WM_APP + 2;
 
 enum ControlIds : int {
-    ID_TABS = 1000,
-    ID_CHK_AUTOSTART = 1001,
+    ID_NAV_TASKS = 1000,
+    ID_NAV_EXPLORER = 1001,
+    ID_NAV_DESTS = 1002,
+    ID_NAV_RUNS = 1003,
+    ID_CHK_AUTOSTART = 1004,
+    ID_BTN_THEME = 1005,
 
     // Tasks tab
     ID_BTN_TASK_NEW = 1101,
@@ -143,15 +149,27 @@ void lv_set_row(HWND lv, int row, const std::vector<std::wstring>& cols) {
 struct MainApp {
     HWND hwnd = nullptr;
     HFONT font_ui = nullptr;
+    HFONT font_bold = nullptr;
+    HFONT font_title = nullptr;
     HFONT font_mono = nullptr;
+    HICON icon_app = nullptr;
+    HICON icon_small = nullptr;
+
+    bool dark_mode = false;
+    aoni::gui::UiPalette pal = aoni::gui::make_palette(false);
+    HBRUSH br_bg = nullptr;
+    HBRUSH br_bar = nullptr;
+    HBRUSH br_surface = nullptr;
+
     NOTIFYICONDATAW nid{};
     bool tray_added = false;
     bool allow_exit = false;
     std::atomic<bool> stop_scheduler{false};
     std::thread scheduler_thread;
 
-    // Controls
-    HWND tabs = nullptr;
+    // Top bar & bottom status controls
+    HWND btn_nav[4]{};
+    HWND btn_theme = nullptr;
     HWND status_bar = nullptr;
     HWND progress_bar = nullptr;
     HWND chk_autostart = nullptr;
@@ -562,6 +580,37 @@ struct MainApp {
         }
     }
 
+    void apply_theme(bool dark) {
+        dark_mode = dark;
+        pal = aoni::gui::make_palette(dark);
+        if (br_bg) DeleteObject(br_bg);
+        if (br_bar) DeleteObject(br_bar);
+        if (br_surface) DeleteObject(br_surface);
+        br_bg = CreateSolidBrush(pal.bg);
+        br_bar = CreateSolidBrush(pal.bar);
+        br_surface = CreateSolidBrush(pal.surface);
+
+        aoni::gui::apply_dwm_window_theme(hwnd, dark, pal);
+        if (btn_theme) {
+            SetWindowTextW(btn_theme, dark ? L"☀ Claro" : L"☾ Oscuro");
+        }
+
+        const wchar_t* lv_theme = dark ? L"DarkMode_Explorer" : L"Explorer";
+        HWND lvs[] = {lv_tasks, lv_exp_snaps, lv_exp_files, lv_dests, lv_runs};
+        for (HWND lv : lvs) {
+            if (!lv) continue;
+            SetWindowTheme(lv, lv_theme, nullptr);
+            ListView_SetBkColor(lv, pal.surface);
+            ListView_SetTextBkColor(lv, pal.surface);
+            ListView_SetTextColor(lv, pal.ink);
+            InvalidateRect(lv, nullptr, TRUE);
+        }
+        if (cb_exp_repo) SetWindowTheme(cb_exp_repo, dark ? L"DarkMode_CFD" : L"CFD", nullptr);
+        if (chk_autostart) SetWindowTheme(chk_autostart, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    }
+
     void switch_tab(int idx) {
         active_tab = idx;
         auto show = [](HWND h, bool v) { ShowWindow(h, v ? SW_SHOW : SW_HIDE); };
@@ -574,63 +623,77 @@ struct MainApp {
         show(btn_dest_new, t2); show(btn_dest_check, t2); show(btn_dest_del, t2); show(lv_dests, t2);
         show(btn_run_refresh, t3); show(btn_run_export, t3); show(lv_runs, t3); show(edit_run_logs, t3);
 
+        for (int i = 0; i < 4; ++i) {
+            if (btn_nav[i]) InvalidateRect(btn_nav[i], nullptr, FALSE);
+        }
+
         if (t1 && !exp_repo_id.empty() && exp_snaps.empty()) {
             load_explorer_snapshots_async(exp_repo_id, false);
         }
     }
 
     void layout(int w, int h) {
-        const int pad = 10;
-        const int status_h = 26;
-        const int tab_top = pad;
-        const int tab_h = h - status_h - pad * 2;
-        MoveWindow(tabs, pad, tab_top, w - pad * 2, tab_h, TRUE);
+        const int header_h = 48;
+        const int status_h = 30;
+        const int pad = 14;
 
-        MoveWindow(status_bar, pad, h - status_h - 2, w - 360 - pad * 2, status_h, TRUE);
-        MoveWindow(progress_bar, w - 350 - pad, h - status_h + 2, 168, 18, TRUE);
-        MoveWindow(chk_autostart, w - 170 - pad, h - status_h + 1, 170, 22, TRUE);
+        // Top navigation bar (Chucao-inspired)
+        int nx = 152;
+        int nav_w[4] = {88, 108, 94, 96};
+        for (int i = 0; i < 4; ++i) {
+            MoveWindow(btn_nav[i], nx, 0, nav_w[i], header_h - 1, TRUE);
+            nx += nav_w[i] + 4;
+        }
+        MoveWindow(btn_theme, w - 102, 9, 88, 30, TRUE);
+        MoveWindow(chk_autostart, w - 266, 13, 156, 22, TRUE);
 
-        RECT rc{pad, tab_top, w - pad, tab_top + tab_h};
-        TabCtrl_AdjustRect(tabs, FALSE, &rc);
-        int x = rc.left + 8, y = rc.top + 8, cw = (rc.right - rc.left) - 16, ch = (rc.bottom - rc.top) - 16;
+        // Bottom status bar
+        int sy = h - status_h;
+        MoveWindow(status_bar, pad, sy + 2, std::max(100, w - 210 - pad * 2), status_h - 4, TRUE);
+        MoveWindow(progress_bar, w - 196 - pad, sy + 6, 196, 18, TRUE);
+
+        // Main content area
+        int x = pad, y = header_h + 12, cw = std::max(200, w - pad * 2), ch = std::max(120, h - header_h - status_h - 24);
 
         // Tab 0: Tasks
-        MoveWindow(btn_task_new, x, y, 120, 28, TRUE);
-        MoveWindow(btn_task_run, x + 128, y, 140, 28, TRUE);
-        MoveWindow(btn_task_cancel, x + 276, y, 92, 28, TRUE);
-        MoveWindow(btn_task_edit, x + 376, y, 86, 28, TRUE);
-        MoveWindow(btn_task_del, x + 470, y, 86, 28, TRUE);
-        MoveWindow(lv_tasks, x, y + 36, cw, ch - 36, TRUE);
+        MoveWindow(btn_task_new, x, y, 128, 32, TRUE);
+        MoveWindow(btn_task_run, x + 136, y, 146, 32, TRUE);
+        MoveWindow(btn_task_cancel, x + 290, y, 94, 32, TRUE);
+        MoveWindow(btn_task_edit, x + 392, y, 86, 32, TRUE);
+        MoveWindow(btn_task_del, x + 486, y, 86, 32, TRUE);
+        MoveWindow(lv_tasks, x, y + 42, cw, ch - 42, TRUE);
 
         // Tab 1: Explorer
-        MoveWindow(cb_exp_repo, x, y + 2, 290, 200, TRUE);
-        MoveWindow(btn_exp_refresh, x + 298, y, 86, 26, TRUE);
-        MoveWindow(btn_exp_newrepo, x + 390, y, 118, 26, TRUE);
-        MoveWindow(btn_exp_restore_all, x + cw - 134, y, 134, 26, TRUE);
-        MoveWindow(btn_exp_restore_sel, x + cw - 274, y, 134, 26, TRUE);
-        MoveWindow(btn_exp_open, x + cw - 386, y, 106, 26, TRUE);
+        MoveWindow(cb_exp_repo, x, y + 3, 290, 200, TRUE);
+        MoveWindow(btn_exp_refresh, x + 298, y, 88, 30, TRUE);
+        MoveWindow(btn_exp_newrepo, x + 394, y, 126, 30, TRUE);
+        MoveWindow(btn_exp_restore_all, x + cw - 140, y, 140, 30, TRUE);
+        MoveWindow(btn_exp_restore_sel, x + cw - 288, y, 140, 30, TRUE);
+        MoveWindow(btn_exp_open, x + cw - 404, y, 108, 30, TRUE);
 
-        int py = y + 34, ph = ch - 34;
+        int py = y + 40, ph = ch - 40;
         int left_w = std::min(300, cw / 4);
         int right_w = std::min(380, cw / 3);
         int mid_w = std::max(220, cw - left_w - right_w - 16);
         MoveWindow(lv_exp_snaps, x, py, left_w, ph, TRUE);
-        MoveWindow(edit_exp_search, x + left_w + 8, py, mid_w, 24, TRUE);
-        MoveWindow(lv_exp_files, x + left_w + 8, py + 28, mid_w, ph - 28, TRUE);
+        MoveWindow(edit_exp_search, x + left_w + 8, py, mid_w, 26, TRUE);
+        MoveWindow(lv_exp_files, x + left_w + 8, py + 32, mid_w, ph - 32, TRUE);
         MoveWindow(edit_exp_preview, x + left_w + 8 + mid_w + 8, py, right_w, ph, TRUE);
 
         // Tab 2: Destinations
-        MoveWindow(btn_dest_new, x, y, 130, 28, TRUE);
-        MoveWindow(btn_dest_check, x + 138, y, 140, 28, TRUE);
-        MoveWindow(btn_dest_del, x + 286, y, 90, 28, TRUE);
-        MoveWindow(lv_dests, x, y + 36, cw, ch - 36, TRUE);
+        MoveWindow(btn_dest_new, x, y, 136, 32, TRUE);
+        MoveWindow(btn_dest_check, x + 144, y, 152, 32, TRUE);
+        MoveWindow(btn_dest_del, x + 304, y, 90, 32, TRUE);
+        MoveWindow(lv_dests, x, y + 42, cw, ch - 42, TRUE);
 
         // Tab 3: Runs & Logs
-        MoveWindow(btn_run_refresh, x, y, 100, 28, TRUE);
-        MoveWindow(btn_run_export, x + 108, y, 220, 28, TRUE);
-        int top_h = (ch - 44) / 2;
-        MoveWindow(lv_runs, x, y + 36, cw, top_h, TRUE);
-        MoveWindow(edit_run_logs, x, y + 44 + top_h, cw, ch - 44 - top_h, TRUE);
+        MoveWindow(btn_run_refresh, x, y, 102, 32, TRUE);
+        MoveWindow(btn_run_export, x + 110, y, 232, 32, TRUE);
+        int top_h = (ch - 50) / 2;
+        MoveWindow(lv_runs, x, y + 42, cw, top_h, TRUE);
+        MoveWindow(edit_run_logs, x, y + 50 + top_h, cw, ch - 50 - top_h, TRUE);
+
+        InvalidateRect(hwnd, nullptr, TRUE);
     }
 
     void setup_tray() {
@@ -639,7 +702,7 @@ struct MainApp {
         nid.uID = 1;
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
-        nid.hIcon = LoadIconW(nullptr, IDI_SHIELD);
+        nid.hIcon = icon_small ? icon_small : LoadIconW(nullptr, IDI_SHIELD);
         wcscpy_s(nid.szTip, L"AoniBackup — Planificador activo");
         tray_added = (Shell_NotifyIconW(NIM_ADD, &nid) == TRUE);
     }
@@ -676,6 +739,118 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (fn) { (*fn)(); delete fn; }
             return 0;
         }
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            if (app) {
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                const int header_h = 48;
+                const int status_h = 30;
+
+                // Top header bar
+                RECT hdr{0, 0, rc.right, header_h};
+                SetDCBrushColor(dc, app->pal.bar);
+                FillRect(dc, &hdr, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+
+                // App icon + brand title in top-left (Chucao-inspired)
+                if (app->icon_app) {
+                    DrawIconEx(dc, 14, 12, app->icon_app, 24, 24, 0, nullptr, DI_NORMAL);
+                }
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, app->pal.ink);
+                HGDIOBJ old_f = SelectObject(dc, app->font_title);
+                RECT title_rc{46, 0, 150, header_h};
+                DrawTextW(dc, L"AoniBackup", -1, &title_rc, DT_SINGLELINE | DT_VCENTER);
+                SelectObject(dc, old_f);
+
+                // 1px subtle divider under header
+                RECT line_top{0, header_h - 1, rc.right, header_h};
+                SetDCBrushColor(dc, app->pal.border);
+                FillRect(dc, &line_top, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+
+                // Main content background
+                RECT body{0, header_h, rc.right, rc.bottom - status_h};
+                SetDCBrushColor(dc, app->pal.bg);
+                FillRect(dc, &body, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+
+                // 1px subtle divider above status bar
+                RECT line_bot{0, rc.bottom - status_h, rc.right, rc.bottom - status_h + 1};
+                SetDCBrushColor(dc, app->pal.border);
+                FillRect(dc, &line_bot, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+
+                // Bottom status bar background
+                RECT bot{0, rc.bottom - status_h + 1, rc.right, rc.bottom};
+                SetDCBrushColor(dc, app->pal.bar);
+                FillRect(dc, &bot, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        case WM_DRAWITEM: {
+            if (!app) break;
+            auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+            int id = static_cast<int>(dis->CtlID);
+            using aoni::gui::FlatBtnVariant;
+            FlatBtnVariant var = FlatBtnVariant::Secondary;
+            bool active_nav = false;
+            if (id >= ID_NAV_TASKS && id <= ID_NAV_RUNS) {
+                var = FlatBtnVariant::NavTab;
+                active_nav = (app->active_tab == (id - ID_NAV_TASKS));
+            } else if (id == ID_BTN_THEME) {
+                var = FlatBtnVariant::Ghost;
+            } else if (id == ID_BTN_TASK_NEW || id == ID_BTN_TASK_RUN || id == ID_BTN_DEST_NEW || id == ID_BTN_EXP_NEWREPO) {
+                var = FlatBtnVariant::Primary;
+            } else if (id == ID_BTN_TASK_CANCEL || id == ID_BTN_TASK_DEL || id == ID_BTN_DEST_DEL) {
+                var = FlatBtnVariant::Danger;
+            }
+            aoni::gui::paint_flat_button(*dis, app->pal, var, active_nav, app->font_ui, app->font_bold);
+            return TRUE;
+        }
+
+        case WM_CTLCOLORSTATIC: {
+            if (!app) break;
+            HDC dc = reinterpret_cast<HDC>(wp);
+            HWND ctrl = reinterpret_cast<HWND>(lp);
+            if (ctrl == app->status_bar || ctrl == app->chk_autostart) {
+                SetTextColor(dc, ctrl == app->status_bar ? app->pal.muted : app->pal.ink);
+                SetBkColor(dc, app->pal.bar);
+                return reinterpret_cast<LRESULT>(app->br_bar);
+            }
+            if (ctrl == app->edit_exp_preview || ctrl == app->edit_run_logs) {
+                SetTextColor(dc, app->pal.ink);
+                SetBkColor(dc, app->pal.surface);
+                return reinterpret_cast<LRESULT>(app->br_surface);
+            }
+            SetTextColor(dc, app->pal.ink);
+            SetBkColor(dc, app->pal.bg);
+            return reinterpret_cast<LRESULT>(app->br_bg);
+        }
+
+        case WM_CTLCOLOREDIT: {
+            if (!app) break;
+            HDC dc = reinterpret_cast<HDC>(wp);
+            SetTextColor(dc, app->pal.ink);
+            SetBkColor(dc, app->pal.surface);
+            return reinterpret_cast<LRESULT>(app->br_surface);
+        }
+
+        case WM_CTLCOLORBTN: {
+            if (!app) break;
+            HDC dc = reinterpret_cast<HDC>(wp);
+            HWND ctrl = reinterpret_cast<HWND>(lp);
+            if (ctrl == app->chk_autostart) {
+                SetTextColor(dc, app->pal.ink);
+                SetBkColor(dc, app->pal.bar);
+                return reinterpret_cast<LRESULT>(app->br_bar);
+            }
+            return reinterpret_cast<LRESULT>(app->br_bg);
+        }
+
         case WM_SIZE:
             if (app && wp != SIZE_MINIMIZED) app->layout(LOWORD(lp), HIWORD(lp));
             return 0;
@@ -701,8 +876,28 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_NOTIFY: {
             if (!app) break;
             auto* hdr = reinterpret_cast<NMHDR*>(lp);
-            if (hdr->idFrom == ID_TABS && hdr->code == TCN_SELCHANGE) {
-                app->switch_tab(TabCtrl_GetCurSel(app->tabs));
+            if ((hdr->idFrom == ID_LV_TASKS || hdr->idFrom == ID_LV_RUNS) && hdr->code == NM_CUSTOMDRAW) {
+                auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lp);
+                if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW;
+                if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
+                    int status_col = (hdr->idFrom == ID_LV_TASKS) ? 1 : 2;
+                    if (cd->iSubItem == status_col) {
+                        wchar_t buf[64]{};
+                        ListView_GetItemText(hdr->hwndFrom, static_cast<int>(cd->nmcd.dwItemSpec), status_col, buf, 64);
+                        std::wstring s(buf);
+                        if (s == L"success") cd->clrText = app->pal.ok_text;
+                        else if (s == L"partial") cd->clrText = app->pal.warn_text;
+                        else if (s == L"failed") cd->clrText = app->pal.err_text;
+                        else if (s == L"Respaldando..." || s == L"running") cd->clrText = app->pal.accent;
+                        else cd->clrText = app->pal.muted;
+                    } else {
+                        cd->clrText = app->pal.ink;
+                    }
+                    cd->clrTextBk = app->pal.surface;
+                    return CDRF_NEWFONT;
+                }
+                return CDRF_DODEFAULT;
             } else if (hdr->idFrom == ID_LV_EXP_SNAPS && hdr->code == LVN_ITEMCHANGED) {
                 auto* nm = reinterpret_cast<NMLISTVIEW*>(lp);
                 if ((nm->uNewState & LVIS_SELECTED) && nm->iItem >= 0 && static_cast<size_t>(nm->iItem) < app->exp_snaps.size()) {
@@ -765,7 +960,13 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int id = LOWORD(wp);
             int code = HIWORD(wp);
 
-            if (id == ID_TRAY_SHOW) {
+            if (id >= ID_NAV_TASKS && id <= ID_NAV_RUNS) {
+                app->switch_tab(id - ID_NAV_TASKS);
+            } else if (id == ID_BTN_THEME) {
+                bool next_dark = !app->dark_mode;
+                aoni::gui::set_dark_mode(next_dark);
+                app->apply_theme(next_dark);
+            } else if (id == ID_TRAY_SHOW) {
                 ShowWindow(hwnd, SW_RESTORE);
                 SetForegroundWindow(hwnd);
             } else if (id == ID_TRAY_QUIT) {
@@ -970,68 +1171,77 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
 
-    WNDCLASSW wc{};
+    WNDCLASSEXW wc{sizeof(wc)};
     wc.lpfnWndProc = main_wnd_proc;
     wc.hInstance = hinst;
-    wc.hIcon = LoadIconW(nullptr, IDI_SHIELD);
+    wc.hIcon = static_cast<HICON>(LoadImageW(hinst, MAKEINTRESOURCEW(IDI_AONI_APP), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(hinst, MAKEINTRESOURCEW(IDI_AONI_APP), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+    if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_SHIELD);
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.hbrBackground = nullptr;
     wc.lpszClassName = L"AoniBackupMainWin";
-    RegisterClassW(&wc);
+    RegisterClassExW(&wc);
 
     MainApp app;
+    app.icon_app = wc.hIcon;
+    app.icon_small = wc.hIconSm ? wc.hIconSm : wc.hIcon;
     app.font_ui = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    app.font_bold = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    app.font_title = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
     app.font_mono = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
 
     app.hwnd = CreateWindowExW(
-        0, L"AoniBackupMainWin", L"AoniBackup — C++20 x64",
-        WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1140, 740,
+        0, L"AoniBackupMainWin", L"AoniBackup",
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT, CW_USEDEFAULT, 1160, 750,
         nullptr, nullptr, hinst, nullptr);
     SetWindowLongPtrW(app.hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&app));
 
-    // Tabs
-    app.tabs = CreateWindowW(WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, 100, 100, app.hwnd, reinterpret_cast<HMENU>(ID_TABS), hinst, nullptr);
-    auto add_tab = [&](int i, const wchar_t* title) {
-        TCITEMW ti{};
-        ti.mask = TCIF_TEXT;
-        ti.pszText = const_cast<wchar_t*>(title);
-        TabCtrl_InsertItem(app.tabs, i, &ti);
+    auto make_btn = [&](const wchar_t* label, int id, DWORD extra_style = 0) {
+        HWND b = CreateWindowW(
+            L"BUTTON", label,
+            WS_CHILD | BS_OWNERDRAW | WS_TABSTOP | extra_style,
+            0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hinst, nullptr);
+        aoni::gui::make_flat_button(b);
+        return b;
     };
-    add_tab(0, L"Tareas");
-    add_tab(1, L"Explorador de Backups");
-    add_tab(2, L"Destinos");
-    add_tab(3, L"Historial y Logs");
 
-    app.status_bar = CreateWindowW(L"STATIC", L"  Planificador activo · Cerrar minimiza a la bandeja", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 100, 24, app.hwnd, nullptr, hinst, nullptr);
+    // Chucao-inspired Top Navigation Bar
+    app.btn_nav[0] = make_btn(L"Tareas", ID_NAV_TASKS, WS_VISIBLE);
+    app.btn_nav[1] = make_btn(L"Explorador", ID_NAV_EXPLORER, WS_VISIBLE);
+    app.btn_nav[2] = make_btn(L"Destinos", ID_NAV_DESTS, WS_VISIBLE);
+    app.btn_nav[3] = make_btn(L"Historial", ID_NAV_RUNS, WS_VISIBLE);
+    app.btn_theme = make_btn(L"☾ Oscuro", ID_BTN_THEME, WS_VISIBLE);
+
+    app.status_bar = CreateWindowW(L"STATIC", L"  Planificador activo · Cerrar minimiza a la bandeja · Ctrl+1..4 tabs · Ctrl+D tema", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 100, 24, app.hwnd, nullptr, hinst, nullptr);
     app.progress_bar = CreateWindowW(PROGRESS_CLASSW, L"", WS_CHILD | PBS_SMOOTH, 0, 0, 100, 18, app.hwnd, nullptr, hinst, nullptr);
     SendMessageW(app.progress_bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
     app.chk_autostart = CreateWindowW(L"BUTTON", L"Iniciar con Windows", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 160, 22, app.hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), hinst, nullptr);
     SendMessageW(app.chk_autostart, BM_SETCHECK, aoni::gui::get_autostart() ? BST_CHECKED : BST_UNCHECKED, 0);
 
     // Tab 0: Tasks
-    app.btn_task_new = CreateWindowW(L"BUTTON", L"+ Nueva tarea", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_TASK_NEW), hinst, nullptr);
-    app.btn_task_run = CreateWindowW(L"BUTTON", L"▶ Respaldar ahora", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_TASK_RUN), hinst, nullptr);
-    app.btn_task_cancel = CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_DISABLED, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_TASK_CANCEL), hinst, nullptr);
-    app.btn_task_edit = CreateWindowW(L"BUTTON", L"Editar", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_TASK_EDIT), hinst, nullptr);
-    app.btn_task_del = CreateWindowW(L"BUTTON", L"Eliminar", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_TASK_DEL), hinst, nullptr);
+    app.btn_task_new = make_btn(L"+ Nueva tarea", ID_BTN_TASK_NEW, WS_VISIBLE);
+    app.btn_task_run = make_btn(L"▶ Respaldar ahora", ID_BTN_TASK_RUN, WS_VISIBLE);
+    app.btn_task_cancel = make_btn(L"Cancelar", ID_BTN_TASK_CANCEL, WS_VISIBLE | WS_DISABLED);
+    app.btn_task_edit = make_btn(L"Editar", ID_BTN_TASK_EDIT, WS_VISIBLE);
+    app.btn_task_del = make_btn(L"Eliminar", ID_BTN_TASK_DEL, WS_VISIBLE);
     app.lv_tasks = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_TASKS), hinst, nullptr);
-    ListView_SetExtendedListViewStyle(app.lv_tasks, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
-    lv_add_col(app.lv_tasks, 0, L"Tarea", 150);
-    lv_add_col(app.lv_tasks, 1, L"Estado", 100);
+    ListView_SetExtendedListViewStyle(app.lv_tasks, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    lv_add_col(app.lv_tasks, 0, L"Tarea", 155);
+    lv_add_col(app.lv_tasks, 1, L"Estado", 105);
     lv_add_col(app.lv_tasks, 2, L"Orígenes", 260);
     lv_add_col(app.lv_tasks, 3, L"Destinos", 160);
-    lv_add_col(app.lv_tasks, 4, L"Programación", 110);
+    lv_add_col(app.lv_tasks, 4, L"Programación", 115);
     lv_add_col(app.lv_tasks, 5, L"Retención", 110);
-    lv_add_col(app.lv_tasks, 6, L"Última ejecución", 140);
+    lv_add_col(app.lv_tasks, 6, L"Última ejecución", 145);
 
     // Tab 1: Explorer
     app.cb_exp_repo = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_CB_EXP_REPO), hinst, nullptr);
-    app.btn_exp_refresh = CreateWindowW(L"BUTTON", L"Actualizar", WS_CHILD, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_EXP_REFRESH), hinst, nullptr);
-    app.btn_exp_newrepo = CreateWindowW(L"BUTTON", L"+ Nuevo destino", WS_CHILD, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_EXP_NEWREPO), hinst, nullptr);
-    app.btn_exp_open = CreateWindowW(L"BUTTON", L"Abrir archivo", WS_CHILD, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_EXP_OPEN), hinst, nullptr);
-    app.btn_exp_restore_sel = CreateWindowW(L"BUTTON", L"Restaurar selección", WS_CHILD, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_EXP_RESTORE_SEL), hinst, nullptr);
-    app.btn_exp_restore_all = CreateWindowW(L"BUTTON", L"Restaurar snapshot", WS_CHILD, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_EXP_RESTORE_ALL), hinst, nullptr);
+    app.btn_exp_refresh = make_btn(L"Actualizar", ID_BTN_EXP_REFRESH);
+    app.btn_exp_newrepo = make_btn(L"+ Nuevo destino", ID_BTN_EXP_NEWREPO);
+    app.btn_exp_open = make_btn(L"Abrir archivo", ID_BTN_EXP_OPEN);
+    app.btn_exp_restore_sel = make_btn(L"Restaurar selección", ID_BTN_EXP_RESTORE_SEL);
+    app.btn_exp_restore_all = make_btn(L"Restaurar snapshot", ID_BTN_EXP_RESTORE_ALL);
 
     app.lv_exp_snaps = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_EXP_SNAPS), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_exp_snaps, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
@@ -1041,7 +1251,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     lv_add_col(app.lv_exp_snaps, 3, L"Tamaño", 70);
 
     app.edit_exp_search = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_EXP_SEARCH), hinst, nullptr);
-    SendMessageW(app.edit_exp_search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Buscar archivo o carpeta (doble clic para abrir sin extraer)..."));
+    SendMessageW(app.edit_exp_search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Buscar archivo o carpeta (Ctrl+F · doble clic para abrir sin extraer)..."));
 
     app.lv_exp_files = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_OWNERDATA, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_EXP_FILES), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_exp_files, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
@@ -1051,11 +1261,11 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.edit_exp_preview = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_EXP_PREVIEW), hinst, nullptr);
 
     // Tab 2: Destinations
-    app.btn_dest_new = CreateWindowW(L"BUTTON", L"+ Nuevo destino", WS_CHILD, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_DEST_NEW), hinst, nullptr);
-    app.btn_dest_check = CreateWindowW(L"BUTTON", L"Verificar integridad", WS_CHILD, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_DEST_CHECK), hinst, nullptr);
-    app.btn_dest_del = CreateWindowW(L"BUTTON", L"Quitar", WS_CHILD, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_DEST_DEL), hinst, nullptr);
+    app.btn_dest_new = make_btn(L"+ Nuevo destino", ID_BTN_DEST_NEW);
+    app.btn_dest_check = make_btn(L"Verificar integridad", ID_BTN_DEST_CHECK);
+    app.btn_dest_del = make_btn(L"Quitar", ID_BTN_DEST_DEL);
     app.lv_dests = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_DESTS), hinst, nullptr);
-    ListView_SetExtendedListViewStyle(app.lv_dests, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
+    ListView_SetExtendedListViewStyle(app.lv_dests, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     lv_add_col(app.lv_dests, 0, L"Nombre", 160);
     lv_add_col(app.lv_dests, 1, L"Ubicación", 360);
     lv_add_col(app.lv_dests, 2, L"Protección", 180);
@@ -1063,10 +1273,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     lv_add_col(app.lv_dests, 4, L"Creado", 160);
 
     // Tab 3: Runs & Logs
-    app.btn_run_refresh = CreateWindowW(L"BUTTON", L"Actualizar", WS_CHILD, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_RUN_REFRESH), hinst, nullptr);
-    app.btn_run_export = CreateWindowW(L"BUTTON", L"Exportar configuración (sin claves)", WS_CHILD, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_RUN_EXPORT), hinst, nullptr);
+    app.btn_run_refresh = make_btn(L"Actualizar", ID_BTN_RUN_REFRESH);
+    app.btn_run_export = make_btn(L"Exportar configuración (sin claves)", ID_BTN_RUN_EXPORT);
     app.lv_runs = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_RUNS), hinst, nullptr);
-    ListView_SetExtendedListViewStyle(app.lv_runs, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
+    ListView_SetExtendedListViewStyle(app.lv_runs, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     lv_add_col(app.lv_runs, 0, L"Tarea", 180);
     lv_add_col(app.lv_runs, 1, L"Inicio", 160);
     lv_add_col(app.lv_runs, 2, L"Estado", 100);
@@ -1082,6 +1292,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     SendMessageW(app.edit_run_logs, WM_SETFONT, reinterpret_cast<WPARAM>(app.font_mono), TRUE);
 
     app.setup_tray();
+    app.apply_theme(aoni::gui::get_dark_mode());
     app.reload_db();
     app.switch_tab(0);
 
@@ -1099,11 +1310,43 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        // Global keyboard shortcuts (Ctrl+1..4, Ctrl+N, Ctrl+F, Ctrl+D, F5)
+        if (msg.message == WM_KEYDOWN && GetActiveWindow() == app.hwnd) {
+            bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (ctrl && msg.wParam >= '1' && msg.wParam <= '4') {
+                app.switch_tab(static_cast<int>(msg.wParam - '1'));
+                continue;
+            }
+            if (ctrl && (msg.wParam == 'D' || msg.wParam == 'd')) {
+                SendMessageW(app.hwnd, WM_COMMAND, ID_BTN_THEME, 0);
+                continue;
+            }
+            if (ctrl && (msg.wParam == 'F' || msg.wParam == 'f')) {
+                if (app.active_tab != 1) app.switch_tab(1);
+                SetFocus(app.edit_exp_search);
+                continue;
+            }
+            if (ctrl && (msg.wParam == 'N' || msg.wParam == 'n')) {
+                if (app.active_tab == 2) SendMessageW(app.hwnd, WM_COMMAND, ID_BTN_DEST_NEW, 0);
+                else SendMessageW(app.hwnd, WM_COMMAND, ID_BTN_TASK_NEW, 0);
+                continue;
+            }
+            if (msg.wParam == VK_F5) {
+                if (app.active_tab == 1) SendMessageW(app.hwnd, WM_COMMAND, ID_BTN_EXP_REFRESH, 0);
+                else app.reload_db();
+                continue;
+            }
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
+    if (app.br_bg) DeleteObject(app.br_bg);
+    if (app.br_bar) DeleteObject(app.br_bar);
+    if (app.br_surface) DeleteObject(app.br_surface);
     DeleteObject(app.font_ui);
+    DeleteObject(app.font_bold);
+    DeleteObject(app.font_title);
     DeleteObject(app.font_mono);
     CoUninitialize();
     CloseHandle(single_mutex);
