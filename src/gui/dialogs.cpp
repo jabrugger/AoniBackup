@@ -1,0 +1,651 @@
+#include "gui/dialogs.hpp"
+#include "core/crypto.hpp"
+
+#include <commctrl.h>
+#include <shobjidl.h>
+
+#include <algorithm>
+#include <sstream>
+
+namespace aoni::gui {
+
+namespace {
+
+std::string get_win_text(HWND h) {
+    int len = GetWindowTextLengthW(h);
+    if (len <= 0) return {};
+    std::wstring w(static_cast<size_t>(len), L'\0');
+    GetWindowTextW(h, w.data(), len + 1);
+    return wide_to_utf8(w);
+}
+
+void set_font_all(HWND parent, HFONT font) {
+    EnumChildWindows(
+        parent,
+        [](HWND child, LPARAM lp) -> BOOL {
+            SendMessageW(child, WM_SETFONT, static_cast<WPARAM>(lp), TRUE);
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(font));
+}
+
+void center_window(HWND hwnd, HWND owner) {
+    RECT rc{}, orc{};
+    GetWindowRect(hwnd, &rc);
+    if (owner && GetWindowRect(owner, &orc)) {
+        int x = orc.left + ((orc.right - orc.left) - (rc.right - rc.left)) / 2;
+        int y = orc.top + ((orc.bottom - orc.top) - (rc.bottom - rc.top)) / 2;
+        SetWindowPos(hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    }
+}
+
+void run_modal_loop(HWND dlg, HWND owner, bool& running) {
+    if (owner) EnableWindow(owner, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+
+    MSG msg{};
+    while (running && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    if (owner) {
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+    }
+    DestroyWindow(dlg);
+}
+
+} // namespace
+
+std::optional<std::string> pick_folder_dialog(HWND owner, const wchar_t* title) {
+    IFileOpenDialog* pfd = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pfd)))) {
+        return std::nullopt;
+    }
+    DWORD opts = 0;
+    pfd->GetOptions(&opts);
+    pfd->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    if (title) pfd->SetTitle(title);
+
+    std::optional<std::string> result;
+    if (SUCCEEDED(pfd->Show(owner))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(pfd->GetResult(&item))) {
+            PWSTR psz = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &psz))) {
+                result = wide_to_utf8(psz);
+                CoTaskMemFree(psz);
+            }
+            item->Release();
+        }
+    }
+    pfd->Release();
+    return result;
+}
+
+std::optional<std::string> save_json_dialog(HWND owner, const wchar_t* default_name) {
+    IFileSaveDialog* pfd = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pfd)))) {
+        return std::nullopt;
+    }
+    COMDLG_FILTERSPEC spec[] = {{L"JSON (*.json)", L"*.json"}};
+    pfd->SetFileTypes(1, spec);
+    pfd->SetDefaultExtension(L"json");
+    if (default_name) pfd->SetFileName(default_name);
+
+    std::optional<std::string> result;
+    if (SUCCEEDED(pfd->Show(owner))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(pfd->GetResult(&item))) {
+            PWSTR psz = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &psz))) {
+                result = wide_to_utf8(psz);
+                CoTaskMemFree(psz);
+            }
+            item->Release();
+        }
+    }
+    pfd->Release();
+    return result;
+}
+
+void copy_text_to_clipboard(HWND owner, const std::string& text) {
+    std::wstring w = utf8_to_wide(text);
+    if (!OpenClipboard(owner)) return;
+    EmptyClipboard();
+    size_t bytes = (w.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (hg) {
+        void* p = GlobalLock(hg);
+        if (p) {
+            std::memcpy(p, w.c_str(), bytes);
+            GlobalUnlock(hg);
+            SetClipboardData(CF_UNICODETEXT, hg);
+        }
+    }
+    CloseClipboard();
+}
+
+bool get_autostart() {
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &hk) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0, size = 0;
+    bool exists = (RegQueryValueExW(hk, L"AoniBackup", nullptr, &type, nullptr, &size) == ERROR_SUCCESS);
+    RegCloseKey(hk);
+    return exists;
+}
+
+bool set_autostart(bool enabled) {
+    HKEY hk = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    bool ok = false;
+    if (enabled) {
+        wchar_t exe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring val = std::wstring(L"\"") + exe + L"\" --minimized";
+        ok = (RegSetValueExW(hk, L"AoniBackup", 0, REG_SZ, reinterpret_cast<const BYTE*>(val.c_str()),
+                             static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
+    } else {
+        LSTATUS st = RegDeleteValueW(hk, L"AoniBackup");
+        ok = (st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND);
+    }
+    RegCloseKey(hk);
+    return ok;
+}
+
+// ============================================================================
+// Modal 1: Add Destination Repository (generic storage types)
+// ============================================================================
+
+namespace {
+struct AddRepoState {
+    bool running = true;
+    bool accepted = false;
+    NewRepoFormResult res;
+    HWND combo_kind = nullptr;
+    HWND lbl_hint = nullptr;
+    HWND edit_path = nullptr;
+    HWND edit_name = nullptr;
+    HWND edit_zstd = nullptr;
+    HWND edit_minfree = nullptr;
+    HWND edit_key = nullptr;
+};
+
+const wchar_t* storage_hint(int idx) {
+    switch (idx) {
+        case 1: return L"Carpeta compartida en otro equipo o NAS de tu red (ej: \\\\servidor\\backups\\AoniBackup).";
+        case 2: return L"Cualquier unidad o carpeta sincronizada en la nube montada en Windows.";
+        default: return L"Disco interno, disco externo USB o partición local (ej: D:\\Backups\\AoniBackup).";
+    }
+}
+
+LRESULT CALLBACK add_repo_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<AddRepoState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_COMMAND: {
+            int id = LOWORD(wp);
+            int code = HIWORD(wp);
+            if (!st) break;
+            if (id == 101 && code == CBN_SELCHANGE) {
+                int sel = static_cast<int>(SendMessageW(st->combo_kind, CB_GETCURSEL, 0, 0));
+                SetWindowTextW(st->lbl_hint, storage_hint(sel));
+            } else if (id == 102) {
+                if (auto p = pick_folder_dialog(hwnd, L"Elegir carpeta destino del almacenamiento")) {
+                    SetWindowTextW(st->edit_path, utf8_to_wide(*p).c_str());
+                    if (get_win_text(st->edit_name).empty()) {
+                        size_t slash = p->find_last_of("\\/");
+                        std::string def_name = (slash != std::string::npos && slash + 1 < p->size()) ? p->substr(slash + 1) : "Destino";
+                        SetWindowTextW(st->edit_name, utf8_to_wide(def_name).c_str());
+                    }
+                }
+            } else if (id == IDOK) {
+                std::string name = get_win_text(st->edit_name);
+                std::string path = get_win_text(st->edit_path);
+                if (name.empty() || path.empty()) {
+                    MessageBoxW(hwnd, L"Completá el nombre y la ubicación del destino.", L"AoniBackup", MB_ICONWARNING);
+                    return 0;
+                }
+                st->res.name = name;
+                st->res.path = path;
+                try { st->res.zstd_level = std::clamp(std::stoi(get_win_text(st->edit_zstd)), 1, 22); } catch (...) { st->res.zstd_level = 3; }
+                try {
+                    uint64_t mib = std::stoull(get_win_text(st->edit_minfree));
+                    if (mib > 0) st->res.min_free_bytes = mib * 1024ULL * 1024ULL;
+                } catch (...) {}
+                std::string k = get_win_text(st->edit_key);
+                if (!k.empty()) st->res.existing_key = k;
+                st->accepted = true;
+                st->running = false;
+            } else if (id == IDCANCEL) {
+                st->running = false;
+            }
+            return 0;
+        }
+        case WM_CLOSE:
+            if (st) st->running = false;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+} // namespace
+
+std::optional<NewRepoFormResult> show_add_repo_dialog(HWND owner, HFONT font) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = add_repo_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"AoniAddRepoDlg";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+
+    AddRepoState st;
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"AoniAddRepoDlg", L"Nuevo destino de almacenamiento",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        0, 0, 560, 385, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
+
+    int y = 14;
+    CreateWindowW(L"STATIC", L"Tipo de almacenamiento:", WS_CHILD | WS_VISIBLE, 16, y, 520, 18, dlg, nullptr, nullptr, nullptr);
+    y += 20;
+    st.combo_kind = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP, 16, y, 512, 120, dlg, reinterpret_cast<HMENU>(101), nullptr, nullptr);
+    SendMessageW(st.combo_kind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Disco local / USB"));
+    SendMessageW(st.combo_kind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Red local (SMB / UNC)"));
+    SendMessageW(st.combo_kind, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Unidad o carpeta en la nube"));
+    SendMessageW(st.combo_kind, CB_SETCURSEL, 0, 0);
+    y += 28;
+    st.lbl_hint = CreateWindowW(L"STATIC", storage_hint(0), WS_CHILD | WS_VISIBLE, 16, y, 512, 30, dlg, nullptr, nullptr, nullptr);
+    y += 34;
+
+    CreateWindowW(L"STATIC", L"Ubicación:", WS_CHILD | WS_VISIBLE, 16, y, 512, 18, dlg, nullptr, nullptr, nullptr);
+    y += 20;
+    st.edit_path = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 16, y, 404, 24, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Elegir...", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 428, y, 100, 24, dlg, reinterpret_cast<HMENU>(102), nullptr, nullptr);
+    y += 34;
+
+    CreateWindowW(L"STATIC", L"Nombre para identificar este destino:", WS_CHILD | WS_VISIBLE, 16, y, 512, 18, dlg, nullptr, nullptr, nullptr);
+    y += 20;
+    st.edit_name = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 16, y, 512, 24, dlg, nullptr, nullptr, nullptr);
+    y += 34;
+
+    CreateWindowW(L"STATIC", L"Compresión zstd (1-22):", WS_CHILD | WS_VISIBLE, 16, y, 170, 18, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"STATIC", L"Espacio libre mínimo (MiB):", WS_CHILD | WS_VISIBLE, 210, y, 200, 18, dlg, nullptr, nullptr, nullptr);
+    y += 20;
+    st.edit_zstd = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"3", WS_CHILD | WS_VISIBLE | ES_NUMBER | WS_TABSTOP, 16, y, 120, 24, dlg, nullptr, nullptr, nullptr);
+    st.edit_minfree = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"512", WS_CHILD | WS_VISIBLE | ES_NUMBER | WS_TABSTOP, 210, y, 140, 24, dlg, nullptr, nullptr, nullptr);
+    y += 34;
+
+    CreateWindowW(L"STATIC", L"Recovery Key existente (opcional — solo para conectar un backup ya creado):", WS_CHILD | WS_VISIBLE, 16, y, 512, 18, dlg, nullptr, nullptr, nullptr);
+    y += 20;
+    st.edit_key = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 16, y, 512, 24, dlg, nullptr, nullptr, nullptr);
+    y += 38;
+
+    CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 318, y, 96, 28, dlg, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Inicializar", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, 424, y, 104, 28, dlg, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
+
+    set_font_all(dlg, font);
+    center_window(dlg, owner);
+    run_modal_loop(dlg, owner, st.running);
+
+    if (st.accepted) return st.res;
+    return std::nullopt;
+}
+
+// ============================================================================
+// Modal 2: Recovery Key Popup
+// ============================================================================
+
+namespace {
+struct RecKeyState {
+    bool running = true;
+    std::string key;
+};
+
+LRESULT CALLBACK rec_key_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<RecKeyState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_COMMAND && st) {
+        if (LOWORD(wp) == 201) {
+            copy_text_to_clipboard(hwnd, st->key);
+            MessageBoxW(hwnd, L"Recovery Key copiada al portapapeles.", L"AoniBackup", MB_ICONINFORMATION);
+        } else if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL) {
+            st->running = false;
+        }
+        return 0;
+    }
+    if (msg == WM_CLOSE && st) {
+        st->running = false;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+} // namespace
+
+void show_recovery_key_dialog(HWND owner, HFONT font, const std::string& repo_name, const std::string& key) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = rec_key_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"AoniRecKeyDlg";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+
+    RecKeyState st;
+    st.key = key;
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"AoniRecKeyDlg", L"Guardá tu Recovery Key",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        0, 0, 560, 220, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
+
+    std::wstring msg = L"El destino \"" + utf8_to_wide(repo_name) +
+        L"\" quedó cifrado con AES-256-GCM y su clave ya se guardó en Windows Credential Manager. "
+        L"Copiá esta Recovery Key en un lugar seguro para recuperar tus backups desde otro equipo:";
+    CreateWindowW(L"STATIC", msg.c_str(), WS_CHILD | WS_VISIBLE, 16, 14, 512, 52, dlg, nullptr, nullptr, nullptr);
+
+    CreateWindowExW(
+        WS_EX_CLIENTEDGE, L"EDIT", utf8_to_wide(key).c_str(),
+        WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL,
+        16, 74, 512, 26, dlg, nullptr, nullptr, nullptr);
+
+    CreateWindowW(L"BUTTON", L"Copiar clave", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 304, 126, 110, 28, dlg, reinterpret_cast<HMENU>(201), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Continuar", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, 424, 126, 104, 28, dlg, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
+
+    set_font_all(dlg, font);
+    center_window(dlg, owner);
+    run_modal_loop(dlg, owner, st.running);
+}
+
+// ============================================================================
+// Modal 3: Task Editor (with inline "+ Nuevo destino" button!)
+// ============================================================================
+
+namespace {
+struct TaskDlgState {
+    bool running = true;
+    bool accepted = false;
+    TaskConfig result;
+    std::optional<TaskConfig> existing;
+    std::vector<RepositoryConfig>* repos = nullptr;
+    const std::function<std::optional<RepositoryConfig>(HWND)>* on_create_repo = nullptr;
+
+    HWND edit_name = nullptr;
+    HWND chk_enabled = nullptr;
+    HWND edit_new_src = nullptr;
+    HWND list_sources = nullptr;
+    HWND list_dests = nullptr;
+    HWND combo_sched = nullptr;
+    HWND edit_hour = nullptr;
+    HWND edit_min = nullptr;
+    HWND edit_interval = nullptr;
+    HWND edit_daily = nullptr;
+    HWND edit_monthly = nullptr;
+    HWND edit_excludes = nullptr;
+};
+
+void refresh_dest_checklist(TaskDlgState* st, const std::vector<std::string>& selected_ids) {
+    ListView_DeleteAllItems(st->list_dests);
+    for (size_t i = 0; i < st->repos->size(); ++i) {
+        const auto& r = (*st->repos)[i];
+        std::wstring label = utf8_to_wide(r.name + "  (" + r.path + ")");
+        LVITEMW item{};
+        item.mask = LVIF_TEXT;
+        item.iItem = static_cast<int>(i);
+        item.pszText = label.data();
+        ListView_InsertItem(st->list_dests, &item);
+        bool checked = std::find(selected_ids.begin(), selected_ids.end(), r.id) != selected_ids.end();
+        ListView_SetCheckState(st->list_dests, static_cast<int>(i), checked ? TRUE : FALSE);
+    }
+}
+
+std::vector<std::string> get_checked_dest_ids(TaskDlgState* st) {
+    std::vector<std::string> ids;
+    for (size_t i = 0; i < st->repos->size(); ++i) {
+        if (ListView_GetCheckState(st->list_dests, static_cast<int>(i))) {
+            ids.push_back((*st->repos)[i].id);
+        }
+    }
+    return ids;
+}
+
+LRESULT CALLBACK task_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<TaskDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_COMMAND: {
+            if (!st) break;
+            int id = LOWORD(wp);
+            if (id == 301) { // Add manual source
+                std::string s = get_win_text(st->edit_new_src);
+                if (!s.empty()) {
+                    SendMessageW(st->list_sources, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(utf8_to_wide(s).c_str()));
+                    SetWindowTextW(st->edit_new_src, L"");
+                }
+            } else if (id == 302) { // Pick folder source
+                if (auto p = pick_folder_dialog(hwnd, L"Elegir carpeta de origen a respaldar")) {
+                    SendMessageW(st->list_sources, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(utf8_to_wide(*p).c_str()));
+                }
+            } else if (id == 303) { // Remove selected source
+                int sel = static_cast<int>(SendMessageW(st->list_sources, LB_GETCURSEL, 0, 0));
+                if (sel >= 0) SendMessageW(st->list_sources, LB_DELETESTRING, sel, 0);
+            } else if (id == 304) { // Inline "+ Nuevo destino"!
+                if (st->on_create_repo && *st->on_create_repo) {
+                    auto checked = get_checked_dest_ids(st);
+                    if (auto new_repo = (*st->on_create_repo)(hwnd)) {
+                        checked.push_back(new_repo->id);
+                        refresh_dest_checklist(st, checked);
+                    }
+                }
+            } else if (id == IDOK) {
+                std::string name = get_win_text(st->edit_name);
+                if (name.empty()) {
+                    MessageBoxW(hwnd, L"Ingresá un nombre para la tarea.", L"AoniBackup", MB_ICONWARNING);
+                    return 0;
+                }
+                std::vector<std::string> sources;
+                int cnt = static_cast<int>(SendMessageW(st->list_sources, LB_GETCOUNT, 0, 0));
+                for (int i = 0; i < cnt; ++i) {
+                    int len = static_cast<int>(SendMessageW(st->list_sources, LB_GETTEXTLEN, i, 0));
+                    std::wstring buf(static_cast<size_t>(len), L'\0');
+                    SendMessageW(st->list_sources, LB_GETTEXT, i, reinterpret_cast<LPARAM>(buf.data()));
+                    sources.push_back(wide_to_utf8(buf));
+                }
+                if (sources.empty()) {
+                    MessageBoxW(hwnd, L"Agregá al menos una carpeta de origen.", L"AoniBackup", MB_ICONWARNING);
+                    return 0;
+                }
+                auto dest_ids = get_checked_dest_ids(st);
+                if (dest_ids.empty()) {
+                    MessageBoxW(hwnd, L"Marcá o creá al menos un destino de almacenamiento.", L"AoniBackup", MB_ICONWARNING);
+                    return 0;
+                }
+
+                TaskConfig t;
+                std::string now = now_utc_iso();
+                if (st->existing) {
+                    t = *st->existing;
+                    t.updated_at = now;
+                } else {
+                    t.id = generate_uuid_v4();
+                    t.created_at = now;
+                    t.updated_at = now;
+                }
+                t.name = name;
+                t.enabled = (SendMessageW(st->chk_enabled, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                t.sources = std::move(sources);
+                t.repository_ids = std::move(dest_ids);
+
+                int sk = static_cast<int>(SendMessageW(st->combo_sched, CB_GETCURSEL, 0, 0));
+                t.schedule = ScheduleConfig{};
+                try { t.schedule.hour = std::clamp(std::stoi(get_win_text(st->edit_hour)), 0, 23); } catch (...) {}
+                try { t.schedule.minute = std::clamp(std::stoi(get_win_text(st->edit_min)), 0, 59); } catch (...) {}
+                try { t.schedule.interval_minutes = std::max(5, std::stoi(get_win_text(st->edit_interval))); } catch (...) {}
+                if (sk == 0) t.schedule.kind = ScheduleKind::Daily;
+                else if (sk == 1) { t.schedule.kind = ScheduleKind::Weekly; t.schedule.days = {1,2,3,4,5}; }
+                else if (sk == 2) t.schedule.kind = ScheduleKind::Interval;
+                else t.schedule.kind = ScheduleKind::Manual;
+
+                try { t.retention.daily_min_days = std::max(1u, static_cast<uint32_t>(std::stoul(get_win_text(st->edit_daily)))); } catch (...) {}
+                try { t.retention.monthly_distinct_keep = static_cast<uint32_t>(std::stoul(get_win_text(st->edit_monthly))); } catch (...) {}
+                t.retention.auto_prune = true;
+
+                t.excludes.clear();
+                std::istringstream iss(get_win_text(st->edit_excludes));
+                std::string line;
+                while (std::getline(iss, line)) {
+                    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                    if (!line.empty()) t.excludes.push_back(line);
+                }
+
+                st->result = std::move(t);
+                st->accepted = true;
+                st->running = false;
+            } else if (id == IDCANCEL) {
+                st->running = false;
+            }
+            return 0;
+        }
+        case WM_CLOSE:
+            if (st) st->running = false;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+} // namespace
+
+std::optional<TaskConfig> show_task_editor_dialog(
+    HWND owner,
+    HFONT font,
+    const std::optional<TaskConfig>& existing,
+    std::vector<RepositoryConfig>& repos,
+    const std::function<std::optional<RepositoryConfig>(HWND)>& on_create_repo_inline) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = task_dlg_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"AoniTaskDlg";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+
+    TaskDlgState st;
+    st.existing = existing;
+    st.repos = &repos;
+    st.on_create_repo = &on_create_repo_inline;
+
+    std::wstring title = existing ? (L"Editar tarea: " + utf8_to_wide(existing->name)) : L"Nueva tarea de backup";
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"AoniTaskDlg", title.c_str(),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        0, 0, 620, 560, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
+
+    int y = 12;
+    CreateWindowW(L"STATIC", L"Nombre:", WS_CHILD | WS_VISIBLE, 16, y + 3, 60, 18, dlg, nullptr, nullptr, nullptr);
+    st.edit_name = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", existing ? utf8_to_wide(existing->name).c_str() : L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 80, y, 420, 24, dlg, nullptr, nullptr, nullptr);
+    st.chk_enabled = CreateWindowW(L"BUTTON", L"Activa", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 512, y + 2, 80, 20, dlg, nullptr, nullptr, nullptr);
+    SendMessageW(st.chk_enabled, BM_SETCHECK, (!existing || existing->enabled) ? BST_CHECKED : BST_UNCHECKED, 0);
+    y += 34;
+
+    CreateWindowW(L"STATIC", L"Qué respaldar (carpetas locales o rutas \\\\servidor\\carpeta):", WS_CHILD | WS_VISIBLE, 16, y, 570, 18, dlg, nullptr, nullptr, nullptr);
+    y += 20;
+    st.edit_new_src = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 16, y, 320, 24, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Agregar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 344, y, 74, 24, dlg, reinterpret_cast<HMENU>(301), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Elegir...", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 424, y, 80, 24, dlg, reinterpret_cast<HMENU>(302), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Quitar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 510, y, 76, 24, dlg, reinterpret_cast<HMENU>(303), nullptr, nullptr);
+    y += 28;
+    st.list_sources = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOINTEGRALHEIGHT, 16, y, 570, 74, dlg, nullptr, nullptr, nullptr);
+    if (existing) {
+        for (const auto& s : existing->sources) {
+            SendMessageW(st.list_sources, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(utf8_to_wide(s).c_str()));
+        }
+    }
+    y += 82;
+
+    CreateWindowW(L"STATIC", L"Dónde guardar (uno o varios destinos simultáneos):", WS_CHILD | WS_VISIBLE, 16, y + 3, 420, 18, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"+ Nuevo destino", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 456, y, 130, 24, dlg, reinterpret_cast<HMENU>(304), nullptr, nullptr);
+    y += 28;
+    st.list_dests = CreateWindowExW(
+        WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+        WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL,
+        16, y, 570, 88, dlg, nullptr, nullptr, nullptr);
+    ListView_SetExtendedListViewStyle(st.list_dests, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT);
+    LVCOLUMNW col{};
+    col.mask = LVCF_WIDTH;
+    col.cx = 540;
+    ListView_InsertColumn(st.list_dests, 0, &col);
+    std::vector<std::string> init_dests;
+    if (existing) init_dests = existing->repository_ids;
+    else for (const auto& r : repos) init_dests.push_back(r.id);
+    refresh_dest_checklist(&st, init_dests);
+    y += 96;
+
+    CreateWindowW(L"STATIC", L"Programación:", WS_CHILD | WS_VISIBLE, 16, y + 3, 95, 18, dlg, nullptr, nullptr, nullptr);
+    st.combo_sched = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP, 114, y, 130, 110, dlg, nullptr, nullptr, nullptr);
+    SendMessageW(st.combo_sched, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Diario"));
+    SendMessageW(st.combo_sched, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Semanal (Lu-Vi)"));
+    SendMessageW(st.combo_sched, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Intervalo (min)"));
+    SendMessageW(st.combo_sched, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Manual"));
+    int sk = 0;
+    if (existing) {
+        if (existing->schedule.kind == ScheduleKind::Weekly) sk = 1;
+        else if (existing->schedule.kind == ScheduleKind::Interval) sk = 2;
+        else if (existing->schedule.kind == ScheduleKind::Manual) sk = 3;
+    }
+    SendMessageW(st.combo_sched, CB_SETCURSEL, sk, 0);
+
+    CreateWindowW(L"STATIC", L"Hora:", WS_CHILD | WS_VISIBLE, 258, y + 3, 38, 18, dlg, nullptr, nullptr, nullptr);
+    st.edit_hour = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::to_wstring(existing ? existing->schedule.hour : 18).c_str(), WS_CHILD | WS_VISIBLE | ES_NUMBER, 298, y, 42, 24, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"STATIC", L":", WS_CHILD | WS_VISIBLE, 344, y + 3, 8, 18, dlg, nullptr, nullptr, nullptr);
+    st.edit_min = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::to_wstring(existing ? existing->schedule.minute : 0).c_str(), WS_CHILD | WS_VISIBLE | ES_NUMBER, 354, y, 42, 24, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"STATIC", L"Cada (min):", WS_CHILD | WS_VISIBLE, 412, y + 3, 74, 18, dlg, nullptr, nullptr, nullptr);
+    st.edit_interval = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::to_wstring(existing ? existing->schedule.interval_minutes : 60).c_str(), WS_CHILD | WS_VISIBLE | ES_NUMBER, 490, y, 96, 24, dlg, nullptr, nullptr, nullptr);
+    y += 34;
+
+    CreateWindowW(L"STATIC", L"Retención diaria mín (días):", WS_CHILD | WS_VISIBLE, 16, y + 3, 175, 18, dlg, nullptr, nullptr, nullptr);
+    st.edit_daily = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::to_wstring(existing ? existing->retention.daily_min_days : 35).c_str(), WS_CHILD | WS_VISIBLE | ES_NUMBER, 194, y, 70, 24, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"STATIC", L"Mensuales distintas:", WS_CHILD | WS_VISIBLE, 290, y + 3, 140, 18, dlg, nullptr, nullptr, nullptr);
+    st.edit_monthly = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::to_wstring(existing ? existing->retention.monthly_distinct_keep : 6).c_str(), WS_CHILD | WS_VISIBLE | ES_NUMBER, 434, y, 70, 24, dlg, nullptr, nullptr, nullptr);
+    y += 34;
+
+    CreateWindowW(L"STATIC", L"Exclusiones (una por línea, ej: *.tmp, */Temp/*):", WS_CHILD | WS_VISIBLE, 16, y, 570, 18, dlg, nullptr, nullptr, nullptr);
+    y += 20;
+    std::string exc_join;
+    if (existing) {
+        for (size_t i = 0; i < existing->excludes.size(); ++i) {
+            if (i > 0) exc_join += "\r\n";
+            exc_join += existing->excludes[i];
+        }
+    }
+    st.edit_excludes = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", utf8_to_wide(exc_join).c_str(), WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, 16, y, 570, 62, dlg, nullptr, nullptr, nullptr);
+    y += 72;
+
+    CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 376, y, 100, 28, dlg, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Guardar tarea", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, 486, y, 100, 28, dlg, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
+
+    set_font_all(dlg, font);
+    center_window(dlg, owner);
+    run_modal_loop(dlg, owner, st.running);
+
+    if (st.accepted) return st.result;
+    return std::nullopt;
+}
+
+} // namespace aoni::gui

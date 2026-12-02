@@ -1,0 +1,119 @@
+#include "core/crypto.hpp"
+#include "core/models.hpp"
+#include "core/repo.hpp"
+#include "core/runner.hpp"
+#include "core/store.hpp"
+
+#include <chrono>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+static std::string fmt_bytes(uint64_t b) {
+    static constexpr const char* U[] = {"B", "KiB", "MiB", "GiB", "TiB"};
+    double v = static_cast<double>(b);
+    int i = 0;
+    while (v >= 1024.0 && i < 4) { v /= 1024.0; ++i; }
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(i == 0 ? 0 : 2) << v << " " << U[i];
+    return os.str();
+}
+
+int main(int argc, char** argv) {
+    try {
+        if (argc < 2) {
+            std::cout << "AoniBackup CLI (C++20 x64)\n"
+                      << "Usage:\n"
+                      << "  aoni bench <repo_dir> <source_dir> [zstd_level]\n"
+                      << "  aoni check <repo_dir> <password> [--read-data]\n";
+            return 0;
+        }
+
+        std::string cmd = argv[1];
+        if (cmd == "bench" && argc >= 4) {
+            std::string repo_dir = argv[2];
+            std::string source_dir = argv[3];
+            int zstd_level = argc >= 5 ? std::stoi(argv[4]) : 3;
+            std::string pass = "phase0-cpp-bench-key";
+
+            std::error_code ec;
+            fs::remove_all(fs::path(aoni::utf8_to_wide(repo_dir)), ec);
+
+            std::cout << "=== AoniBackup C++20 x64 Benchmark ===\n";
+            std::cout << "Source: " << source_dir << " (read-only)\n";
+            std::cout << "Zstd level: " << zstd_level << "\n\n";
+
+            aoni::AoniRepo::init(repo_dir, pass, zstd_level);
+            auto repo = aoni::AoniRepo::open(repo_dir, pass);
+
+            std::cout << "[1/4] Running initial backup...\n";
+            auto r1 = repo->backup({source_dir}, {}, {"bench"}, "bench-task", "Bench");
+            double ratio = r1.total_bytes_processed > 0
+                ? (static_cast<double>(r1.repo_size_bytes) / static_cast<double>(r1.total_bytes_processed)) * 100.0
+                : 0.0;
+            double mibs = r1.duration_ms > 0
+                ? (static_cast<double>(r1.total_bytes_processed) / (1024.0 * 1024.0)) / (static_cast<double>(r1.duration_ms) / 1000.0)
+                : 0.0;
+            std::cout << "  Snapshot: " << r1.snapshot_id.substr(0, 8)
+                      << " (tree " << r1.tree_id.substr(0, 8) << ")\n";
+            std::cout << "  Files: " << r1.total_files_processed
+                      << " | Processed: " << fmt_bytes(r1.total_bytes_processed)
+                      << " | Repo on disk: " << fmt_bytes(r1.repo_size_bytes)
+                      << " (" << std::fixed << std::setprecision(1) << ratio << "% of original)\n";
+            std::cout << "  Duration: " << std::fixed << std::setprecision(2)
+                      << (static_cast<double>(r1.duration_ms) / 1000.0) << " s ("
+                      << std::setprecision(1) << mibs << " MiB/s)\n\n";
+
+            std::cout << "[2/4] Running 2nd (incremental/dedup) backup...\n";
+            auto r2 = repo->backup({source_dir}, {}, {"bench"}, "bench-task", "Bench");
+            std::cout << "  Snapshot: " << r2.snapshot_id.substr(0, 8)
+                      << " (tree " << r2.tree_id.substr(0, 8)
+                      << " | unchanged_tree=" << (r1.tree_id == r2.tree_id ? "true" : "false") << ")\n";
+            std::cout << "  New/Changed/Unmodified: " << r2.files_new << "/" << r2.files_changed << "/" << r2.files_unmodified
+                      << " | Packed added: " << fmt_bytes(r2.data_added_packed_bytes)
+                      << " | Repo on disk: " << fmt_bytes(r2.repo_size_bytes) << "\n";
+            std::cout << "  Duration: " << std::fixed << std::setprecision(2)
+                      << (static_cast<double>(r2.duration_ms) / 1000.0) << " s\n\n";
+
+            std::cout << "[3/4] Listing snapshot entries (cached open repo)...\n";
+            auto t0 = std::chrono::steady_clock::now();
+            auto full = repo->load_snapshot(r2.snapshot_id);
+            double ls_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::cout << "  Listed " << full.entries.size() << " entries in " << std::fixed << std::setprecision(2) << ls_ms << " ms\n\n";
+
+            std::cout << "[4/4] In-memory streaming read of 1 file (0 disk writes)...\n";
+            for (const auto& e : full.entries) {
+                if (!e.is_dir && e.size > 0) {
+                    auto [bytes, total, ms] = repo->read_file_bytes(r2.snapshot_id, e.path, 0, 1024);
+                    std::cout << "  File: " << e.path << " (" << fmt_bytes(total) << ") -> read "
+                              << fmt_bytes(bytes.size()) << " in " << std::fixed << std::setprecision(2) << ms << " ms\n";
+                    break;
+                }
+            }
+            return 0;
+        }
+
+        if (cmd == "check" && argc >= 4) {
+            bool read_data = argc >= 5 && std::string(argv[4]) == "--read-data";
+            auto repo = aoni::AoniRepo::open(argv[2], argv[3]);
+            auto rep = repo->check(read_data);
+            std::cout << "ok=" << (rep.ok ? "true" : "false")
+                      << " snapshots=" << rep.snapshots_checked
+                      << " chunks=" << rep.chunks_checked
+                      << " duration_ms=" << rep.duration_ms << "\n"
+                      << rep.details << "\n";
+            return rep.ok ? 0 : 2;
+        }
+
+        std::cerr << "Unknown command: " << cmd << "\n";
+        return 1;
+    } catch (const std::exception& ex) {
+        std::cerr << "Error: " << ex.what() << "\n";
+        return 1;
+    }
+}

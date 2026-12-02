@@ -1,0 +1,53 @@
+#pragma once
+
+#include "core/models.hpp"
+
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
+
+struct sqlite3;
+
+namespace aoni {
+
+/// SQLite3 WAL-backed persistence for repositories, tasks, run history, and logs.
+class Store {
+public:
+    explicit Store(const std::filesystem::path& db_path);
+    static Store open_in_memory();
+    static std::filesystem::path default_db_path();
+
+    ~Store();
+    Store(Store&& other) noexcept;
+    Store& operator=(Store&& other) noexcept;
+    Store(const Store&) = delete;
+    Store& operator=(const Store&) = delete;
+
+    void upsert_repository(const RepositoryConfig& repo);
+    std::vector<RepositoryConfig> list_repositories() const;
+    std::optional<RepositoryConfig> get_repository(const std::string& id_or_name) const;
+    bool delete_repository(const std::string& id);
+
+    void upsert_task(const TaskConfig& task);
+    std::vector<TaskConfig> list_tasks() const;
+    std::optional<TaskConfig> get_task(const std::string& id_or_name) const;
+    bool delete_task(const std::string& id);
+
+    void create_run(const TaskRunRecord& run);
+    void update_run(const TaskRunRecord& run);
+    std::vector<TaskRunRecord> list_runs(const std::string& task_id = "", int limit = 50) const;
+
+    void append_log(const std::string& run_id, const std::string& level, const std::string& message);
+    std::vector<LogEntry> list_logs(const std::string& run_id) const;
+
+    ConfigExportBundle export_config() const;
+
+private:
+    sqlite3* db_ = nullptr;
+    explicit Store(sqlite3* db);
+    void migrate();
+    void exec(const char* sql) const;
+};
+
+} // namespace aoni

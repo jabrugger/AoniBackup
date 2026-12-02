@@ -1,0 +1,76 @@
+#include "core/retention.hpp"
+
+#include <map>
+#include <unordered_set>
+
+namespace aoni {
+
+RetentionPlan plan_retention(
+    const std::vector<RetentionCandidate>& candidates,
+    const RetentionPolicy& policy,
+    int64_t now_unix,
+    bool current_run_clean) {
+    RetentionPlan plan;
+    if (!current_run_clean) {
+        for (const auto& c : candidates) plan.keep_ids.push_back(c.id);
+        plan.skipped_reason = "Current run was partial or failed; skipping snapshot rotation.";
+        return plan;
+    }
+
+    std::unordered_set<std::string> keep;
+
+    // 1. Parked snapshots are always kept
+    for (const auto& c : candidates) {
+        if (c.is_parked) keep.insert(c.id);
+    }
+
+    // 2. Daily minimum window
+    int64_t cutoff = now_unix - static_cast<int64_t>(policy.daily_min_days) * 86400LL;
+    const RetentionCandidate* newest_verified = nullptr;
+    for (const auto& c : candidates) {
+        if (c.time_unix >= cutoff) {
+            keep.insert(c.id);
+            plan.daily_window_ids.push_back(c.id);
+        }
+        if (!c.is_partial) {
+            if (!newest_verified || c.time_unix > newest_verified->time_unix) {
+                newest_verified = &c;
+            }
+        }
+    }
+    if (newest_verified) keep.insert(newest_verified->id);
+
+    // 3. Distinct monthly versions (verified snapshots only)
+    if (policy.monthly_distinct_keep > 0) {
+        std::map<std::string, const RetentionCandidate*> latest_per_month;
+        for (const auto& c : candidates) {
+            if (c.is_partial) continue;
+            auto it = latest_per_month.find(c.year_month);
+            if (it == latest_per_month.end() || c.time_unix > it->second->time_unix) {
+                latest_per_month[c.year_month] = &c;
+            }
+        }
+
+        std::vector<const RetentionCandidate*> distinct_chain;
+        for (const auto& [ym, snap] : latest_per_month) {
+            if (distinct_chain.empty() || distinct_chain.back()->tree_id != snap->tree_id) {
+                distinct_chain.push_back(snap);
+            }
+        }
+
+        size_t keep_n = policy.monthly_distinct_keep;
+        size_t start = distinct_chain.size() > keep_n ? (distinct_chain.size() - keep_n) : 0;
+        for (size_t i = start; i < distinct_chain.size(); ++i) {
+            keep.insert(distinct_chain[i]->id);
+            plan.monthly_distinct_ids.push_back(distinct_chain[i]->id);
+        }
+    }
+
+    for (const auto& c : candidates) {
+        if (keep.count(c.id)) plan.keep_ids.push_back(c.id);
+        else plan.delete_ids.push_back(c.id);
+    }
+    return plan;
+}
+
+} // namespace aoni

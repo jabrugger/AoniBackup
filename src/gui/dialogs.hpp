@@ -1,0 +1,44 @@
+#pragma once
+
+#include "core/models.hpp"
+
+#include <windows.h>
+
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace aoni::gui {
+
+std::optional<std::string> pick_folder_dialog(HWND owner, const wchar_t* title);
+std::optional<std::string> save_json_dialog(HWND owner, const wchar_t* default_name);
+void copy_text_to_clipboard(HWND owner, const std::string& text);
+
+bool get_autostart();
+bool set_autostart(bool enabled);
+
+struct NewRepoFormResult {
+    std::string name;
+    std::string path;
+    int zstd_level = 3;
+    std::optional<uint64_t> min_free_bytes;
+    std::optional<std::string> existing_key;
+};
+
+/// Modal dialog to add a generic storage destination (Local/USB, SMB/UNC, Cloud mounted).
+std::optional<NewRepoFormResult> show_add_repo_dialog(HWND owner, HFONT font);
+
+/// Modal dialog displaying the newly generated Recovery Key with Copy button.
+void show_recovery_key_dialog(HWND owner, HFONT font, const std::string& repo_name, const std::string& key);
+
+/// Modal dialog to create or edit a task, with an inline "+ Nuevo destino" callback so the user
+/// can create destinations right inside the task flow without leaving the dialog.
+std::optional<TaskConfig> show_task_editor_dialog(
+    HWND owner,
+    HFONT font,
+    const std::optional<TaskConfig>& existing,
+    std::vector<RepositoryConfig>& repos,
+    const std::function<std::optional<RepositoryConfig>(HWND)>& on_create_repo_inline);
+
+} // namespace aoni::gui

@@ -1,14 +1,16 @@
-# Rust / Cargo
+# CMake / Visual Studio / MSVC builds
+/build/
 /target/
-**/*.rs.bk
+/out/
+/.vs/
+*.obj
 *.pdb
-
-# Node / Tauri UI
-node_modules/
-dist/
-.vite/
-*.local
-src-tauri/gen/
+*.ilk
+*.exp
+*.idb
+*.tlog
+*.log
+CMakeUserPresets.json
 
 # SQLite / local runtime data
 *.db
@@ -17,8 +19,7 @@ src-tauri/gen/
 *.sqlite
 *.sqlite3
 
-# Logs & temp
-*.log
+# Temp / scratch
 /tmp/
 /scratch/
 
