@@ -36,45 +36,50 @@ namespace {
 constexpr UINT WM_APP_TRAY = WM_APP + 1;
 constexpr UINT WM_APP_UI_CALLBACK = WM_APP + 2;
 
+enum class RightMode {
+    TaskDetail = 0,
+    Explorer = 1,
+    Destinations = 2,
+};
+
 enum ControlIds : int {
-    ID_NAV_TASKS = 1000,
-    ID_NAV_EXPLORER = 1001,
-    ID_NAV_DESTS = 1002,
-    ID_NAV_RUNS = 1003,
-    ID_CHK_AUTOSTART = 1004,
-    ID_BTN_THEME = 1005,
+    // Top toolbar
+    ID_BTN_TASK_NEW = 1001,
+    ID_BTN_TASK_RUN = 1002,
+    ID_BTN_TASK_CANCEL = 1003,
+    ID_BTN_TASK_EDIT = 1004,
+    ID_BTN_TASK_DEL = 1005,
+    ID_BTN_MODE_EXPLORER = 1006,
+    ID_BTN_MODE_DESTS = 1007,
+    ID_BTN_RUN_EXPORT = 1008,
+    ID_CHK_AUTOSTART = 1009,
+    ID_BTN_THEME = 1010,
 
-    // Tasks tab
-    ID_BTN_TASK_NEW = 1101,
-    ID_BTN_TASK_RUN = 1102,
-    ID_BTN_TASK_CANCEL = 1106,
-    ID_BTN_TASK_EDIT = 1103,
-    ID_BTN_TASK_DEL = 1104,
-    ID_LV_TASKS = 1105,
+    // Left sidebar
+    ID_LV_TASKS = 1101,
 
-    // Explorer tab
-    ID_CB_EXP_REPO = 1201,
-    ID_BTN_EXP_REFRESH = 1202,
-    ID_BTN_EXP_NEWREPO = 1203,
-    ID_BTN_EXP_OPEN = 1204,
-    ID_BTN_EXP_RESTORE_SEL = 1205,
-    ID_BTN_EXP_RESTORE_ALL = 1206,
-    ID_LV_EXP_SNAPS = 1207,
-    ID_EDIT_EXP_SEARCH = 1208,
-    ID_LV_EXP_FILES = 1209,
-    ID_EDIT_EXP_PREVIEW = 1210,
+    // Right pane: Task Detail + Runs + Logs
+    ID_EDIT_TASK_DETAIL = 1201,
+    ID_LV_RUNS = 1202,
+    ID_EDIT_RUN_LOGS = 1203,
 
-    // Destinations tab
-    ID_BTN_DEST_NEW = 1301,
-    ID_BTN_DEST_CHECK = 1302,
-    ID_BTN_DEST_DEL = 1303,
-    ID_LV_DESTS = 1304,
+    // Right pane: Explorer
+    ID_CB_EXP_REPO = 1301,
+    ID_BTN_EXP_REFRESH = 1302,
+    ID_BTN_EXP_NEWREPO = 1303,
+    ID_BTN_EXP_OPEN = 1304,
+    ID_BTN_EXP_RESTORE_SEL = 1305,
+    ID_BTN_EXP_RESTORE_ALL = 1306,
+    ID_LV_EXP_SNAPS = 1307,
+    ID_EDIT_EXP_SEARCH = 1308,
+    ID_LV_EXP_FILES = 1309,
+    ID_EDIT_EXP_PREVIEW = 1310,
 
-    // Runs & Logs tab
-    ID_BTN_RUN_REFRESH = 1401,
-    ID_BTN_RUN_EXPORT = 1402,
-    ID_LV_RUNS = 1403,
-    ID_EDIT_RUN_LOGS = 1404,
+    // Right pane: Destinations
+    ID_BTN_DEST_NEW = 1401,
+    ID_BTN_DEST_CHECK = 1402,
+    ID_BTN_DEST_DEL = 1403,
+    ID_LV_DESTS = 1404,
 
     // Tray menu
     ID_TRAY_SHOW = 2001,
@@ -111,7 +116,7 @@ std::string describe_schedule(const aoni::ScheduleConfig& s) {
         case aoni::ScheduleKind::Daily:
             return "Diario " + pad2(s.hour) + ":" + pad2(s.minute);
         case aoni::ScheduleKind::Weekly:
-            return "Semanal " + pad2(s.hour) + ":" + pad2(s.minute);
+            return "Semanal (Lu-Vi) " + pad2(s.hour) + ":" + pad2(s.minute);
         case aoni::ScheduleKind::Interval:
             return "Cada " + std::to_string(s.interval_minutes) + " min";
         default:
@@ -150,7 +155,6 @@ struct MainApp {
     HWND hwnd = nullptr;
     HFONT font_ui = nullptr;
     HFONT font_bold = nullptr;
-    HFONT font_title = nullptr;
     HFONT font_mono = nullptr;
     HICON icon_app = nullptr;
     HICON icon_small = nullptr;
@@ -167,43 +171,54 @@ struct MainApp {
     std::atomic<bool> stop_scheduler{false};
     std::thread scheduler_thread;
 
-    // Top bar & bottom status controls
-    HWND btn_nav[4]{};
-    HWND btn_theme = nullptr;
+    // Layout constants
+    static constexpr int TOOLBAR_H = 44;
+    static constexpr int STATUS_H = 30;
+    static constexpr int LEFT_W = 280;
+
+    // Toolbar controls
+    HWND btn_task_new = nullptr, btn_task_run = nullptr, btn_task_cancel = nullptr;
+    HWND btn_task_edit = nullptr, btn_task_del = nullptr;
+    HWND btn_mode_explorer = nullptr, btn_mode_dests = nullptr, btn_run_export = nullptr;
+    HWND chk_autostart = nullptr, btn_theme = nullptr;
+
+    // Bottom status bar
     HWND status_bar = nullptr;
     HWND progress_bar = nullptr;
-    HWND chk_autostart = nullptr;
 
-    // Tab 0: Tasks
-    HWND btn_task_new = nullptr, btn_task_run = nullptr, btn_task_cancel = nullptr, btn_task_edit = nullptr, btn_task_del = nullptr;
+    // Left sidebar (Master task list — Cobian style)
     HWND lv_tasks = nullptr;
 
-    // Tab 1: Explorer
+    // Right pane: Task Detail + Runs + Logs
+    HWND edit_task_detail = nullptr;
+    HWND lv_runs = nullptr;
+    HWND edit_run_logs = nullptr;
+
+    // Right pane: Explorer
     HWND cb_exp_repo = nullptr, btn_exp_refresh = nullptr, btn_exp_newrepo = nullptr;
     HWND btn_exp_open = nullptr, btn_exp_restore_sel = nullptr, btn_exp_restore_all = nullptr;
     HWND lv_exp_snaps = nullptr, edit_exp_search = nullptr, lv_exp_files = nullptr, edit_exp_preview = nullptr;
 
-    // Tab 2: Destinations
+    // Right pane: Destinations
     HWND btn_dest_new = nullptr, btn_dest_check = nullptr, btn_dest_del = nullptr;
     HWND lv_dests = nullptr;
 
-    // Tab 3: Runs & Logs
-    HWND btn_run_refresh = nullptr, btn_run_export = nullptr;
-    HWND lv_runs = nullptr, edit_run_logs = nullptr;
-
-    int active_tab = 0;
+    RightMode right_mode = RightMode::TaskDetail;
+    bool suppress_task_sel = false;
 
     // App data
     std::vector<aoni::RepositoryConfig> repos;
     std::vector<aoni::TaskConfig> tasks;
     std::vector<aoni::TaskRunRecord> runs;
+    std::string selected_task_id;
+    std::vector<size_t> task_runs_idx; // indices into `runs` for selected task
 
     std::mutex active_mu;
     std::unordered_set<std::string> active_task_ids;
     std::atomic<bool> cancel_active_backup{false};
     std::mutex backup_serial_mu;
 
-    // In-memory cached repo handles for instant Explorer clicks!
+    // In-memory cached repo handles for instant Explorer clicks
     std::mutex repo_cache_mu;
     std::unordered_map<std::string, std::shared_ptr<aoni::AoniRepo>> repo_cache;
 
@@ -213,11 +228,18 @@ struct MainApp {
     std::string exp_snap_id;
     std::vector<aoni::FileEntry> exp_files;
     std::vector<size_t> exp_filtered;
-    std::wstring exp_cache_text; // buffer for LVN_GETDISPINFO
+    std::wstring exp_cache_text;
 
     void set_status(const std::string& msg) {
         std::wstring w = L"  " + aoni::utf8_to_wide(msg);
         SetWindowTextW(status_bar, w.c_str());
+    }
+
+    const aoni::TaskConfig* find_selected_task() const {
+        for (const auto& t : tasks) {
+            if (t.id == selected_task_id) return &t;
+        }
+        return nullptr;
     }
 
     std::shared_ptr<aoni::AoniRepo> get_or_open_repo_cached(const std::string& repo_id, bool force_reopen = false) {
@@ -240,58 +262,157 @@ struct MainApp {
             aoni::Store store(aoni::Store::default_db_path());
             repos = store.list_repositories();
             tasks = store.list_tasks();
-            runs = store.list_runs("", 50);
+            runs = store.list_runs("", 100);
         } catch (const std::exception& ex) {
             set_status(std::string("Error SQLite: ") + ex.what());
         }
+        if (selected_task_id.empty() && !tasks.empty()) {
+            selected_task_id = tasks.front().id;
+        } else if (!find_selected_task()) {
+            selected_task_id = tasks.empty() ? "" : tasks.front().id;
+        }
         refresh_tasks_lv();
+        refresh_task_detail_pane();
         refresh_dests_lv();
-        refresh_runs_lv();
         refresh_explorer_combo();
+        InvalidateRect(hwnd, nullptr, FALSE);
     }
 
     void refresh_tasks_lv() {
+        suppress_task_sel = true;
         ListView_DeleteAllItems(lv_tasks);
-        std::unordered_map<std::string, std::string> rmap;
-        for (const auto& r : repos) rmap[r.id] = r.name;
-
-        std::lock_guard<std::mutex> lk(active_mu);
-        for (size_t i = 0; i < tasks.size(); ++i) {
-            const auto& t = tasks[i];
-            std::string status = !t.enabled ? "Pausada" : "Sin ejecutar";
-            std::string last_str = "—";
-            if (active_task_ids.count(t.id)) {
-                status = "Respaldando...";
-            } else {
-                for (const auto& r : runs) {
-                    if (r.task_id == t.id) {
-                        status = aoni::run_status_str(r.status);
-                        last_str = aoni::format_unix_local(r.started_unix);
-                        break;
+        int sel_row = -1;
+        {
+            std::lock_guard<std::mutex> lk(active_mu);
+            for (size_t i = 0; i < tasks.size(); ++i) {
+                const auto& t = tasks[i];
+                std::string status = !t.enabled ? "Pausada" : "Sin ejecutar";
+                if (active_task_ids.count(t.id)) {
+                    status = "Respaldando...";
+                } else {
+                    for (const auto& r : runs) {
+                        if (r.task_id == t.id) {
+                            status = aoni::run_status_str(r.status);
+                            break;
+                        }
                     }
                 }
+                lv_set_row(lv_tasks, static_cast<int>(i), {
+                    aoni::utf8_to_wide(t.name),
+                    aoni::utf8_to_wide(status),
+                });
+                if (t.id == selected_task_id) sel_row = static_cast<int>(i);
             }
-            std::string srcs, dests;
-            for (size_t j = 0; j < t.sources.size(); ++j) {
-                if (j > 0) srcs += " ; ";
-                srcs += t.sources[j];
+        }
+        if (sel_row >= 0) {
+            ListView_SetItemState(lv_tasks, sel_row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        }
+        suppress_task_sel = false;
+
+        bool has_sel = (sel_row >= 0);
+        EnableWindow(btn_task_run, has_sel ? TRUE : FALSE);
+        EnableWindow(btn_task_edit, has_sel ? TRUE : FALSE);
+        EnableWindow(btn_task_del, has_sel ? TRUE : FALSE);
+    }
+
+    void show_run_logs(const aoni::TaskRunRecord& r) {
+        std::ostringstream os;
+        os << "Ejecución: " << aoni::format_unix_local(r.started_unix)
+           << " · Estado: " << aoni::run_status_str(r.status) << "\r\n";
+        for (const auto& d : r.destination_results) {
+            os << "  * " << d.repository_name << ": " << aoni::run_status_str(d.status);
+            if (d.error_message) {
+                os << " — " << *d.error_message;
+            } else {
+                os << " (nuevos=" << d.files_new << ", modif=" << d.files_changed
+                   << ", sin cambios=" << d.files_unmodified
+                   << ", escrito=" << fmt_bytes(d.data_added_packed_bytes)
+                   << ", " << fmt_ms(static_cast<double>(d.duration_ms)) << ")";
             }
-            for (size_t j = 0; j < t.repository_ids.size(); ++j) {
-                if (j > 0) dests += ", ";
-                auto it = rmap.find(t.repository_ids[j]);
-                dests += (it != rmap.end() ? it->second : t.repository_ids[j]);
+            os << "\r\n";
+        }
+        os << "------------------------------------------------------------------------\r\n";
+        try {
+            aoni::Store store(aoni::Store::default_db_path());
+            for (const auto& l : store.list_logs(r.id)) {
+                os << "[" << l.timestamp << "] " << l.level << "  " << l.message << "\r\n";
             }
-            std::string ret = std::to_string(t.retention.daily_min_days) + "d + " +
-                              std::to_string(t.retention.monthly_distinct_keep) + " mens.";
-            lv_set_row(lv_tasks, static_cast<int>(i), {
-                aoni::utf8_to_wide(t.name),
-                aoni::utf8_to_wide(status),
-                aoni::utf8_to_wide(srcs),
-                aoni::utf8_to_wide(dests),
-                aoni::utf8_to_wide(describe_schedule(t.schedule)),
-                aoni::utf8_to_wide(ret),
-                aoni::utf8_to_wide(last_str),
-            });
+        } catch (...) {}
+        SetWindowTextW(edit_run_logs, aoni::utf8_to_wide(os.str()).c_str());
+    }
+
+    void refresh_task_detail_pane() {
+        const auto* t = find_selected_task();
+        ListView_DeleteAllItems(lv_runs);
+        task_runs_idx.clear();
+
+        if (!t) {
+            SetWindowTextW(
+                edit_task_detail,
+                L"Todavía no hay tareas seleccionadas.\r\n\r\n"
+                L"Hacé clic en \"+ Nueva\" en la barra superior para crear tu primera tarea de backup.");
+            SetWindowTextW(edit_run_logs, L"");
+            return;
+        }
+
+        std::unordered_map<std::string, std::string> rmap;
+        for (const auto& r : repos) rmap[r.id] = r.name + " (" + r.path + ")";
+
+        std::ostringstream os;
+        os << "Tarea: " << t->name << (t->enabled ? "  [Activa]" : "  [Pausada]") << "\r\n";
+        os << "Programación: " << describe_schedule(t->schedule)
+           << "   ·   Retención: " << t->retention.daily_min_days << " días + "
+           << t->retention.monthly_distinct_keep << " mensuales distintas"
+           << "   ·   VSS: " << (t->use_vss ? "Sí" : "No") << "\r\n";
+
+        os << "Orígenes (" << t->sources.size() << "): ";
+        for (size_t i = 0; i < t->sources.size(); ++i) {
+            if (i > 0) os << " ; ";
+            os << t->sources[i];
+        }
+        os << "\r\n";
+
+        os << "Destinos (" << t->repository_ids.size() << "): ";
+        for (size_t i = 0; i < t->repository_ids.size(); ++i) {
+            if (i > 0) os << " ; ";
+            auto it = rmap.find(t->repository_ids[i]);
+            os << (it != rmap.end() ? it->second : t->repository_ids[i]);
+        }
+        os << "\r\n";
+
+        if (!t->pre_hooks.empty() || !t->post_hooks.empty()) {
+            os << "Hooks: " << t->pre_hooks.size() << " Pre-backup, " << t->post_hooks.size() << " Post-backup";
+            if (!t->excludes.empty()) os << "   ·   ";
+        }
+        if (!t->excludes.empty()) {
+            os << "Exclusiones: ";
+            for (size_t i = 0; i < t->excludes.size() && i < 6; ++i) {
+                if (i > 0) os << ", ";
+                os << t->excludes[i];
+            }
+            if (t->excludes.size() > 6) os << " (+" << (t->excludes.size() - 6) << ")";
+        }
+
+        SetWindowTextW(edit_task_detail, aoni::utf8_to_wide(os.str()).c_str());
+
+        // Populate runs filtered to this task
+        for (size_t i = 0; i < runs.size(); ++i) {
+            if (runs[i].task_id == t->id) {
+                int row = static_cast<int>(task_runs_idx.size());
+                task_runs_idx.push_back(i);
+                lv_set_row(lv_runs, row, {
+                    aoni::utf8_to_wide(aoni::format_unix_local(runs[i].started_unix)),
+                    aoni::utf8_to_wide(aoni::run_status_str(runs[i].status)),
+                    aoni::utf8_to_wide(runs[i].summary.value_or("")),
+                });
+            }
+        }
+
+        if (!task_runs_idx.empty()) {
+            ListView_SetItemState(lv_runs, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+            show_run_logs(runs[task_runs_idx[0]]);
+        } else {
+            SetWindowTextW(edit_run_logs, L"Esta tarea todavía no tiene ejecuciones registradas.\r\nPresioná \"▶ Respaldar\" en la barra superior para ejecutarla ahora.");
         }
     }
 
@@ -306,19 +427,6 @@ struct MainApp {
                 aoni::utf8_to_wide("AES-256-GCM + zstd:" + std::to_string(r.zstd_level)),
                 aoni::utf8_to_wide(minf),
                 aoni::utf8_to_wide(r.created_at),
-            });
-        }
-    }
-
-    void refresh_runs_lv() {
-        ListView_DeleteAllItems(lv_runs);
-        for (size_t i = 0; i < runs.size(); ++i) {
-            const auto& r = runs[i];
-            lv_set_row(lv_runs, static_cast<int>(i), {
-                aoni::utf8_to_wide(r.task_name),
-                aoni::utf8_to_wide(aoni::format_unix_local(r.started_unix)),
-                aoni::utf8_to_wide(aoni::run_status_str(r.status)),
-                aoni::utf8_to_wide(r.summary.value_or("")),
             });
         }
     }
@@ -446,7 +554,6 @@ struct MainApp {
                     body = "[Archivo binario — hacé doble clic o presioná 'Abrir archivo' para abrirlo con su aplicación asociada]";
                 } else {
                     std::string raw(bytes.begin(), bytes.end());
-                    // Normalize LF to CRLF for Win32 multiline EDIT
                     body.reserve(raw.size() + 256);
                     for (size_t i = 0; i < raw.size(); ++i) {
                         if (raw[i] == '\n' && (i == 0 || raw[i - 1] != '\r')) body.push_back('\r');
@@ -547,7 +654,6 @@ struct MainApp {
                 any_left = !active_task_ids.empty();
             }
             {
-                // Invalidate cached repo indexes so Explorer sees new snapshots immediately
                 std::lock_guard<std::mutex> lk(repo_cache_mu);
                 repo_cache.clear();
             }
@@ -591,12 +697,10 @@ struct MainApp {
         br_surface = CreateSolidBrush(pal.surface);
 
         aoni::gui::apply_dwm_window_theme(hwnd, dark, pal);
-        if (btn_theme) {
-            SetWindowTextW(btn_theme, dark ? L"☀ Claro" : L"☾ Oscuro");
-        }
+        if (btn_theme) SetWindowTextW(btn_theme, dark ? L"☀ Claro" : L"☾ Oscuro");
 
         const wchar_t* lv_theme = dark ? L"DarkMode_Explorer" : L"Explorer";
-        HWND lvs[] = {lv_tasks, lv_exp_snaps, lv_exp_files, lv_dests, lv_runs};
+        HWND lvs[] = {lv_tasks, lv_runs, lv_exp_snaps, lv_exp_files, lv_dests};
         for (HWND lv : lvs) {
             if (!lv) continue;
             SetWindowTheme(lv, lv_theme, nullptr);
@@ -611,87 +715,106 @@ struct MainApp {
         RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
 
-    void switch_tab(int idx) {
-        active_tab = idx;
+    void set_right_mode(RightMode mode) {
+        right_mode = mode;
         auto show = [](HWND h, bool v) { ShowWindow(h, v ? SW_SHOW : SW_HIDE); };
 
-        bool t0 = (idx == 0), t1 = (idx == 1), t2 = (idx == 2), t3 = (idx == 3);
-        show(btn_task_new, t0); show(btn_task_run, t0); show(btn_task_cancel, t0); show(btn_task_edit, t0); show(btn_task_del, t0); show(lv_tasks, t0);
-        show(cb_exp_repo, t1); show(btn_exp_refresh, t1); show(btn_exp_newrepo, t1);
-        show(btn_exp_open, t1); show(btn_exp_restore_sel, t1); show(btn_exp_restore_all, t1);
-        show(lv_exp_snaps, t1); show(edit_exp_search, t1); show(lv_exp_files, t1); show(edit_exp_preview, t1);
-        show(btn_dest_new, t2); show(btn_dest_check, t2); show(btn_dest_del, t2); show(lv_dests, t2);
-        show(btn_run_refresh, t3); show(btn_run_export, t3); show(lv_runs, t3); show(edit_run_logs, t3);
+        bool m_det = (mode == RightMode::TaskDetail);
+        bool m_exp = (mode == RightMode::Explorer);
+        bool m_dst = (mode == RightMode::Destinations);
 
-        for (int i = 0; i < 4; ++i) {
-            if (btn_nav[i]) InvalidateRect(btn_nav[i], nullptr, FALSE);
+        show(edit_task_detail, m_det);
+        show(lv_runs, m_det);
+        show(edit_run_logs, m_det);
+
+        show(cb_exp_repo, m_exp); show(btn_exp_refresh, m_exp); show(btn_exp_newrepo, m_exp);
+        show(btn_exp_open, m_exp); show(btn_exp_restore_sel, m_exp); show(btn_exp_restore_all, m_exp);
+        show(lv_exp_snaps, m_exp); show(edit_exp_search, m_exp); show(lv_exp_files, m_exp); show(edit_exp_preview, m_exp);
+
+        show(btn_dest_new, m_dst); show(btn_dest_check, m_dst); show(btn_dest_del, m_dst); show(lv_dests, m_dst);
+
+        if (m_exp) {
+            // Auto-select the first destination of the currently selected task if available
+            if (const auto* t = find_selected_task(); t && !t->repository_ids.empty()) {
+                exp_repo_id = t->repository_ids.front();
+                refresh_explorer_combo();
+            }
+            if (!exp_repo_id.empty()) {
+                load_explorer_snapshots_async(exp_repo_id, false);
+            }
         }
 
-        if (t1 && !exp_repo_id.empty() && exp_snaps.empty()) {
-            load_explorer_snapshots_async(exp_repo_id, false);
-        }
+        InvalidateRect(btn_mode_explorer, nullptr, FALSE);
+        InvalidateRect(btn_mode_dests, nullptr, FALSE);
+        InvalidateRect(hwnd, nullptr, TRUE);
     }
 
     void layout(int w, int h) {
-        const int header_h = 48;
-        const int status_h = 30;
-        const int pad = 14;
+        // 1. Top Toolbar (Chucao-inspired clean flat bar)
+        int tx = 44;
+        MoveWindow(btn_task_new, tx, 7, 86, 30, TRUE); tx += 92;
+        MoveWindow(btn_task_run, tx, 7, 102, 30, TRUE); tx += 108;
+        MoveWindow(btn_task_cancel, tx, 7, 86, 30, TRUE); tx += 98; // +divider gap
+        MoveWindow(btn_task_edit, tx, 7, 68, 30, TRUE); tx += 74;
+        MoveWindow(btn_task_del, tx, 7, 74, 30, TRUE); tx += 86;    // +divider gap
+        MoveWindow(btn_mode_explorer, tx, 7, 94, 30, TRUE); tx += 100;
+        MoveWindow(btn_mode_dests, tx, 7, 82, 30, TRUE); tx += 88;
+        MoveWindow(btn_run_export, tx, 7, 82, 30, TRUE);
 
-        // Top navigation bar (Chucao-inspired)
-        int nx = 152;
-        int nav_w[4] = {88, 108, 94, 96};
-        for (int i = 0; i < 4; ++i) {
-            MoveWindow(btn_nav[i], nx, 0, nav_w[i], header_h - 1, TRUE);
-            nx += nav_w[i] + 4;
-        }
-        MoveWindow(btn_theme, w - 102, 9, 88, 30, TRUE);
-        MoveWindow(chk_autostart, w - 266, 13, 156, 22, TRUE);
+        MoveWindow(btn_theme, w - 98, 7, 86, 30, TRUE);
+        MoveWindow(chk_autostart, w - 260, 11, 154, 22, TRUE);
 
-        // Bottom status bar
-        int sy = h - status_h;
-        MoveWindow(status_bar, pad, sy + 2, std::max(100, w - 210 - pad * 2), status_h - 4, TRUE);
-        MoveWindow(progress_bar, w - 196 - pad, sy + 6, 196, 18, TRUE);
+        // 2. Bottom status bar
+        int sy = h - STATUS_H;
+        MoveWindow(status_bar, 10, sy + 2, std::max(100, w - 220), STATUS_H - 4, TRUE);
+        MoveWindow(progress_bar, w - 208, sy + 6, 196, 18, TRUE);
 
-        // Main content area
-        int x = pad, y = header_h + 12, cw = std::max(200, w - pad * 2), ch = std::max(120, h - header_h - status_h - 24);
+        // 3. Left Sidebar: Task List (Cobian style)
+        int body_top = TOOLBAR_H;
+        int body_h = std::max(120, h - TOOLBAR_H - STATUS_H);
+        MoveWindow(lv_tasks, 10, body_top + 32, LEFT_W - 20, body_h - 42, TRUE);
 
-        // Tab 0: Tasks
-        MoveWindow(btn_task_new, x, y, 128, 32, TRUE);
-        MoveWindow(btn_task_run, x + 136, y, 146, 32, TRUE);
-        MoveWindow(btn_task_cancel, x + 290, y, 94, 32, TRUE);
-        MoveWindow(btn_task_edit, x + 392, y, 86, 32, TRUE);
-        MoveWindow(btn_task_del, x + 486, y, 86, 32, TRUE);
-        MoveWindow(lv_tasks, x, y + 42, cw, ch - 42, TRUE);
+        // 4. Right Pane (Detail / Explorer / Destinations)
+        int rx = LEFT_W + 14;
+        int ry = body_top + 12;
+        int rw = std::max(280, w - LEFT_W - 26);
+        int rh = std::max(160, body_h - 24);
 
-        // Tab 1: Explorer
-        MoveWindow(cb_exp_repo, x, y + 3, 290, 200, TRUE);
-        MoveWindow(btn_exp_refresh, x + 298, y, 88, 30, TRUE);
-        MoveWindow(btn_exp_newrepo, x + 394, y, 126, 30, TRUE);
-        MoveWindow(btn_exp_restore_all, x + cw - 140, y, 140, 30, TRUE);
-        MoveWindow(btn_exp_restore_sel, x + cw - 288, y, 140, 30, TRUE);
-        MoveWindow(btn_exp_open, x + cw - 404, y, 108, 30, TRUE);
+        // RightMode::TaskDetail
+        int detail_h = 112;
+        int runs_top = ry + 24 + detail_h + 24;
+        int rem_h = std::max(120, rh - (runs_top - ry));
+        int runs_h = std::max(80, (rem_h * 38) / 100);
+        int logs_top = runs_top + runs_h + 24;
+        int logs_h = std::max(80, (ry + rh) - logs_top);
 
-        int py = y + 40, ph = ch - 40;
-        int left_w = std::min(300, cw / 4);
-        int right_w = std::min(380, cw / 3);
-        int mid_w = std::max(220, cw - left_w - right_w - 16);
-        MoveWindow(lv_exp_snaps, x, py, left_w, ph, TRUE);
-        MoveWindow(edit_exp_search, x + left_w + 8, py, mid_w, 26, TRUE);
-        MoveWindow(lv_exp_files, x + left_w + 8, py + 32, mid_w, ph - 32, TRUE);
-        MoveWindow(edit_exp_preview, x + left_w + 8 + mid_w + 8, py, right_w, ph, TRUE);
+        MoveWindow(edit_task_detail, rx, ry + 22, rw, detail_h, TRUE);
+        MoveWindow(lv_runs, rx, runs_top, rw, runs_h, TRUE);
+        MoveWindow(edit_run_logs, rx, logs_top, rw, logs_h, TRUE);
 
-        // Tab 2: Destinations
-        MoveWindow(btn_dest_new, x, y, 136, 32, TRUE);
-        MoveWindow(btn_dest_check, x + 144, y, 152, 32, TRUE);
-        MoveWindow(btn_dest_del, x + 304, y, 90, 32, TRUE);
-        MoveWindow(lv_dests, x, y + 42, cw, ch - 42, TRUE);
+        // RightMode::Explorer
+        MoveWindow(cb_exp_repo, rx, ry + 2, std::min(280, rw / 3), 200, TRUE);
+        int cb_w = std::min(280, rw / 3);
+        MoveWindow(btn_exp_refresh, rx + cb_w + 8, ry, 84, 30, TRUE);
+        MoveWindow(btn_exp_newrepo, rx + cb_w + 98, ry, 120, 30, TRUE);
+        MoveWindow(btn_exp_restore_all, rx + rw - 134, ry, 134, 30, TRUE);
+        MoveWindow(btn_exp_restore_sel, rx + rw - 274, ry, 134, 30, TRUE);
+        MoveWindow(btn_exp_open, rx + rw - 378, ry, 98, 30, TRUE);
 
-        // Tab 3: Runs & Logs
-        MoveWindow(btn_run_refresh, x, y, 102, 32, TRUE);
-        MoveWindow(btn_run_export, x + 110, y, 232, 32, TRUE);
-        int top_h = (ch - 50) / 2;
-        MoveWindow(lv_runs, x, y + 42, cw, top_h, TRUE);
-        MoveWindow(edit_run_logs, x, y + 50 + top_h, cw, ch - 50 - top_h, TRUE);
+        int py = ry + 38, ph = std::max(100, rh - 38);
+        int snap_w = std::min(250, rw / 4);
+        int prev_w = std::min(320, rw / 3);
+        int mid_w = std::max(180, rw - snap_w - prev_w - 16);
+        MoveWindow(lv_exp_snaps, rx, py, snap_w, ph, TRUE);
+        MoveWindow(edit_exp_search, rx + snap_w + 8, py, mid_w, 26, TRUE);
+        MoveWindow(lv_exp_files, rx + snap_w + 8, py + 32, mid_w, ph - 32, TRUE);
+        MoveWindow(edit_exp_preview, rx + snap_w + 8 + mid_w + 8, py, prev_w, ph, TRUE);
+
+        // RightMode::Destinations
+        MoveWindow(btn_dest_new, rx, ry, 134, 30, TRUE);
+        MoveWindow(btn_dest_check, rx + 142, ry, 148, 30, TRUE);
+        MoveWindow(btn_dest_del, rx + 298, ry, 84, 30, TRUE);
+        MoveWindow(lv_dests, rx, ry + 38, rw, rh - 38, TRUE);
 
         InvalidateRect(hwnd, nullptr, TRUE);
     }
@@ -719,7 +842,6 @@ struct MainApp {
                         if (!t.enabled) continue;
                         auto rlist = store.list_runs(t.id, 1);
                         std::optional<int64_t> last_u = rlist.empty() ? std::nullopt : std::optional<int64_t>(rlist[0].started_unix);
-                        // Use 0 as created_unix fallback if older than now
                         if (aoni::schedule_is_due(t.schedule, last_u, 0, now)) {
                             run_task_async(t.id, true);
                         }
@@ -748,42 +870,86 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (app) {
                 RECT rc{};
                 GetClientRect(hwnd, &rc);
-                const int header_h = 48;
-                const int status_h = 30;
+                const int w = rc.right, h = rc.bottom;
+                const int tb_h = MainApp::TOOLBAR_H;
+                const int st_h = MainApp::STATUS_H;
+                const int lw = MainApp::LEFT_W;
 
-                // Top header bar
-                RECT hdr{0, 0, rc.right, header_h};
+                // Top Toolbar background
+                RECT hdr{0, 0, w, tb_h};
                 SetDCBrushColor(dc, app->pal.bar);
                 FillRect(dc, &hdr, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 
-                // App icon + brand title in top-left (Chucao-inspired)
+                // App icon in top-left of toolbar
                 if (app->icon_app) {
-                    DrawIconEx(dc, 14, 12, app->icon_app, 24, 24, 0, nullptr, DI_NORMAL);
+                    DrawIconEx(dc, 12, 11, app->icon_app, 22, 22, 0, nullptr, DI_NORMAL);
                 }
-                SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, app->pal.ink);
-                HGDIOBJ old_f = SelectObject(dc, app->font_title);
-                RECT title_rc{46, 0, 150, header_h};
-                DrawTextW(dc, L"AoniBackup", -1, &title_rc, DT_SINGLELINE | DT_VCENTER);
-                SelectObject(dc, old_f);
 
-                // 1px subtle divider under header
-                RECT line_top{0, header_h - 1, rc.right, header_h};
+                // Subtle 1px vertical toolbar dividers (Chucao style)
+                auto draw_vdiv = [&](int vx) {
+                    RECT dv{vx, 11, vx + 1, tb_h - 11};
+                    SetDCBrushColor(dc, app->pal.border);
+                    FillRect(dc, &dv, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                };
+                draw_vdiv(335);
+                draw_vdiv(495);
+
+                // 1px divider under toolbar
+                RECT line_top{0, tb_h - 1, w, tb_h};
                 SetDCBrushColor(dc, app->pal.border);
                 FillRect(dc, &line_top, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 
-                // Main content background
-                RECT body{0, header_h, rc.right, rc.bottom - status_h};
-                SetDCBrushColor(dc, app->pal.bg);
-                FillRect(dc, &body, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                // Left sidebar background (Cobian task list panel)
+                RECT left_bg{0, tb_h, lw, h - st_h};
+                SetDCBrushColor(dc, app->pal.bar);
+                FillRect(dc, &left_bg, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 
-                // 1px subtle divider above status bar
-                RECT line_bot{0, rc.bottom - status_h, rc.right, rc.bottom - status_h + 1};
+                // 1px vertical divider between sidebar and right pane
+                RECT vsep{lw, tb_h, lw + 1, h - st_h};
+                SetDCBrushColor(dc, app->pal.border);
+                FillRect(dc, &vsep, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+
+                // Right pane background
+                RECT right_bg{lw + 1, tb_h, w, h - st_h};
+                SetDCBrushColor(dc, app->pal.bg);
+                FillRect(dc, &right_bg, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+
+                // Section labels
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, app->pal.ink);
+                HGDIOBJ old_f = SelectObject(dc, app->font_bold);
+                std::wstring tasks_hdr = L"Tareas (" + std::to_wstring(app->tasks.size()) + L")";
+                RECT th_rc{12, tb_h + 6, lw - 10, tb_h + 28};
+                DrawTextW(dc, tasks_hdr.c_str(), -1, &th_rc, DT_SINGLELINE | DT_VCENTER);
+
+                if (app->right_mode == RightMode::TaskDetail) {
+                    int rx = lw + 14;
+                    int ry = tb_h + 12;
+                    int rh = std::max(160, (h - tb_h - st_h) - 24);
+                    int detail_h = 112;
+                    int runs_top = ry + 24 + detail_h + 24;
+                    int rem_h = std::max(120, rh - (runs_top - ry));
+                    int runs_h = std::max(80, (rem_h * 38) / 100);
+                    int logs_top = runs_top + runs_h + 24;
+
+                    RECT l1{rx, ry, w - 14, ry + 20};
+                    DrawTextW(dc, L"Detalles de la tarea", -1, &l1, DT_SINGLELINE | DT_VCENTER);
+
+                    RECT l2{rx, runs_top - 22, w - 14, runs_top - 2};
+                    DrawTextW(dc, L"Historial de ejecuciones", -1, &l2, DT_SINGLELINE | DT_VCENTER);
+
+                    RECT l3{rx, logs_top - 22, w - 14, logs_top - 2};
+                    DrawTextW(dc, L"Logs", -1, &l3, DT_SINGLELINE | DT_VCENTER);
+                }
+                SelectObject(dc, old_f);
+
+                // 1px divider above status bar
+                RECT line_bot{0, h - st_h, w, h - st_h + 1};
                 SetDCBrushColor(dc, app->pal.border);
                 FillRect(dc, &line_bot, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 
                 // Bottom status bar background
-                RECT bot{0, rc.bottom - status_h + 1, rc.right, rc.bottom};
+                RECT bot{0, h - st_h + 1, w, h};
                 SetDCBrushColor(dc, app->pal.bar);
                 FillRect(dc, &bot, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
             }
@@ -798,15 +964,18 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             using aoni::gui::FlatBtnVariant;
             FlatBtnVariant var = FlatBtnVariant::Secondary;
             bool active_nav = false;
-            if (id >= ID_NAV_TASKS && id <= ID_NAV_RUNS) {
-                var = FlatBtnVariant::NavTab;
-                active_nav = (app->active_tab == (id - ID_NAV_TASKS));
-            } else if (id == ID_BTN_THEME) {
-                var = FlatBtnVariant::Ghost;
-            } else if (id == ID_BTN_TASK_NEW || id == ID_BTN_TASK_RUN || id == ID_BTN_DEST_NEW || id == ID_BTN_EXP_NEWREPO) {
+            if (id == ID_BTN_TASK_NEW || id == ID_BTN_DEST_NEW || id == ID_BTN_EXP_NEWREPO) {
                 var = FlatBtnVariant::Primary;
             } else if (id == ID_BTN_TASK_CANCEL || id == ID_BTN_TASK_DEL || id == ID_BTN_DEST_DEL) {
                 var = FlatBtnVariant::Danger;
+            } else if (id == ID_BTN_MODE_EXPLORER) {
+                var = FlatBtnVariant::NavTab;
+                active_nav = (app->right_mode == RightMode::Explorer);
+            } else if (id == ID_BTN_MODE_DESTS) {
+                var = FlatBtnVariant::NavTab;
+                active_nav = (app->right_mode == RightMode::Destinations);
+            } else if (id == ID_BTN_THEME || id == ID_BTN_TASK_RUN || id == ID_BTN_TASK_EDIT || id == ID_BTN_RUN_EXPORT) {
+                var = FlatBtnVariant::Ghost;
             }
             aoni::gui::paint_flat_button(*dis, app->pal, var, active_nav, app->font_ui, app->font_bold);
             return TRUE;
@@ -821,7 +990,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetBkColor(dc, app->pal.bar);
                 return reinterpret_cast<LRESULT>(app->br_bar);
             }
-            if (ctrl == app->edit_exp_preview || ctrl == app->edit_run_logs) {
+            if (ctrl == app->edit_task_detail || ctrl == app->edit_exp_preview || ctrl == app->edit_run_logs) {
                 SetTextColor(dc, app->pal.ink);
                 SetBkColor(dc, app->pal.surface);
                 return reinterpret_cast<LRESULT>(app->br_surface);
@@ -881,7 +1050,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
                 if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW;
                 if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
-                    int status_col = (hdr->idFrom == ID_LV_TASKS) ? 1 : 2;
+                    int status_col = 1; // col 1 in both lv_tasks and lv_runs!
                     if (cd->iSubItem == status_col) {
                         wchar_t buf[64]{};
                         ListView_GetItemText(hdr->hwndFrom, static_cast<int>(cd->nmcd.dwItemSpec), status_col, buf, 64);
@@ -898,6 +1067,27 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return CDRF_NEWFONT;
                 }
                 return CDRF_DODEFAULT;
+            } else if (hdr->idFrom == ID_LV_TASKS && hdr->code == LVN_ITEMCHANGED) {
+                if (!app->suppress_task_sel) {
+                    auto* nm = reinterpret_cast<NMLISTVIEW*>(lp);
+                    if ((nm->uNewState & LVIS_SELECTED) && nm->iItem >= 0 && static_cast<size_t>(nm->iItem) < app->tasks.size()) {
+                        app->selected_task_id = app->tasks[nm->iItem].id;
+                        if (app->right_mode != RightMode::TaskDetail) {
+                            app->set_right_mode(RightMode::TaskDetail);
+                        }
+                        app->refresh_task_detail_pane();
+                        EnableWindow(app->btn_task_run, TRUE);
+                        EnableWindow(app->btn_task_edit, TRUE);
+                        EnableWindow(app->btn_task_del, TRUE);
+                    }
+                }
+            } else if (hdr->idFrom == ID_LV_TASKS && hdr->code == NM_DBLCLK) {
+                SendMessageW(hwnd, WM_COMMAND, ID_BTN_TASK_EDIT, 0);
+            } else if (hdr->idFrom == ID_LV_RUNS && hdr->code == LVN_ITEMCHANGED) {
+                auto* nm = reinterpret_cast<NMLISTVIEW*>(lp);
+                if ((nm->uNewState & LVIS_SELECTED) && nm->iItem >= 0 && static_cast<size_t>(nm->iItem) < app->task_runs_idx.size()) {
+                    app->show_run_logs(app->runs[app->task_runs_idx[nm->iItem]]);
+                }
             } else if (hdr->idFrom == ID_LV_EXP_SNAPS && hdr->code == LVN_ITEMCHANGED) {
                 auto* nm = reinterpret_cast<NMLISTVIEW*>(lp);
                 if ((nm->uNewState & LVIS_SELECTED) && nm->iItem >= 0 && static_cast<size_t>(nm->iItem) < app->exp_snaps.size()) {
@@ -927,30 +1117,6 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     const auto& e = app->exp_files[app->exp_filtered[sel]];
                     if (!e.is_dir) app->open_file_ephemeral_async(e.path);
                 }
-            } else if (hdr->idFrom == ID_LV_RUNS && hdr->code == LVN_ITEMCHANGED) {
-                auto* nm = reinterpret_cast<NMLISTVIEW*>(lp);
-                if ((nm->uNewState & LVIS_SELECTED) && nm->iItem >= 0 && static_cast<size_t>(nm->iItem) < app->runs.size()) {
-                    const auto& r = app->runs[nm->iItem];
-                    std::ostringstream os;
-                    os << "Tarea: " << r.task_name << " (" << aoni::run_status_str(r.status) << ")\r\n";
-                    for (const auto& d : r.destination_results) {
-                        os << "  * " << d.repository_name << ": " << aoni::run_status_str(d.status);
-                        if (d.error_message) os << " — " << *d.error_message;
-                        else os << " (nuevos=" << d.files_new << ", modif=" << d.files_changed
-                                << ", sin cambios=" << d.files_unmodified
-                                << ", escrito=" << fmt_bytes(d.data_added_packed_bytes)
-                                << ", " << fmt_ms(static_cast<double>(d.duration_ms)) << ")";
-                        os << "\r\n";
-                    }
-                    os << "------------------------------------------------------------\r\n";
-                    try {
-                        aoni::Store store(aoni::Store::default_db_path());
-                        for (const auto& l : store.list_logs(r.id)) {
-                            os << "[" << l.timestamp << "] " << l.level << "  " << l.message << "\r\n";
-                        }
-                    } catch (...) {}
-                    SetWindowTextW(app->edit_run_logs, aoni::utf8_to_wide(os.str()).c_str());
-                }
             }
             return 0;
         }
@@ -960,8 +1126,10 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int id = LOWORD(wp);
             int code = HIWORD(wp);
 
-            if (id >= ID_NAV_TASKS && id <= ID_NAV_RUNS) {
-                app->switch_tab(id - ID_NAV_TASKS);
+            if (id == ID_BTN_MODE_EXPLORER) {
+                app->set_right_mode(app->right_mode == RightMode::Explorer ? RightMode::TaskDetail : RightMode::Explorer);
+            } else if (id == ID_BTN_MODE_DESTS) {
+                app->set_right_mode(app->right_mode == RightMode::Destinations ? RightMode::TaskDetail : RightMode::Destinations);
             } else if (id == ID_BTN_THEME) {
                 bool next_dark = !app->dark_mode;
                 aoni::gui::set_dark_mode(next_dark);
@@ -985,6 +1153,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     try {
                         aoni::Store store(aoni::Store::default_db_path());
                         store.upsert_task(*created);
+                        app->selected_task_id = created->id;
+                        app->set_right_mode(RightMode::TaskDetail);
                         app->reload_db();
                         app->set_status("Tarea \"" + created->name + "\" creada.");
                     } catch (const std::exception& ex) {
@@ -992,15 +1162,15 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                 }
             } else if (id == ID_BTN_TASK_EDIT) {
-                int sel = ListView_GetNextItem(app->lv_tasks, -1, LVNI_SELECTED);
-                if (sel >= 0 && static_cast<size_t>(sel) < app->tasks.size()) {
+                if (const auto* t = app->find_selected_task()) {
                     auto edited = aoni::gui::show_task_editor_dialog(
-                        hwnd, app->font_ui, app->tasks[sel], app->repos,
+                        hwnd, app->font_ui, *t, app->repos,
                         [app](HWND parent) { return app->create_repo_flow(parent); });
                     if (edited) {
                         try {
                             aoni::Store store(aoni::Store::default_db_path());
                             store.upsert_task(*edited);
+                            app->selected_task_id = edited->id;
                             app->reload_db();
                             app->set_status("Tarea \"" + edited->name + "\" actualizada.");
                         } catch (const std::exception& ex) {
@@ -1009,26 +1179,25 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                 }
             } else if (id == ID_BTN_TASK_RUN) {
-                int sel = ListView_GetNextItem(app->lv_tasks, -1, LVNI_SELECTED);
-                if (sel >= 0 && static_cast<size_t>(sel) < app->tasks.size()) {
-                    app->run_task_async(app->tasks[sel].id, false);
+                if (const auto* t = app->find_selected_task()) {
+                    app->run_task_async(t->id, false);
                 }
             } else if (id == ID_BTN_TASK_CANCEL) {
                 app->cancel_active_backup.store(true, std::memory_order_relaxed);
                 app->set_status("Cancelando backup en curso...");
             } else if (id == ID_BTN_TASK_DEL) {
-                int sel = ListView_GetNextItem(app->lv_tasks, -1, LVNI_SELECTED);
-                if (sel >= 0 && static_cast<size_t>(sel) < app->tasks.size()) {
-                    const auto& t = app->tasks[sel];
-                    if (MessageBoxW(hwnd, (L"¿Eliminar la tarea \"" + aoni::utf8_to_wide(t.name) + L"\"?").c_str(), L"Confirmar", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                if (const auto* t = app->find_selected_task()) {
+                    std::string tid = t->id, tname = t->name;
+                    if (MessageBoxW(hwnd, (L"¿Eliminar la tarea \"" + aoni::utf8_to_wide(tname) + L"\"?").c_str(), L"Confirmar", MB_YESNO | MB_ICONQUESTION) == IDYES) {
                         aoni::Store store(aoni::Store::default_db_path());
-                        store.delete_task(t.id);
+                        store.delete_task(tid);
+                        app->selected_task_id.clear();
                         app->reload_db();
                     }
                 }
             } else if (id == ID_BTN_DEST_NEW || id == ID_BTN_EXP_NEWREPO) {
                 if (auto r = app->create_repo_flow(hwnd)) {
-                    if (app->active_tab == 1) app->load_explorer_snapshots_async(r->id, true);
+                    if (app->right_mode == RightMode::Explorer) app->load_explorer_snapshots_async(r->id, true);
                 }
             } else if (id == ID_BTN_DEST_CHECK) {
                 int sel = ListView_GetNextItem(app->lv_dests, -1, LVNI_SELECTED);
@@ -1105,8 +1274,6 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         }).detach();
                     }
                 }
-            } else if (id == ID_BTN_RUN_REFRESH) {
-                app->reload_db();
             } else if (id == ID_BTN_RUN_EXPORT) {
                 if (auto dest = aoni::gui::save_json_dialog(hwnd, L"aonibackup-config.json")) {
                     try {
@@ -1157,7 +1324,6 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
-    // Single-instance mutex (prevents double scheduler)
     HANDLE single_mutex = CreateMutexW(nullptr, TRUE, L"Local\\AoniBackupSingleInstanceMutex");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         if (HWND prev = FindWindowW(L"AoniBackupMainWin", nullptr)) {
@@ -1168,7 +1334,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     }
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
 
     WNDCLASSEXW wc{sizeof(wc)};
@@ -1187,13 +1353,12 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.icon_small = wc.hIconSm ? wc.hIconSm : wc.hIcon;
     app.font_ui = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
     app.font_bold = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    app.font_title = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
     app.font_mono = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
 
     app.hwnd = CreateWindowExW(
         0, L"AoniBackupMainWin", L"AoniBackup",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, 1160, 750,
+        CW_USEDEFAULT, CW_USEDEFAULT, 1180, 740,
         nullptr, nullptr, hinst, nullptr);
     SetWindowLongPtrW(app.hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&app));
 
@@ -1206,36 +1371,40 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
         return b;
     };
 
-    // Chucao-inspired Top Navigation Bar
-    app.btn_nav[0] = make_btn(L"Tareas", ID_NAV_TASKS, WS_VISIBLE);
-    app.btn_nav[1] = make_btn(L"Explorador", ID_NAV_EXPLORER, WS_VISIBLE);
-    app.btn_nav[2] = make_btn(L"Destinos", ID_NAV_DESTS, WS_VISIBLE);
-    app.btn_nav[3] = make_btn(L"Historial", ID_NAV_RUNS, WS_VISIBLE);
-    app.btn_theme = make_btn(L"☾ Oscuro", ID_BTN_THEME, WS_VISIBLE);
-
-    app.status_bar = CreateWindowW(L"STATIC", L"  Planificador activo · Cerrar minimiza a la bandeja · Ctrl+1..4 tabs · Ctrl+D tema", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 100, 24, app.hwnd, nullptr, hinst, nullptr);
-    app.progress_bar = CreateWindowW(PROGRESS_CLASSW, L"", WS_CHILD | PBS_SMOOTH, 0, 0, 100, 18, app.hwnd, nullptr, hinst, nullptr);
-    SendMessageW(app.progress_bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
-    app.chk_autostart = CreateWindowW(L"BUTTON", L"Iniciar con Windows", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 160, 22, app.hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), hinst, nullptr);
-    SendMessageW(app.chk_autostart, BM_SETCHECK, aoni::gui::get_autostart() ? BST_CHECKED : BST_UNCHECKED, 0);
-
-    // Tab 0: Tasks
-    app.btn_task_new = make_btn(L"+ Nueva tarea", ID_BTN_TASK_NEW, WS_VISIBLE);
-    app.btn_task_run = make_btn(L"▶ Respaldar ahora", ID_BTN_TASK_RUN, WS_VISIBLE);
-    app.btn_task_cancel = make_btn(L"Cancelar", ID_BTN_TASK_CANCEL, WS_VISIBLE | WS_DISABLED);
+    // 1. Top Toolbar
+    app.btn_task_new = make_btn(L"+ Nueva", ID_BTN_TASK_NEW, WS_VISIBLE);
+    app.btn_task_run = make_btn(L"▶ Respaldar", ID_BTN_TASK_RUN, WS_VISIBLE);
+    app.btn_task_cancel = make_btn(L"■ Cancelar", ID_BTN_TASK_CANCEL, WS_VISIBLE | WS_DISABLED);
     app.btn_task_edit = make_btn(L"Editar", ID_BTN_TASK_EDIT, WS_VISIBLE);
     app.btn_task_del = make_btn(L"Eliminar", ID_BTN_TASK_DEL, WS_VISIBLE);
+    app.btn_mode_explorer = make_btn(L"Explorador", ID_BTN_MODE_EXPLORER, WS_VISIBLE);
+    app.btn_mode_dests = make_btn(L"Destinos", ID_BTN_MODE_DESTS, WS_VISIBLE);
+    app.btn_run_export = make_btn(L"Exportar", ID_BTN_RUN_EXPORT, WS_VISIBLE);
+    app.chk_autostart = CreateWindowW(L"BUTTON", L"Iniciar con Windows", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 160, 22, app.hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), hinst, nullptr);
+    SendMessageW(app.chk_autostart, BM_SETCHECK, aoni::gui::get_autostart() ? BST_CHECKED : BST_UNCHECKED, 0);
+    app.btn_theme = make_btn(L"☾ Oscuro", ID_BTN_THEME, WS_VISIBLE);
+
+    // 2. Bottom Status Bar
+    app.status_bar = CreateWindowW(L"STATIC", L"  Planificador activo · Cerrar minimiza a la bandeja · Ctrl+D tema", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 100, 24, app.hwnd, nullptr, hinst, nullptr);
+    app.progress_bar = CreateWindowW(PROGRESS_CLASSW, L"", WS_CHILD | PBS_SMOOTH, 0, 0, 100, 18, app.hwnd, nullptr, hinst, nullptr);
+    SendMessageW(app.progress_bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+
+    // 3. Left Sidebar: Task List (Cobian style)
     app.lv_tasks = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_TASKS), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_tasks, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    lv_add_col(app.lv_tasks, 0, L"Tarea", 155);
-    lv_add_col(app.lv_tasks, 1, L"Estado", 105);
-    lv_add_col(app.lv_tasks, 2, L"Orígenes", 260);
-    lv_add_col(app.lv_tasks, 3, L"Destinos", 160);
-    lv_add_col(app.lv_tasks, 4, L"Programación", 115);
-    lv_add_col(app.lv_tasks, 5, L"Retención", 110);
-    lv_add_col(app.lv_tasks, 6, L"Última ejecución", 145);
+    lv_add_col(app.lv_tasks, 0, L"Tarea", 160);
+    lv_add_col(app.lv_tasks, 1, L"Estado", 92);
 
-    // Tab 1: Explorer
+    // 4. Right Pane: Task Detail + Runs + Logs
+    app.edit_task_detail = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_TASK_DETAIL), hinst, nullptr);
+    app.lv_runs = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_RUNS), hinst, nullptr);
+    ListView_SetExtendedListViewStyle(app.lv_runs, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    lv_add_col(app.lv_runs, 0, L"Inicio", 160);
+    lv_add_col(app.lv_runs, 1, L"Estado", 95);
+    lv_add_col(app.lv_runs, 2, L"Resumen", 540);
+    app.edit_run_logs = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_RUN_LOGS), hinst, nullptr);
+
+    // 5. Right Pane: Explorer
     app.cb_exp_repo = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_CB_EXP_REPO), hinst, nullptr);
     app.btn_exp_refresh = make_btn(L"Actualizar", ID_BTN_EXP_REFRESH);
     app.btn_exp_newrepo = make_btn(L"+ Nuevo destino", ID_BTN_EXP_NEWREPO);
@@ -1245,43 +1414,32 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
 
     app.lv_exp_snaps = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_EXP_SNAPS), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_exp_snaps, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    lv_add_col(app.lv_exp_snaps, 0, L"Fecha", 130);
-    lv_add_col(app.lv_exp_snaps, 1, L"Tarea", 80);
-    lv_add_col(app.lv_exp_snaps, 2, L"Arch", 45);
-    lv_add_col(app.lv_exp_snaps, 3, L"Tamaño", 70);
+    lv_add_col(app.lv_exp_snaps, 0, L"Fecha", 125);
+    lv_add_col(app.lv_exp_snaps, 1, L"Tarea", 70);
+    lv_add_col(app.lv_exp_snaps, 2, L"Arch", 42);
+    lv_add_col(app.lv_exp_snaps, 3, L"Tamaño", 68);
 
     app.edit_exp_search = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_EXP_SEARCH), hinst, nullptr);
-    SendMessageW(app.edit_exp_search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Buscar archivo o carpeta (Ctrl+F · doble clic para abrir sin extraer)..."));
+    SendMessageW(app.edit_exp_search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Buscar archivo o carpeta (Ctrl+F · doble clic para abrir)..."));
 
     app.lv_exp_files = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_OWNERDATA, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_EXP_FILES), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_exp_files, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    lv_add_col(app.lv_exp_files, 0, L"Ruta", 340);
-    lv_add_col(app.lv_exp_files, 1, L"Tamaño", 90);
+    lv_add_col(app.lv_exp_files, 0, L"Ruta", 320);
+    lv_add_col(app.lv_exp_files, 1, L"Tamaño", 85);
 
     app.edit_exp_preview = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_EXP_PREVIEW), hinst, nullptr);
 
-    // Tab 2: Destinations
+    // 6. Right Pane: Destinations
     app.btn_dest_new = make_btn(L"+ Nuevo destino", ID_BTN_DEST_NEW);
     app.btn_dest_check = make_btn(L"Verificar integridad", ID_BTN_DEST_CHECK);
     app.btn_dest_del = make_btn(L"Quitar", ID_BTN_DEST_DEL);
     app.lv_dests = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_DESTS), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_dests, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    lv_add_col(app.lv_dests, 0, L"Nombre", 160);
-    lv_add_col(app.lv_dests, 1, L"Ubicación", 360);
-    lv_add_col(app.lv_dests, 2, L"Protección", 180);
-    lv_add_col(app.lv_dests, 3, L"Espacio mín", 100);
-    lv_add_col(app.lv_dests, 4, L"Creado", 160);
-
-    // Tab 3: Runs & Logs
-    app.btn_run_refresh = make_btn(L"Actualizar", ID_BTN_RUN_REFRESH);
-    app.btn_run_export = make_btn(L"Exportar configuración (sin claves)", ID_BTN_RUN_EXPORT);
-    app.lv_runs = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_RUNS), hinst, nullptr);
-    ListView_SetExtendedListViewStyle(app.lv_runs, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    lv_add_col(app.lv_runs, 0, L"Tarea", 180);
-    lv_add_col(app.lv_runs, 1, L"Inicio", 160);
-    lv_add_col(app.lv_runs, 2, L"Estado", 100);
-    lv_add_col(app.lv_runs, 3, L"Resumen", 460);
-    app.edit_run_logs = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_RUN_LOGS), hinst, nullptr);
+    lv_add_col(app.lv_dests, 0, L"Nombre", 150);
+    lv_add_col(app.lv_dests, 1, L"Ubicación", 320);
+    lv_add_col(app.lv_dests, 2, L"Protección", 165);
+    lv_add_col(app.lv_dests, 3, L"Espacio mín", 95);
+    lv_add_col(app.lv_dests, 4, L"Creado", 150);
 
     // Apply fonts
     EnumChildWindows(app.hwnd, [](HWND c, LPARAM f) -> BOOL {
@@ -1294,7 +1452,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.setup_tray();
     app.apply_theme(aoni::gui::get_dark_mode());
     app.reload_db();
-    app.switch_tab(0);
+    app.set_right_mode(RightMode::TaskDetail);
 
     RECT rc{};
     GetClientRect(app.hwnd, &rc);
@@ -1310,29 +1468,24 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        // Global keyboard shortcuts (Ctrl+1..4, Ctrl+N, Ctrl+F, Ctrl+D, F5)
         if (msg.message == WM_KEYDOWN && GetActiveWindow() == app.hwnd) {
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            if (ctrl && msg.wParam >= '1' && msg.wParam <= '4') {
-                app.switch_tab(static_cast<int>(msg.wParam - '1'));
-                continue;
-            }
             if (ctrl && (msg.wParam == 'D' || msg.wParam == 'd')) {
                 SendMessageW(app.hwnd, WM_COMMAND, ID_BTN_THEME, 0);
                 continue;
             }
             if (ctrl && (msg.wParam == 'F' || msg.wParam == 'f')) {
-                if (app.active_tab != 1) app.switch_tab(1);
+                if (app.right_mode != RightMode::Explorer) app.set_right_mode(RightMode::Explorer);
                 SetFocus(app.edit_exp_search);
                 continue;
             }
             if (ctrl && (msg.wParam == 'N' || msg.wParam == 'n')) {
-                if (app.active_tab == 2) SendMessageW(app.hwnd, WM_COMMAND, ID_BTN_DEST_NEW, 0);
+                if (app.right_mode == RightMode::Destinations) SendMessageW(app.hwnd, WM_COMMAND, ID_BTN_DEST_NEW, 0);
                 else SendMessageW(app.hwnd, WM_COMMAND, ID_BTN_TASK_NEW, 0);
                 continue;
             }
             if (msg.wParam == VK_F5) {
-                if (app.active_tab == 1) SendMessageW(app.hwnd, WM_COMMAND, ID_BTN_EXP_REFRESH, 0);
+                if (app.right_mode == RightMode::Explorer) SendMessageW(app.hwnd, WM_COMMAND, ID_BTN_EXP_REFRESH, 0);
                 else app.reload_db();
                 continue;
             }
@@ -1346,7 +1499,6 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     if (app.br_surface) DeleteObject(app.br_surface);
     DeleteObject(app.font_ui);
     DeleteObject(app.font_bold);
-    DeleteObject(app.font_title);
     DeleteObject(app.font_mono);
     CoUninitialize();
     CloseHandle(single_mutex);
