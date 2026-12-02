@@ -19,6 +19,20 @@ std::string sha256_hex(const std::string& s);
 
 Key256 pbkdf2_sha256(const std::string& password, const std::vector<uint8_t>& salt, uint32_t iterations = 200000);
 
+/// Reusable per-thread Windows CNG AES-256-GCM key handle (avoids per-chunk key alloc/free).
+class AesGcmKey {
+public:
+    explicit AesGcmKey(const Key256& key);
+    ~AesGcmKey();
+    AesGcmKey(const AesGcmKey&) = delete;
+    AesGcmKey& operator=(const AesGcmKey&) = delete;
+
+    std::vector<uint8_t> encrypt(const uint8_t* plaintext, size_t len, const std::string& aad = "") const;
+    std::vector<uint8_t> decrypt(const uint8_t* blob, size_t len, const std::string& aad = "") const;
+private:
+    void* hkey_ = nullptr;
+};
+
 /// AES-256-GCM encrypt via Windows CNG (hardware AES-NI).
 /// Output format: [12-byte nonce][16-byte auth tag][ciphertext].
 std::vector<uint8_t> aes_gcm_encrypt(

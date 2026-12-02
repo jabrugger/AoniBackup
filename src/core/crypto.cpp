@@ -342,17 +342,20 @@ const AesGcmProvider& gcm_provider() {
 }
 } // namespace
 
-std::vector<uint8_t> aes_gcm_encrypt(
-    const Key256& key,
-    const uint8_t* plaintext,
-    size_t len,
-    const std::string& aad) {
+AesGcmKey::AesGcmKey(const Key256& key) {
     const auto& prov = gcm_provider();
     BCRYPT_KEY_HANDLE hkey = nullptr;
     NTSTATUS st = BCryptGenerateSymmetricKey(
         prov.alg, &hkey, nullptr, 0, const_cast<PUCHAR>(key.data()), static_cast<ULONG>(key.size()), 0);
     if (st < 0) throw std::runtime_error("BCryptGenerateSymmetricKey failed");
+    hkey_ = hkey;
+}
 
+AesGcmKey::~AesGcmKey() {
+    if (hkey_) BCryptDestroyKey(static_cast<BCRYPT_KEY_HANDLE>(hkey_));
+}
+
+std::vector<uint8_t> AesGcmKey::encrypt(const uint8_t* plaintext, size_t len, const std::string& aad) const {
     auto nonce = random_bytes(12);
     std::vector<uint8_t> out(12 + 16 + len);
     std::memcpy(out.data(), nonce.data(), 12);
@@ -369,8 +372,8 @@ std::vector<uint8_t> aes_gcm_encrypt(
     }
 
     ULONG written = 0;
-    st = BCryptEncrypt(
-        hkey,
+    NTSTATUS st = BCryptEncrypt(
+        static_cast<BCRYPT_KEY_HANDLE>(hkey_),
         const_cast<PUCHAR>(plaintext),
         static_cast<ULONG>(len),
         &info,
@@ -380,23 +383,12 @@ std::vector<uint8_t> aes_gcm_encrypt(
         static_cast<ULONG>(len),
         &written,
         0);
-    BCryptDestroyKey(hkey);
     if (st < 0) throw std::runtime_error("BCryptEncrypt(AES-256-GCM) failed");
     return out;
 }
 
-std::vector<uint8_t> aes_gcm_decrypt(
-    const Key256& key,
-    const uint8_t* blob,
-    size_t len,
-    const std::string& aad) {
+std::vector<uint8_t> AesGcmKey::decrypt(const uint8_t* blob, size_t len, const std::string& aad) const {
     if (len < 28) throw std::runtime_error("ciphertext too short for AES-GCM");
-    const auto& prov = gcm_provider();
-    BCRYPT_KEY_HANDLE hkey = nullptr;
-    NTSTATUS st = BCryptGenerateSymmetricKey(
-        prov.alg, &hkey, nullptr, 0, const_cast<PUCHAR>(key.data()), static_cast<ULONG>(key.size()), 0);
-    if (st < 0) throw std::runtime_error("BCryptGenerateSymmetricKey failed");
-
     size_t ct_len = len - 28;
     std::vector<uint8_t> plain(ct_len);
 
@@ -412,8 +404,8 @@ std::vector<uint8_t> aes_gcm_decrypt(
     }
 
     ULONG written = 0;
-    st = BCryptDecrypt(
-        hkey,
+    NTSTATUS st = BCryptDecrypt(
+        static_cast<BCRYPT_KEY_HANDLE>(hkey_),
         ct_len > 0 ? const_cast<PUCHAR>(blob + 28) : nullptr,
         static_cast<ULONG>(ct_len),
         &info,
@@ -423,10 +415,25 @@ std::vector<uint8_t> aes_gcm_decrypt(
         static_cast<ULONG>(ct_len),
         &written,
         0);
-    BCryptDestroyKey(hkey);
     if (st < 0) throw std::runtime_error("AES-256-GCM authentication failed (wrong key or corrupted data)");
     plain.resize(written);
     return plain;
+}
+
+std::vector<uint8_t> aes_gcm_encrypt(
+    const Key256& key,
+    const uint8_t* plaintext,
+    size_t len,
+    const std::string& aad) {
+    return AesGcmKey(key).encrypt(plaintext, len, aad);
+}
+
+std::vector<uint8_t> aes_gcm_decrypt(
+    const Key256& key,
+    const uint8_t* blob,
+    size_t len,
+    const std::string& aad) {
+    return AesGcmKey(key).decrypt(blob, len, aad);
 }
 
 std::string generate_recovery_key() {

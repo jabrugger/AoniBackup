@@ -4,10 +4,13 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <fstream>
+#include <mutex>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <unordered_set>
 
 namespace aoni {
@@ -279,8 +282,12 @@ BackupReport AoniRepo::backup(
     const std::vector<std::string>& tags,
     const std::string& task_id,
     const std::string& task_name,
-    bool follow_symlinks) {
+    bool follow_symlinks,
+    const ProgressCallback& on_progress,
+    std::atomic<bool>* cancel_flag,
+    const std::string& destination_name) {
     auto start_tp = std::chrono::steady_clock::now();
+    auto is_cancelled = [&]() { return cancel_flag && cancel_flag->load(std::memory_order_relaxed); };
 
     // Load parent snapshot for fast metadata-based incremental skip (same path + size + mtime_ns)
     std::unordered_map<std::string, FileEntry> parent_map;
@@ -296,20 +303,134 @@ BackupReport AoniRepo::backup(
                     }
                 }
             } catch (...) {
-                // If parent snapshot cannot be read, fall back to full scan safely.
+                // Fall back to full scan safely.
             }
         }
     }
 
+    struct WorkItem {
+        fs::path full_path;
+        std::string norm_path;
+        uint64_t size = 0;
+        int64_t mtime_ns = 0;
+        bool is_changed = false;
+    };
+
     BackupReport report;
     std::vector<FileEntry> entries;
-    PackBuilder active_pack;
-    uint64_t total_packed_written = 0;
+    std::vector<WorkItem> work_queue;
 
-    auto flush_pack = [&]() {
+    // ---- Stage 1: Fast directory scan + metadata skip (0 disk reads for unmodified files) ----
+    auto dir_opts = fs::directory_options::skip_permission_denied;
+    if (follow_symlinks) dir_opts |= fs::directory_options::follow_directory_symlink;
+
+    auto classify_file = [&](const fs::path& full_path, const fs::directory_entry& dentry) {
+        std::string norm = normalize_snapshot_path(full_path);
+        std::string fname = wide_to_utf8(full_path.filename().wstring());
+        if (is_excluded(norm, fname, excludes)) return;
+
+        std::error_code ec;
+        uint64_t fsize = dentry.file_size(ec);
+        if (ec) return;
+        int64_t mtime = file_mtime_ns(dentry);
+
+        report.total_files_processed++;
+        report.total_bytes_processed += fsize;
+
+        auto pit = parent_map.find(norm);
+        if (pit != parent_map.end() && pit->second.size == fsize && pit->second.mtime_ns == mtime) {
+            bool all_present = true;
+            for (const auto& ch : pit->second.chunks) {
+                if (index_.find(ch) == index_.end()) {
+                    all_present = false;
+                    break;
+                }
+            }
+            if (all_present) {
+                report.files_unmodified++;
+                entries.push_back(pit->second);
+                return;
+            }
+        }
+
+        WorkItem wi;
+        wi.full_path = full_path;
+        wi.norm_path = std::move(norm);
+        wi.size = fsize;
+        wi.mtime_ns = mtime;
+        wi.is_changed = (pit != parent_map.end());
+        if (wi.is_changed) report.files_changed++;
+        else report.files_new++;
+        work_queue.push_back(std::move(wi));
+    };
+
+    for (const auto& src_str : sources) {
+        if (is_cancelled()) throw BackupCancelledError();
+        fs::path src(utf8_to_wide(src_str));
+        std::error_code ec;
+        if (!fs::exists(src, ec)) continue;
+
+        if (fs::is_regular_file(src, ec)) {
+            classify_file(src, fs::directory_entry(src));
+            continue;
+        }
+
+        fs::recursive_directory_iterator it(src, dir_opts, ec);
+        fs::recursive_directory_iterator end;
+        while (!ec && it != end) {
+            if (is_cancelled()) throw BackupCancelledError();
+            const auto& dentry = *it;
+            std::error_code tec;
+            bool is_sym = dentry.is_symlink(tec);
+            if (is_sym && !follow_symlinks) {
+                it.disable_recursion_pending();
+                it.increment(ec);
+                continue;
+            }
+            std::string norm = normalize_snapshot_path(dentry.path());
+            std::string fname = wide_to_utf8(dentry.path().filename().wstring());
+            if (is_excluded(norm, fname, excludes)) {
+                if (dentry.is_directory(tec)) it.disable_recursion_pending();
+                it.increment(ec);
+                continue;
+            }
+
+            if (dentry.is_directory(tec)) {
+                FileEntry de;
+                de.path = std::move(norm);
+                de.is_dir = true;
+                de.mtime_ns = file_mtime_ns(dentry);
+                entries.push_back(std::move(de));
+            } else if (dentry.is_regular_file(tec)) {
+                classify_file(dentry.path(), dentry);
+            }
+            it.increment(ec);
+        }
+    }
+
+    // ---- Stage 2: Multithreaded chunking, BLAKE3, zstd, and AES-256-GCM ----
+    uint64_t bytes_unmodified = report.total_bytes_processed;
+    for (const auto& wi : work_queue) bytes_unmodified -= wi.size;
+
+    std::atomic<uint64_t> files_done{report.files_unmodified};
+    std::atomic<uint64_t> bytes_done{bytes_unmodified};
+    std::atomic<uint64_t> bytes_packed{0};
+    std::atomic<uint64_t> data_added{0};
+    std::atomic<size_t> next_work{0};
+
+    std::mutex pack_mu;
+    std::mutex progress_mu;
+    auto last_progress_tp = start_tp;
+
+    PackBuilder active_pack;
+    std::unordered_set<std::string> known_hashes;
+    known_hashes.reserve(index_.size() + work_queue.size());
+    for (const auto& [h, _] : index_) known_hashes.insert(h);
+
+    auto flush_pack_locked = [&]() {
         if (active_pack.empty()) return;
         write_bytes_atomic(pack_file_path(active_pack.pack_id), active_pack.data.data(), active_pack.data.size());
-        total_packed_written += active_pack.data.size();
+        bytes_packed.fetch_add(active_pack.data.size(), std::memory_order_relaxed);
 
         nlohmann::json idx_chunks = nlohmann::json::array();
         for (const auto& [hash, loc] : active_pack.entries) {
@@ -334,142 +455,154 @@ BackupReport AoniRepo::backup(
         active_pack = PackBuilder();
     };
 
-    ZstdCompressor compressor(zstd_level_);
-
-    auto store_chunk = [&](const uint8_t* data, size_t len) -> std::string {
-        std::string hash = blake3_hex(data, len);
-        if (index_.find(hash) != index_.end() || active_pack.pending_hashes.count(hash)) {
-            return hash; // Deduplicated in O(1)!
+    auto emit_progress = [&](const std::string& cur_file, bool force) {
+        if (!on_progress) return;
+        auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lk(progress_mu);
+        if (!force && std::chrono::duration_cast<std::chrono::milliseconds>(now - last_progress_tp).count() < 80) {
+            return;
         }
-
-        bool compressed = false;
-        auto payload = compressor.compress_smart(data, len, compressed);
-        auto enc = aes_gcm_encrypt(key_, payload.data(), payload.size(), "chunk:" + hash);
-
-        if (!active_pack.empty() && active_pack.data.size() + enc.size() > MAX_PACK_BYTES) {
-            flush_pack();
-        }
-
-        ChunkLoc loc;
-        loc.pack_id = active_pack.pack_id;
-        loc.offset = active_pack.data.size();
-        loc.packed_len = static_cast<uint32_t>(enc.size());
-        loc.raw_len = static_cast<uint32_t>(len);
-        loc.compressed = compressed;
-
-        active_pack.data.insert(active_pack.data.end(), enc.begin(), enc.end());
-        active_pack.pending_hashes.insert(hash);
-        active_pack.entries.emplace_back(hash, std::move(loc));
-        report.data_added_bytes += len;
-        return hash;
+        last_progress_tp = now;
+        BackupProgress prog;
+        prog.destination_name = destination_name;
+        prog.files_done = files_done.load(std::memory_order_relaxed);
+        prog.files_total = report.total_files_processed;
+        prog.bytes_done = bytes_done.load(std::memory_order_relaxed);
+        prog.bytes_total = report.total_bytes_processed;
+        prog.bytes_packed = bytes_packed.load(std::memory_order_relaxed);
+        prog.elapsed_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - start_tp).count());
+        prog.current_file = cur_file;
+        on_progress(prog);
     };
 
-    std::vector<uint8_t> read_buf(8 * 1024 * 1024); // 8 MiB streaming buffer
+    emit_progress("", true);
 
-    auto process_file = [&](const fs::path& full_path, const fs::directory_entry& dentry) {
-        std::string norm = normalize_snapshot_path(full_path);
-        std::string fname = wide_to_utf8(full_path.filename().wstring());
-        if (is_excluded(norm, fname, excludes)) return;
+    std::vector<FileEntry> processed_entries(work_queue.size());
+    std::vector<uint8_t> processed_ok(work_queue.size(), 0);
+    std::exception_ptr worker_exc;
+    std::mutex exc_mu;
 
-        std::error_code ec;
-        uint64_t fsize = dentry.file_size(ec);
-        if (ec) return;
-        int64_t mtime = file_mtime_ns(dentry);
+    unsigned int hw = std::thread::hardware_concurrency();
+    size_t num_threads = work_queue.empty()
+        ? 0
+        : std::min<size_t>(work_queue.size(), std::clamp<size_t>(hw == 0 ? 4 : hw, 2, 12));
 
-        report.total_files_processed++;
-        report.total_bytes_processed += fsize;
+    auto worker_fn = [&]() {
+        try {
+            ZstdCompressor compressor(zstd_level_);
+            AesGcmKey aes_key(key_);
+            std::vector<uint8_t> read_buf(4 * 1024 * 1024);
 
-        // Fast incremental skip if size + mtime match parent snapshot AND all chunks exist in index
-        auto pit = parent_map.find(norm);
-        if (pit != parent_map.end() && pit->second.size == fsize && pit->second.mtime_ns == mtime) {
-            bool all_present = true;
-            for (const auto& ch : pit->second.chunks) {
-                if (index_.find(ch) == index_.end()) {
-                    all_present = false;
-                    break;
+            struct PreparedChunk {
+                std::string hash;
+                std::vector<uint8_t> enc;
+                uint32_t raw_len = 0;
+                bool compressed = false;
+            };
+
+            while (!is_cancelled()) {
+                size_t idx = next_work.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= work_queue.size()) break;
+
+                const auto& wi = work_queue[idx];
+                FileEntry fe;
+                fe.path = wi.norm_path;
+                fe.is_dir = false;
+                fe.size = wi.size;
+                fe.mtime_ns = wi.mtime_ns;
+
+                if (wi.size > 0) {
+                    std::ifstream is(wi.full_path, std::ios::binary);
+                    if (!is) {
+                        files_done.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+
+                    std::vector<PreparedChunk> pending_chunks;
+                    while (is && !is_cancelled()) {
+                        is.read(reinterpret_cast<char*>(read_buf.data()), static_cast<std::streamsize>(read_buf.size()));
+                        auto got = static_cast<size_t>(is.gcount());
+                        if (got == 0) break;
+
+                        auto spans = fastcdc_split(read_buf.data(), got);
+                        for (const auto& sp : spans) {
+                            const uint8_t* ptr = read_buf.data() + sp.offset;
+                            std::string hash = blake3_hex(ptr, sp.length);
+                            fe.chunks.push_back(hash);
+
+                            bool already_known = false;
+                            {
+                                std::lock_guard<std::mutex> lk(pack_mu);
+                                already_known = (known_hashes.find(hash) != known_hashes.end());
+                            }
+                            if (!already_known) {
+                                bool comp = false;
+                                auto payload = compressor.compress_smart(ptr, sp.length, comp);
+                                auto enc = aes_key.encrypt(payload.data(), payload.size(), "chunk:" + hash);
+                                pending_chunks.push_back({std::move(hash), std::move(enc), static_cast<uint32_t>(sp.length), comp});
+                            }
+                        }
+
+                        // Flush prepared chunks into active_pack in batches to keep memory bounded
+                        if (!pending_chunks.empty()) {
+                            std::lock_guard<std::mutex> lk(pack_mu);
+                            for (auto& pc : pending_chunks) {
+                                if (!known_hashes.insert(pc.hash).second) continue; // another thread just added it
+                                if (!active_pack.empty() && active_pack.data.size() + pc.enc.size() > MAX_PACK_BYTES) {
+                                    flush_pack_locked();
+                                }
+                                ChunkLoc loc;
+                                loc.pack_id = active_pack.pack_id;
+                                loc.offset = active_pack.data.size();
+                                loc.packed_len = static_cast<uint32_t>(pc.enc.size());
+                                loc.raw_len = pc.raw_len;
+                                loc.compressed = pc.compressed;
+                                active_pack.data.insert(active_pack.data.end(), pc.enc.begin(), pc.enc.end());
+                                active_pack.entries.emplace_back(pc.hash, std::move(loc));
+                                data_added.fetch_add(pc.raw_len, std::memory_order_relaxed);
+                            }
+                            pending_chunks.clear();
+                        }
+                    }
                 }
+
+                if (is_cancelled()) break;
+                processed_entries[idx] = std::move(fe);
+                processed_ok[idx] = 1;
+                files_done.fetch_add(1, std::memory_order_relaxed);
+                bytes_done.fetch_add(wi.size, std::memory_order_relaxed);
+                emit_progress(wi.norm_path, false);
             }
-            if (all_present) {
-                report.files_unmodified++;
-                entries.push_back(pit->second);
-                return;
-            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(exc_mu);
+            if (!worker_exc) worker_exc = std::current_exception();
         }
-
-        if (pit != parent_map.end()) report.files_changed++;
-        else report.files_new++;
-
-        FileEntry fe;
-        fe.path = std::move(norm);
-        fe.is_dir = false;
-        fe.size = fsize;
-        fe.mtime_ns = mtime;
-
-        if (fsize > 0) {
-            std::ifstream is(full_path, std::ios::binary);
-            if (!is) return;
-
-            while (is) {
-                is.read(reinterpret_cast<char*>(read_buf.data()), static_cast<std::streamsize>(read_buf.size()));
-                auto got = static_cast<size_t>(is.gcount());
-                if (got == 0) break;
-                auto spans = fastcdc_split(read_buf.data(), got);
-                for (const auto& sp : spans) {
-                    fe.chunks.push_back(store_chunk(read_buf.data() + sp.offset, sp.length));
-                }
-            }
-        }
-
-        entries.push_back(std::move(fe));
     };
 
-    auto dir_opts = fs::directory_options::skip_permission_denied;
-    if (follow_symlinks) dir_opts |= fs::directory_options::follow_directory_symlink;
+    std::vector<std::thread> threads;
+    threads.reserve(num_threads);
+    for (size_t t = 0; t < num_threads; ++t) {
+        threads.emplace_back(worker_fn);
+    }
+    for (auto& th : threads) th.join();
 
-    for (const auto& src_str : sources) {
-        fs::path src(utf8_to_wide(src_str));
-        std::error_code ec;
-        if (!fs::exists(src, ec)) continue;
+    if (worker_exc) std::rethrow_exception(worker_exc);
+    if (is_cancelled()) throw BackupCancelledError();
 
-        if (fs::is_regular_file(src, ec)) {
-            process_file(src, fs::directory_entry(src));
-            continue;
-        }
-
-        fs::recursive_directory_iterator it(src, dir_opts, ec);
-        fs::recursive_directory_iterator end;
-        while (!ec && it != end) {
-            const auto& dentry = *it;
-            std::error_code tec;
-            bool is_sym = dentry.is_symlink(tec);
-            if (is_sym && !follow_symlinks) {
-                it.disable_recursion_pending();
-                it.increment(ec);
-                continue;
-            }
-            std::string norm = normalize_snapshot_path(dentry.path());
-            std::string fname = wide_to_utf8(dentry.path().filename().wstring());
-            if (is_excluded(norm, fname, excludes)) {
-                if (dentry.is_directory(tec)) it.disable_recursion_pending();
-                it.increment(ec);
-                continue;
-            }
-
-            if (dentry.is_directory(tec)) {
-                FileEntry de;
-                de.path = std::move(norm);
-                de.is_dir = true;
-                de.mtime_ns = file_mtime_ns(dentry);
-                entries.push_back(std::move(de));
-            } else if (dentry.is_regular_file(tec)) {
-                process_file(dentry.path(), dentry);
-            }
-
-            it.increment(ec);
-        }
+    {
+        std::lock_guard<std::mutex> lk(pack_mu);
+        flush_pack_locked();
     }
 
-    flush_pack();
+    entries.reserve(entries.size() + work_queue.size());
+    for (size_t i = 0; i < work_queue.size(); ++i) {
+        if (processed_ok[i]) entries.push_back(std::move(processed_entries[i]));
+    }
+
+    report.data_added_bytes = data_added.load(std::memory_order_relaxed);
+    uint64_t total_packed_written = bytes_packed.load(std::memory_order_relaxed);
+    emit_progress("", true);
 
     // Sort entries canonically and compute deterministic Merkle tree_id (BLAKE3)
     std::sort(entries.begin(), entries.end(), [](const FileEntry& a, const FileEntry& b) {

@@ -28,6 +28,8 @@ std::unique_ptr<AoniRepo> open_repo_for_config(
 TaskRunRecord run_task(
     Store& store,
     CredentialStore& creds,
-    const std::string& task_id_or_name);
+    const std::string& task_id_or_name,
+    const ProgressCallback& on_progress = nullptr,
+    std::atomic<bool>* cancel_flag = nullptr);
 
 } // namespace aoni

@@ -41,6 +41,7 @@ enum ControlIds : int {
     // Tasks tab
     ID_BTN_TASK_NEW = 1101,
     ID_BTN_TASK_RUN = 1102,
+    ID_BTN_TASK_CANCEL = 1106,
     ID_BTN_TASK_EDIT = 1103,
     ID_BTN_TASK_DEL = 1104,
     ID_LV_TASKS = 1105,
@@ -152,10 +153,11 @@ struct MainApp {
     // Controls
     HWND tabs = nullptr;
     HWND status_bar = nullptr;
+    HWND progress_bar = nullptr;
     HWND chk_autostart = nullptr;
 
     // Tab 0: Tasks
-    HWND btn_task_new = nullptr, btn_task_run = nullptr, btn_task_edit = nullptr, btn_task_del = nullptr;
+    HWND btn_task_new = nullptr, btn_task_run = nullptr, btn_task_cancel = nullptr, btn_task_edit = nullptr, btn_task_del = nullptr;
     HWND lv_tasks = nullptr;
 
     // Tab 1: Explorer
@@ -180,6 +182,7 @@ struct MainApp {
 
     std::mutex active_mu;
     std::unordered_set<std::string> active_task_ids;
+    std::atomic<bool> cancel_active_backup{false};
     std::mutex backup_serial_mu;
 
     // In-memory cached repo handles for instant Explorer clicks!
@@ -469,10 +472,14 @@ struct MainApp {
             std::lock_guard<std::mutex> lk(active_mu);
             if (!active_task_ids.insert(task_id).second) return;
         }
+        cancel_active_backup.store(false, std::memory_order_relaxed);
         HWND h = hwnd;
         post_ui(h, [this, scheduled]() {
             refresh_tasks_lv();
-            set_status(scheduled ? "Ejecutando backup programado..." : "Ejecutando backup...");
+            EnableWindow(btn_task_cancel, TRUE);
+            ShowWindow(progress_bar, SW_SHOW);
+            SendMessageW(progress_bar, PBM_SETPOS, 0, 0);
+            set_status(scheduled ? "Ejecutando backup programado..." : "Escaneando archivos...");
         });
 
         std::thread([this, h, task_id]() {
@@ -481,22 +488,57 @@ struct MainApp {
                 std::lock_guard<std::mutex> serial(backup_serial_mu);
                 aoni::Store store(aoni::Store::default_db_path());
                 aoni::WindowsCredentialStore creds;
-                auto run = aoni::run_task(store, creds, task_id);
+
+                auto on_prog = [this, h](const aoni::BackupProgress& p) {
+                    int pct = 0;
+                    if (p.bytes_total > 0) {
+                        pct = static_cast<int>(std::min<uint64_t>(100, (p.bytes_done * 100) / p.bytes_total));
+                    } else if (p.files_total > 0) {
+                        pct = static_cast<int>(std::min<uint64_t>(100, (p.files_done * 100) / p.files_total));
+                    }
+                    double mibs = p.elapsed_ms > 0
+                        ? (static_cast<double>(p.bytes_done) / (1024.0 * 1024.0)) / (static_cast<double>(p.elapsed_ms) / 1000.0)
+                        : 0.0;
+                    std::ostringstream os;
+                    os << "[" << p.destination_name << "] " << pct << "% · "
+                       << p.files_done << "/" << p.files_total << " arch · "
+                       << fmt_bytes(p.bytes_done) << "/" << fmt_bytes(p.bytes_total) << " · "
+                       << std::fixed << std::setprecision(1) << mibs << " MiB/s";
+                    if (!p.current_file.empty()) {
+                        std::string tail = p.current_file.size() > 48
+                            ? "..." + p.current_file.substr(p.current_file.size() - 45)
+                            : p.current_file;
+                        os << " · " << tail;
+                    }
+                    std::string line = os.str();
+                    post_ui(h, [this, pct, line = std::move(line)]() {
+                        SendMessageW(progress_bar, PBM_SETPOS, pct, 0);
+                        set_status(line);
+                    });
+                };
+
+                auto run = aoni::run_task(store, creds, task_id, on_prog, &cancel_active_backup);
                 final_msg = "Tarea \"" + run.task_name + "\" finalizada: " + run.summary.value_or(aoni::run_status_str(run.status));
             } catch (const std::exception& ex) {
                 final_msg = std::string("Error en tarea: ") + ex.what();
             }
+            bool any_left = false;
             {
                 std::lock_guard<std::mutex> lk(active_mu);
                 active_task_ids.erase(task_id);
+                any_left = !active_task_ids.empty();
             }
             {
                 // Invalidate cached repo indexes so Explorer sees new snapshots immediately
                 std::lock_guard<std::mutex> lk(repo_cache_mu);
                 repo_cache.clear();
             }
-            post_ui(h, [this, final_msg]() {
+            post_ui(h, [this, final_msg, any_left]() {
                 reload_db();
+                if (!any_left) {
+                    EnableWindow(btn_task_cancel, FALSE);
+                    ShowWindow(progress_bar, SW_HIDE);
+                }
                 set_status(final_msg);
             });
         }).detach();
@@ -525,7 +567,7 @@ struct MainApp {
         auto show = [](HWND h, bool v) { ShowWindow(h, v ? SW_SHOW : SW_HIDE); };
 
         bool t0 = (idx == 0), t1 = (idx == 1), t2 = (idx == 2), t3 = (idx == 3);
-        show(btn_task_new, t0); show(btn_task_run, t0); show(btn_task_edit, t0); show(btn_task_del, t0); show(lv_tasks, t0);
+        show(btn_task_new, t0); show(btn_task_run, t0); show(btn_task_cancel, t0); show(btn_task_edit, t0); show(btn_task_del, t0); show(lv_tasks, t0);
         show(cb_exp_repo, t1); show(btn_exp_refresh, t1); show(btn_exp_newrepo, t1);
         show(btn_exp_open, t1); show(btn_exp_restore_sel, t1); show(btn_exp_restore_all, t1);
         show(lv_exp_snaps, t1); show(edit_exp_search, t1); show(lv_exp_files, t1); show(edit_exp_preview, t1);
@@ -544,7 +586,8 @@ struct MainApp {
         const int tab_h = h - status_h - pad * 2;
         MoveWindow(tabs, pad, tab_top, w - pad * 2, tab_h, TRUE);
 
-        MoveWindow(status_bar, pad, h - status_h - 2, w - 180 - pad * 2, status_h, TRUE);
+        MoveWindow(status_bar, pad, h - status_h - 2, w - 360 - pad * 2, status_h, TRUE);
+        MoveWindow(progress_bar, w - 350 - pad, h - status_h + 2, 168, 18, TRUE);
         MoveWindow(chk_autostart, w - 170 - pad, h - status_h + 1, 170, 22, TRUE);
 
         RECT rc{pad, tab_top, w - pad, tab_top + tab_h};
@@ -554,8 +597,9 @@ struct MainApp {
         // Tab 0: Tasks
         MoveWindow(btn_task_new, x, y, 120, 28, TRUE);
         MoveWindow(btn_task_run, x + 128, y, 140, 28, TRUE);
-        MoveWindow(btn_task_edit, x + 276, y, 86, 28, TRUE);
-        MoveWindow(btn_task_del, x + 370, y, 86, 28, TRUE);
+        MoveWindow(btn_task_cancel, x + 276, y, 92, 28, TRUE);
+        MoveWindow(btn_task_edit, x + 376, y, 86, 28, TRUE);
+        MoveWindow(btn_task_del, x + 470, y, 86, 28, TRUE);
         MoveWindow(lv_tasks, x, y + 36, cw, ch - 36, TRUE);
 
         // Tab 1: Explorer
@@ -768,6 +812,9 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (sel >= 0 && static_cast<size_t>(sel) < app->tasks.size()) {
                     app->run_task_async(app->tasks[sel].id, false);
                 }
+            } else if (id == ID_BTN_TASK_CANCEL) {
+                app->cancel_active_backup.store(true, std::memory_order_relaxed);
+                app->set_status("Cancelando backup en curso...");
             } else if (id == ID_BTN_TASK_DEL) {
                 int sel = ListView_GetNextItem(app->lv_tasks, -1, LVNI_SELECTED);
                 if (sel >= 0 && static_cast<size_t>(sel) < app->tasks.size()) {
@@ -920,7 +967,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     }
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
 
     WNDCLASSW wc{};
@@ -957,12 +1004,15 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     add_tab(3, L"Historial y Logs");
 
     app.status_bar = CreateWindowW(L"STATIC", L"  Planificador activo · Cerrar minimiza a la bandeja", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 100, 24, app.hwnd, nullptr, hinst, nullptr);
+    app.progress_bar = CreateWindowW(PROGRESS_CLASSW, L"", WS_CHILD | PBS_SMOOTH, 0, 0, 100, 18, app.hwnd, nullptr, hinst, nullptr);
+    SendMessageW(app.progress_bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
     app.chk_autostart = CreateWindowW(L"BUTTON", L"Iniciar con Windows", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 160, 22, app.hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), hinst, nullptr);
     SendMessageW(app.chk_autostart, BM_SETCHECK, aoni::gui::get_autostart() ? BST_CHECKED : BST_UNCHECKED, 0);
 
     // Tab 0: Tasks
     app.btn_task_new = CreateWindowW(L"BUTTON", L"+ Nueva tarea", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_TASK_NEW), hinst, nullptr);
     app.btn_task_run = CreateWindowW(L"BUTTON", L"▶ Respaldar ahora", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_TASK_RUN), hinst, nullptr);
+    app.btn_task_cancel = CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_DISABLED, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_TASK_CANCEL), hinst, nullptr);
     app.btn_task_edit = CreateWindowW(L"BUTTON", L"Editar", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_TASK_EDIT), hinst, nullptr);
     app.btn_task_del = CreateWindowW(L"BUTTON", L"Eliminar", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_BTN_TASK_DEL), hinst, nullptr);
     app.lv_tasks = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_TASKS), hinst, nullptr);

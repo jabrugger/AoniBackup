@@ -58,7 +58,9 @@ std::unique_ptr<AoniRepo> open_repo_for_config(
 TaskRunRecord run_task(
     Store& store,
     CredentialStore& creds,
-    const std::string& task_id_or_name) {
+    const std::string& task_id_or_name,
+    const ProgressCallback& on_progress,
+    std::atomic<bool>* cancel_flag) {
     auto opt_task = store.get_task(task_id_or_name);
     if (!opt_task) throw std::runtime_error("Task '" + task_id_or_name + "' not found");
     const TaskConfig& task = *opt_task;
@@ -160,9 +162,14 @@ TaskRunRecord run_task(
         dres.repository_path = rcfg.path;
 
         try {
+            if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+                throw BackupCancelledError();
+            }
             check_destination(rcfg.path, rcfg.min_free_bytes, true);
             auto repo = open_repo_for_config(rcfg, creds);
-            auto brep = repo->backup(existing_sources, task.excludes, tags, task.id, task.name, task.follow_symlinks);
+            auto brep = repo->backup(
+                existing_sources, task.excludes, tags, task.id, task.name, task.follow_symlinks,
+                on_progress, cancel_flag, rcfg.name);
 
             succeeded++;
             dres.status = is_partial ? RunStatus::Partial : RunStatus::Success;
@@ -204,6 +211,16 @@ TaskRunRecord run_task(
                         "Destination '" + rcfg.name + "': pruned " + std::to_string(dres.pruned_snapshots) + " expired snapshot(s)");
                 }
             }
+        } catch (const BackupCancelledError&) {
+            dres.status = RunStatus::Cancelled;
+            dres.error_message = "Cancelado por el usuario";
+            store.append_log(run.id, "WARN", "Destination '" + rcfg.name + "' cancelled by user");
+            run.destination_results.push_back(std::move(dres));
+            run.status = RunStatus::Cancelled;
+            run.finished_at = now_utc_iso();
+            run.summary = "Cancelado por el usuario";
+            store.update_run(run);
+            return run;
         } catch (const std::exception& ex) {
             failed++;
             dres.status = RunStatus::Failed;

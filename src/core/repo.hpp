@@ -3,15 +3,35 @@
 #include "core/crypto.hpp"
 #include "core/models.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace aoni {
+
+struct BackupCancelledError : public std::runtime_error {
+    BackupCancelledError() : std::runtime_error("Backup cancelled by user") {}
+};
+
+struct BackupProgress {
+    std::string destination_name;
+    uint64_t files_done = 0;
+    uint64_t files_total = 0;
+    uint64_t bytes_done = 0;
+    uint64_t bytes_total = 0;
+    uint64_t bytes_packed = 0;
+    uint64_t elapsed_ms = 0;
+    std::string current_file;
+};
+
+using ProgressCallback = std::function<void(const BackupProgress&)>;
 
 struct ChunkLoc {
     std::string pack_id;
@@ -39,14 +59,17 @@ public:
     /// Reload all index files from disk into memory.
     void reload_index();
 
-    /// Run a deduplicated, zstd-compressed, AES-256-GCM-encrypted backup.
+    /// Run a multithreaded deduplicated, zstd-compressed, AES-256-GCM-encrypted backup.
     BackupReport backup(
         const std::vector<std::string>& sources,
         const std::vector<std::string>& excludes,
         const std::vector<std::string>& tags,
         const std::string& task_id,
         const std::string& task_name,
-        bool follow_symlinks = false);
+        bool follow_symlinks = false,
+        const ProgressCallback& on_progress = nullptr,
+        std::atomic<bool>* cancel_flag = nullptr,
+        const std::string& destination_name = "");
 
     std::vector<SnapshotSummary> list_snapshots(const std::string& filter_task_id = "") const;
     SnapshotFull load_snapshot(const std::string& snapshot_id) const;

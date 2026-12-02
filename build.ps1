@@ -3,7 +3,8 @@ param(
     [string]$Config = "Release",
     [switch]$ConfigureOnly,
     [switch]$BuildOnly,
-    [switch]$RunTests
+    [switch]$RunTests,
+    [string[]]$Targets = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,13 +24,15 @@ New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
 
 $lines = @(
     "@echo off",
+    "set VSLANG=1033",
     "call `"$vcvars`" >nul || exit /b 1"
 )
 if (-not $BuildOnly) {
     $lines += "`"$cmake`" -S `"$PSScriptRoot`" -B `"$buildDir`" -G Ninja -DCMAKE_MAKE_PROGRAM=`"$ninja`" -DCMAKE_BUILD_TYPE=$Config || exit /b 1"
 }
 if (-not $ConfigureOnly) {
-    $lines += "`"$cmake`" --build `"$buildDir`" --parallel || exit /b 1"
+    $tArg = if ($Targets.Count -gt 0) { " --target " + ($Targets -join " ") } else { "" }
+    $lines += "`"$cmake`" --build `"$buildDir`"$tArg --parallel || exit /b 1"
 }
 if ($RunTests) {
     $lines += "`"$buildDir\aoni_tests.exe`" || exit /b 1"
