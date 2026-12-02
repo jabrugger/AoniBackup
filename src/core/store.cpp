@@ -97,6 +97,22 @@ void Store::exec(const char* sql) const {
 }
 
 void Store::migrate() {
+    auto ensure_column = [&](const char* table, const char* col, const char* def_sql) {
+        std::string pragma = std::string("PRAGMA table_info(") + table + ")";
+        Stmt st(db_, pragma.c_str());
+        bool found = false;
+        while (sqlite3_step(st.s) == SQLITE_ROW) {
+            if (st.col_text(1) == col) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            std::string alter = std::string("ALTER TABLE ") + table + " ADD COLUMN " + col + " " + def_sql;
+            exec(alter.c_str());
+        }
+    };
+
     exec(
         "PRAGMA journal_mode = WAL;"
         "PRAGMA synchronous = NORMAL;"
@@ -129,7 +145,6 @@ void Store::migrate() {
         "  results_json TEXT NOT NULL,"
         "  summary TEXT"
         ");"
-        "CREATE INDEX IF NOT EXISTS idx_runs_task ON task_runs(task_id, started_unix DESC);"
         "CREATE TABLE IF NOT EXISTS run_logs ("
         "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
         "  run_id TEXT NOT NULL,"
@@ -138,6 +153,14 @@ void Store::migrate() {
         "  message TEXT NOT NULL,"
         "  FOREIGN KEY (run_id) REFERENCES task_runs(id) ON DELETE CASCADE"
         ");");
+
+    // Idempotent schema upgrades for databases created by earlier prototypes
+    ensure_column("repositories", "zstd_level", "INTEGER NOT NULL DEFAULT 3");
+    ensure_column("repositories", "min_free_bytes", "INTEGER");
+    ensure_column("task_runs", "started_unix", "INTEGER NOT NULL DEFAULT 0");
+    ensure_column("task_runs", "summary", "TEXT");
+
+    exec("CREATE INDEX IF NOT EXISTS idx_runs_task ON task_runs(task_id, started_unix DESC);");
 }
 
 void Store::upsert_repository(const RepositoryConfig& r) {
