@@ -4,6 +4,7 @@
 #include "core/runner.hpp"
 #include "core/scheduler.hpp"
 #include "core/store.hpp"
+#include "core/webdav.hpp"
 #include "gui/dialogs.hpp"
 #include "gui/resource.h"
 #include "gui/theme.hpp"
@@ -67,6 +68,7 @@ enum ControlIds : int {
     ID_CB_EXP_REPO = 1301,
     ID_BTN_EXP_REFRESH = 1302,
     ID_BTN_EXP_NEWREPO = 1303,
+    ID_BTN_EXP_MOUNT = 1311,
     ID_BTN_EXP_OPEN = 1304,
     ID_BTN_EXP_RESTORE_SEL = 1305,
     ID_BTN_EXP_RESTORE_ALL = 1306,
@@ -196,8 +198,9 @@ struct MainApp {
 
     // Right pane: Explorer
     HWND cb_exp_repo = nullptr, btn_exp_refresh = nullptr, btn_exp_newrepo = nullptr;
-    HWND btn_exp_open = nullptr, btn_exp_restore_sel = nullptr, btn_exp_restore_all = nullptr;
+    HWND btn_exp_mount = nullptr, btn_exp_open = nullptr, btn_exp_restore_sel = nullptr, btn_exp_restore_all = nullptr;
     HWND lv_exp_snaps = nullptr, edit_exp_search = nullptr, lv_exp_files = nullptr, edit_exp_preview = nullptr;
+    std::unique_ptr<aoni::WebDavMount> webdav_mount;
 
     // Right pane: Destinations
     HWND btn_dest_new = nullptr, btn_dest_check = nullptr, btn_dest_del = nullptr;
@@ -728,7 +731,7 @@ struct MainApp {
         show(edit_run_logs, m_det);
 
         show(cb_exp_repo, m_exp); show(btn_exp_refresh, m_exp); show(btn_exp_newrepo, m_exp);
-        show(btn_exp_open, m_exp); show(btn_exp_restore_sel, m_exp); show(btn_exp_restore_all, m_exp);
+        show(btn_exp_mount, m_exp); show(btn_exp_open, m_exp); show(btn_exp_restore_sel, m_exp); show(btn_exp_restore_all, m_exp);
         show(lv_exp_snaps, m_exp); show(edit_exp_search, m_exp); show(lv_exp_files, m_exp); show(edit_exp_preview, m_exp);
 
         show(btn_dest_new, m_dst); show(btn_dest_check, m_dst); show(btn_dest_del, m_dst); show(lv_dests, m_dst);
@@ -793,24 +796,26 @@ struct MainApp {
         MoveWindow(edit_run_logs, rx, logs_top, rw, logs_h, TRUE);
 
         // RightMode::Explorer (responsive: never overlaps at any window width)
-        const int w_ref = 84, w_new = 128, w_open = 104, w_rsel = 138, w_rall = 138;
-        const int right_grp = w_open + 6 + w_rsel + 6 + w_rall; // 392
-        const int left_btns = w_ref + 6 + w_new;                // 218
-        const int gap = 16;
+        const int w_ref = 78, w_new = 122, w_mnt = 96, w_open = 96, w_rsel = 132, w_rall = 132;
+        const int right_grp = w_mnt + 6 + w_open + 6 + w_rsel + 6 + w_rall; // 474
+        const int left_btns = w_ref + 6 + w_new;                            // 206
+        const int gap = 12;
         int py = ry + 38;
 
-        if (rw >= left_btns + right_grp + gap + 150) {
+        if (rw >= left_btns + right_grp + gap + 140) {
             int cb_w = std::clamp(rw - left_btns - right_grp - gap - 12, 140, 280);
             MoveWindow(cb_exp_repo, rx, ry + 3, cb_w, 200, TRUE);
             MoveWindow(btn_exp_refresh, rx + cb_w + 6, ry, w_ref, 30, TRUE);
             MoveWindow(btn_exp_newrepo, rx + cb_w + 6 + w_ref + 6, ry, w_new, 30, TRUE);
 
-            int r3 = rx + rw - w_rall;
-            int r2 = r3 - 6 - w_rsel;
-            int r1 = r2 - 6 - w_open;
-            MoveWindow(btn_exp_open, r1, ry, w_open, 30, TRUE);
-            MoveWindow(btn_exp_restore_sel, r2, ry, w_rsel, 30, TRUE);
-            MoveWindow(btn_exp_restore_all, r3, ry, w_rall, 30, TRUE);
+            int r4 = rx + rw - w_rall;
+            int r3 = r4 - 6 - w_rsel;
+            int r2 = r3 - 6 - w_open;
+            int r1 = r2 - 6 - w_mnt;
+            MoveWindow(btn_exp_mount, r1, ry, w_mnt, 30, TRUE);
+            MoveWindow(btn_exp_open, r2, ry, w_open, 30, TRUE);
+            MoveWindow(btn_exp_restore_sel, r3, ry, w_rsel, 30, TRUE);
+            MoveWindow(btn_exp_restore_all, r4, ry, w_rall, 30, TRUE);
         } else {
             // Two clean rows on narrow windows
             int cb_w = std::max(120, rw - left_btns - 12);
@@ -819,9 +824,10 @@ struct MainApp {
             MoveWindow(btn_exp_newrepo, rx + cb_w + 6 + w_ref + 6, ry, w_new, 30, TRUE);
 
             int ry2 = ry + 36;
-            MoveWindow(btn_exp_open, rx, ry2, w_open, 28, TRUE);
-            MoveWindow(btn_exp_restore_sel, rx + w_open + 6, ry2, w_rsel, 28, TRUE);
-            MoveWindow(btn_exp_restore_all, rx + w_open + 6 + w_rsel + 6, ry2, w_rall, 28, TRUE);
+            MoveWindow(btn_exp_mount, rx, ry2, w_mnt, 28, TRUE);
+            MoveWindow(btn_exp_open, rx + w_mnt + 6, ry2, w_open, 28, TRUE);
+            MoveWindow(btn_exp_restore_sel, rx + w_mnt + 6 + w_open + 6, ry2, w_rsel, 28, TRUE);
+            MoveWindow(btn_exp_restore_all, rx + w_mnt + 6 + w_open + 6 + w_rsel + 6, ry2, w_rall, 28, TRUE);
             py = ry2 + 36;
         }
 
@@ -990,7 +996,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             bool active_nav = false;
             if (id == ID_BTN_TASK_NEW || id == ID_BTN_DEST_NEW || id == ID_BTN_EXP_NEWREPO) {
                 var = FlatBtnVariant::Primary;
-            } else if (id == ID_BTN_TASK_CANCEL || id == ID_BTN_TASK_DEL || id == ID_BTN_DEST_DEL) {
+            } else if (id == ID_BTN_TASK_CANCEL || id == ID_BTN_TASK_DEL || id == ID_BTN_DEST_DEL ||
+                       (id == ID_BTN_EXP_MOUNT && app->webdav_mount && app->webdav_mount->is_running())) {
                 var = FlatBtnVariant::Danger;
             } else if (id == ID_BTN_MODE_EXPLORER) {
                 var = FlatBtnVariant::NavTab;
@@ -1263,6 +1270,45 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (!app->exp_repo_id.empty()) app->load_explorer_snapshots_async(app->exp_repo_id, true);
             } else if (id == ID_EDIT_EXP_SEARCH && code == EN_CHANGE) {
                 app->rebuild_exp_filter();
+            } else if (id == ID_BTN_EXP_MOUNT) {
+                if (app->webdav_mount && app->webdav_mount->is_running()) {
+                    app->webdav_mount->stop();
+                    app->webdav_mount.reset();
+                    SetWindowTextW(app->btn_exp_mount, L"Montar");
+                    InvalidateRect(app->btn_exp_mount, nullptr, FALSE);
+                    app->set_status("Unidad virtual WebDAV desmontada.");
+                } else if (!app->exp_repo_id.empty() && !app->exp_snap_id.empty()) {
+                    std::string rid = app->exp_repo_id;
+                    std::string sid = app->exp_snap_id;
+                    EnableWindow(app->btn_exp_mount, FALSE);
+                    app->set_status("Montando snapshot como unidad virtual (solo lectura)...");
+                    std::thread([app, hwnd, rid, sid]() {
+                        try {
+                            auto repo = app->get_or_open_repo_cached(rid, false);
+                            auto mnt = std::make_unique<aoni::WebDavMount>();
+                            mnt->start(repo, sid, 0);
+                            std::string unc = mnt->unc_path();
+                            auto* raw_mnt = mnt.release();
+                            post_ui(hwnd, [app, raw_mnt, unc]() {
+                                if (app->webdav_mount) app->webdav_mount->stop();
+                                app->webdav_mount.reset(raw_mnt);
+                                EnableWindow(app->btn_exp_mount, TRUE);
+                                SetWindowTextW(app->btn_exp_mount, L"■ Desmontar");
+                                InvalidateRect(app->btn_exp_mount, nullptr, FALSE);
+                                app->set_status("Montado (solo lectura): " + unc);
+                                ShellExecuteW(nullptr, L"open", aoni::utf8_to_wide(unc).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                            });
+                        } catch (const std::exception& ex) {
+                            std::string err = ex.what();
+                            post_ui(hwnd, [app, err]() {
+                                EnableWindow(app->btn_exp_mount, TRUE);
+                                app->set_status("Error al montar: " + err);
+                            });
+                        }
+                    }).detach();
+                } else {
+                    app->set_status("Seleccioná un destino y un snapshot para montar.");
+                }
             } else if (id == ID_BTN_EXP_OPEN) {
                 int sel = ListView_GetNextItem(app->lv_exp_files, -1, LVNI_SELECTED);
                 if (sel >= 0 && static_cast<size_t>(sel) < app->exp_filtered.size()) {
@@ -1336,6 +1382,10 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DESTROY:
             if (app) {
                 app->stop_scheduler = true;
+                if (app->webdav_mount) {
+                    app->webdav_mount->stop();
+                    app->webdav_mount.reset();
+                }
                 if (app->tray_added) Shell_NotifyIconW(NIM_DELETE, &app->nid);
                 if (app->scheduler_thread.joinable()) app->scheduler_thread.join();
             }
@@ -1432,6 +1482,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.cb_exp_repo = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_CB_EXP_REPO), hinst, nullptr);
     app.btn_exp_refresh = make_btn(L"Actualizar", ID_BTN_EXP_REFRESH);
     app.btn_exp_newrepo = make_btn(L"+ Nuevo destino", ID_BTN_EXP_NEWREPO);
+    app.btn_exp_mount = make_btn(L"Montar", ID_BTN_EXP_MOUNT);
     app.btn_exp_open = make_btn(L"Abrir archivo", ID_BTN_EXP_OPEN);
     app.btn_exp_restore_sel = make_btn(L"Restaurar selección", ID_BTN_EXP_RESTORE_SEL);
     app.btn_exp_restore_all = make_btn(L"Restaurar snapshot", ID_BTN_EXP_RESTORE_ALL);

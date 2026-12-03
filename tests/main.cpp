@@ -9,7 +9,10 @@
 #include "core/scheduler.hpp"
 #include "core/store.hpp"
 #include "core/vss.hpp"
+#include "core/webdav.hpp"
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 
 #include <cassert>
@@ -305,6 +308,102 @@ static void test_vss_mapping_and_fallback() {
     std::cout << "  [OK] vss_mapping_and_fallback\n";
 }
 
+static std::string http_request(uint16_t port, const std::string& raw_req) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    REQUIRE(s != INVALID_SOCKET);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    REQUIRE(connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+    size_t sent = 0;
+    while (sent < raw_req.size()) {
+        int n = send(s, raw_req.data() + sent, static_cast<int>(raw_req.size() - sent), 0);
+        REQUIRE(n > 0);
+        sent += static_cast<size_t>(n);
+    }
+
+    std::string resp;
+    char buf[4096];
+    for (;;) {
+        int n = recv(s, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        resp.append(buf, buf + n);
+    }
+    closesocket(s);
+    return resp;
+}
+
+static void test_webdav_readonly_mount() {
+    fs::path tmp = make_temp_dir("webdav");
+    fs::path src = tmp / "src";
+    fs::path repo_dir = tmp / "repo";
+    fs::create_directories(src / "sub");
+    {
+        std::ofstream(src / "sub" / "hello.txt", std::ios::binary) << "Hello WebDAV AoniBackup!";
+    }
+
+    std::string key = aoni::generate_recovery_key();
+    std::string repo_utf8 = aoni::wide_to_utf8(repo_dir.wstring());
+    aoni::AoniRepo::init(repo_utf8, key, 1);
+    std::shared_ptr<aoni::AoniRepo> repo = aoni::AoniRepo::open(repo_utf8, key);
+    auto br = repo->backup({aoni::wide_to_utf8(src.wstring())}, {}, {}, "T", "WebDavTask");
+    auto snap = repo->load_snapshot(br.snapshot_id);
+    std::string hello_path;
+    for (const auto& e : snap.entries) {
+        if (e.path.ends_with("hello.txt")) hello_path = e.path;
+    }
+    REQUIRE(!hello_path.empty());
+
+    aoni::WebDavMount mount;
+    mount.start(repo, br.snapshot_id, 0);
+    REQUIRE(mount.is_running());
+    REQUIRE(mount.port() > 0);
+    REQUIRE(mount.unc_path().find("\\\\localhost@") == 0);
+
+    uint16_t port = mount.port();
+
+    // 1. OPTIONS /aoni/ -> 200 OK + DAV: 1
+    std::string r_opt = http_request(port, "OPTIONS /aoni/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    REQUIRE(r_opt.find("200 OK") != std::string::npos);
+    REQUIRE(r_opt.find("DAV: 1") != std::string::npos);
+
+    // 2. PROPFIND /aoni/ (Depth: 1) -> 207 Multi-Status
+    std::string r_pf = http_request(port, "PROPFIND /aoni/ HTTP/1.1\r\nHost: localhost\r\nDepth: 1\r\nConnection: close\r\n\r\n");
+    REQUIRE(r_pf.find("207 Multi-Status") != std::string::npos);
+    REQUIRE(r_pf.find("<D:multistatus") != std::string::npos);
+
+    // 3. GET full file -> 200 OK + exact payload
+    std::string r_get = http_request(port, "GET /aoni/" + hello_path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    REQUIRE(r_get.find("200 OK") != std::string::npos);
+    auto body_pos = r_get.find("\r\n\r\n");
+    REQUIRE(body_pos != std::string::npos);
+    REQUIRE(r_get.substr(body_pos + 4) == "Hello WebDAV AoniBackup!");
+
+    // 4. GET with Range: bytes=0-4 -> 206 Partial Content + "Hello"
+    std::string r_rng = http_request(port, "GET /aoni/" + hello_path + " HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-4\r\nConnection: close\r\n\r\n");
+    REQUIRE(r_rng.find("206 Partial Content") != std::string::npos);
+    auto rbody = r_rng.find("\r\n\r\n");
+    REQUIRE(rbody != std::string::npos);
+    REQUIRE(r_rng.substr(rbody + 4) == "Hello");
+
+    // 5. PUT -> 403 Forbidden (strictly read-only)
+    std::string r_put = http_request(port, "PUT /aoni/" + hello_path + " HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc");
+    REQUIRE(r_put.find("403 Forbidden") != std::string::npos);
+
+    // 6. GET missing -> 404 Not Found
+    std::string r_404 = http_request(port, "GET /aoni/does-not-exist.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    REQUIRE(r_404.find("404 Not Found") != std::string::npos);
+
+    mount.stop();
+    REQUIRE(!mount.is_running());
+
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    std::cout << "  [OK] webdav_readonly_mount\n";
+}
+
 int main() {
     try {
         std::cout << "Running AoniBackup C++20 x64 test suite...\n";
@@ -316,7 +415,8 @@ int main() {
         test_scheduler();
         test_multi_destination_e2e();
         test_vss_mapping_and_fallback();
-        std::cout << "ALL 8 TEST SUITES PASSED!\n";
+        test_webdav_readonly_mount();
+        std::cout << "ALL 9 TEST SUITES PASSED!\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "TEST FAILED: " << ex.what() << "\n";
