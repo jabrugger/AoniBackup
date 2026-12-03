@@ -792,16 +792,40 @@ struct MainApp {
         MoveWindow(lv_runs, rx, runs_top, rw, runs_h, TRUE);
         MoveWindow(edit_run_logs, rx, logs_top, rw, logs_h, TRUE);
 
-        // RightMode::Explorer
-        MoveWindow(cb_exp_repo, rx, ry + 2, std::min(280, rw / 3), 200, TRUE);
-        int cb_w = std::min(280, rw / 3);
-        MoveWindow(btn_exp_refresh, rx + cb_w + 8, ry, 84, 30, TRUE);
-        MoveWindow(btn_exp_newrepo, rx + cb_w + 98, ry, 120, 30, TRUE);
-        MoveWindow(btn_exp_restore_all, rx + rw - 134, ry, 134, 30, TRUE);
-        MoveWindow(btn_exp_restore_sel, rx + rw - 274, ry, 134, 30, TRUE);
-        MoveWindow(btn_exp_open, rx + rw - 378, ry, 98, 30, TRUE);
+        // RightMode::Explorer (responsive: never overlaps at any window width)
+        const int w_ref = 84, w_new = 128, w_open = 104, w_rsel = 138, w_rall = 138;
+        const int right_grp = w_open + 6 + w_rsel + 6 + w_rall; // 392
+        const int left_btns = w_ref + 6 + w_new;                // 218
+        const int gap = 16;
+        int py = ry + 38;
 
-        int py = ry + 38, ph = std::max(100, rh - 38);
+        if (rw >= left_btns + right_grp + gap + 150) {
+            int cb_w = std::clamp(rw - left_btns - right_grp - gap - 12, 140, 280);
+            MoveWindow(cb_exp_repo, rx, ry + 3, cb_w, 200, TRUE);
+            MoveWindow(btn_exp_refresh, rx + cb_w + 6, ry, w_ref, 30, TRUE);
+            MoveWindow(btn_exp_newrepo, rx + cb_w + 6 + w_ref + 6, ry, w_new, 30, TRUE);
+
+            int r3 = rx + rw - w_rall;
+            int r2 = r3 - 6 - w_rsel;
+            int r1 = r2 - 6 - w_open;
+            MoveWindow(btn_exp_open, r1, ry, w_open, 30, TRUE);
+            MoveWindow(btn_exp_restore_sel, r2, ry, w_rsel, 30, TRUE);
+            MoveWindow(btn_exp_restore_all, r3, ry, w_rall, 30, TRUE);
+        } else {
+            // Two clean rows on narrow windows
+            int cb_w = std::max(120, rw - left_btns - 12);
+            MoveWindow(cb_exp_repo, rx, ry + 3, cb_w, 200, TRUE);
+            MoveWindow(btn_exp_refresh, rx + cb_w + 6, ry, w_ref, 30, TRUE);
+            MoveWindow(btn_exp_newrepo, rx + cb_w + 6 + w_ref + 6, ry, w_new, 30, TRUE);
+
+            int ry2 = ry + 36;
+            MoveWindow(btn_exp_open, rx, ry2, w_open, 28, TRUE);
+            MoveWindow(btn_exp_restore_sel, rx + w_open + 6, ry2, w_rsel, 28, TRUE);
+            MoveWindow(btn_exp_restore_all, rx + w_open + 6 + w_rsel + 6, ry2, w_rall, 28, TRUE);
+            py = ry2 + 36;
+        }
+
+        int ph = std::max(100, (ry + rh) - py);
         int snap_w = std::min(250, rw / 4);
         int prev_w = std::min(320, rw / 3);
         int mid_w = std::max(180, rw - snap_w - prev_w - 16);

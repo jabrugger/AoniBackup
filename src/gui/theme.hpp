@@ -163,10 +163,10 @@ inline void paint_flat_button(
             text_col = disabled ? pal.muted : pal.accent_text;
             break;
         case FlatBtnVariant::Danger:
-            fill = disabled ? pal.bg : (hovered || pressed ? pal.danger_bg : pal.surface);
-            stroke = disabled ? pal.border : (hovered ? pal.danger : pal.border);
+            fill = disabled ? parent_bg : (hovered || pressed ? pal.danger_bg : parent_bg);
+            stroke = disabled ? parent_bg : (hovered ? pal.danger : pal.border);
             text_col = disabled ? pal.muted : pal.danger;
-            draw_border = true;
+            draw_border = !disabled && hovered;
             break;
         case FlatBtnVariant::NavTab:
             fill = hovered ? pal.surface_hover : pal.bar;
