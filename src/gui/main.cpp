@@ -1,4 +1,5 @@
 #include "core/crypto.hpp"
+#include "core/importers.hpp"
 #include "core/models.hpp"
 #include "core/repo.hpp"
 #include "core/runner.hpp"
@@ -53,6 +54,7 @@ enum ControlIds : int {
     ID_BTN_MODE_EXPLORER = 1006,
     ID_BTN_MODE_DESTS = 1007,
     ID_BTN_RUN_EXPORT = 1008,
+    ID_BTN_RUN_IMPORT = 1011,
     ID_CHK_AUTOSTART = 1009,
     ID_BTN_THEME = 1010,
 
@@ -181,7 +183,7 @@ struct MainApp {
     // Toolbar controls
     HWND btn_task_new = nullptr, btn_task_run = nullptr, btn_task_cancel = nullptr;
     HWND btn_task_edit = nullptr, btn_task_del = nullptr;
-    HWND btn_mode_explorer = nullptr, btn_mode_dests = nullptr, btn_run_export = nullptr;
+    HWND btn_mode_explorer = nullptr, btn_mode_dests = nullptr, btn_run_export = nullptr, btn_run_import = nullptr;
     HWND chk_autostart = nullptr, btn_theme = nullptr;
 
     // Bottom status bar
@@ -762,7 +764,8 @@ struct MainApp {
         MoveWindow(btn_task_del, tx, 7, 74, 30, TRUE); tx += 86;    // +divider gap
         MoveWindow(btn_mode_explorer, tx, 7, 94, 30, TRUE); tx += 100;
         MoveWindow(btn_mode_dests, tx, 7, 82, 30, TRUE); tx += 88;
-        MoveWindow(btn_run_export, tx, 7, 82, 30, TRUE);
+        MoveWindow(btn_run_export, tx, 7, 82, 30, TRUE); tx += 88;
+        MoveWindow(btn_run_import, tx, 7, 82, 30, TRUE);
 
         MoveWindow(btn_theme, w - 98, 7, 86, 30, TRUE);
         MoveWindow(chk_autostart, w - 260, 11, 154, 22, TRUE);
@@ -1005,7 +1008,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (id == ID_BTN_MODE_DESTS) {
                 var = FlatBtnVariant::NavTab;
                 active_nav = (app->right_mode == RightMode::Destinations);
-            } else if (id == ID_BTN_THEME || id == ID_BTN_TASK_RUN || id == ID_BTN_TASK_EDIT || id == ID_BTN_RUN_EXPORT) {
+            } else if (id == ID_BTN_THEME || id == ID_BTN_TASK_RUN || id == ID_BTN_TASK_EDIT || id == ID_BTN_RUN_EXPORT || id == ID_BTN_RUN_IMPORT) {
                 var = FlatBtnVariant::Ghost;
             }
             aoni::gui::paint_flat_button(*dis, app->pal, var, active_nav, app->font_ui, app->font_bold);
@@ -1367,6 +1370,49 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         MessageBoxW(hwnd, aoni::utf8_to_wide(ex.what()).c_str(), L"Error al exportar", MB_ICONERROR);
                     }
                 }
+            } else if (id == ID_BTN_RUN_IMPORT) {
+                if (auto src = aoni::gui::pick_import_file_dialog(hwnd)) {
+                    try {
+                        auto res = aoni::ImporterRegistry::default_registry().import_file(
+                            fs::path(aoni::utf8_to_wide(*src)));
+                        if (res.tasks.empty()) {
+                            std::string msg = "No se encontraron tareas para importar en el archivo seleccionado.";
+                            if (!res.warnings.empty()) msg += "\n\n" + res.warnings.front();
+                            MessageBoxW(hwnd, aoni::utf8_to_wide(msg).c_str(), L"Importar tareas", MB_ICONINFORMATION);
+                            return 0;
+                        }
+                        auto chosen = aoni::gui::show_import_tasks_dialog(
+                            hwnd, app->font_ui, res, app->repos,
+                            [app](HWND parent) { return app->create_repo_flow(parent); });
+                        if (chosen && !chosen->empty()) {
+                            aoni::Store store(aoni::Store::default_db_path());
+                            std::unordered_set<std::string> used_names;
+                            for (const auto& existing : app->tasks) used_names.insert(existing.name);
+                            std::string first_id;
+                            for (auto t : *chosen) {
+                                if (used_names.count(t.name)) {
+                                    std::string candidate = t.name + " (importada)";
+                                    int n = 2;
+                                    while (used_names.count(candidate)) {
+                                        candidate = t.name + " (importada " + std::to_string(n++) + ")";
+                                    }
+                                    t.name = std::move(candidate);
+                                }
+                                used_names.insert(t.name);
+                                store.upsert_task(t);
+                                if (first_id.empty()) first_id = t.id;
+                            }
+                            app->selected_task_id = first_id;
+                            app->set_right_mode(RightMode::TaskDetail);
+                            app->reload_db();
+                            app->set_status(
+                                "Importadas " + std::to_string(chosen->size()) +
+                                " tarea(s) desde " + res.provider_name + ".");
+                        }
+                    } catch (const std::exception& ex) {
+                        MessageBoxW(hwnd, aoni::utf8_to_wide(ex.what()).c_str(), L"Error al importar", MB_ICONERROR);
+                    }
+                }
             }
             return 0;
         }
@@ -1454,6 +1500,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.btn_mode_explorer = make_btn(L"Explorador", ID_BTN_MODE_EXPLORER, WS_VISIBLE);
     app.btn_mode_dests = make_btn(L"Destinos", ID_BTN_MODE_DESTS, WS_VISIBLE);
     app.btn_run_export = make_btn(L"Exportar", ID_BTN_RUN_EXPORT, WS_VISIBLE);
+    app.btn_run_import = make_btn(L"Importar", ID_BTN_RUN_IMPORT, WS_VISIBLE);
     app.chk_autostart = CreateWindowW(L"BUTTON", L"Iniciar con Windows", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 160, 22, app.hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), hinst, nullptr);
     SendMessageW(app.chk_autostart, BM_SETCHECK, aoni::gui::get_autostart() ? BST_CHECKED : BST_UNCHECKED, 0);
     app.btn_theme = make_btn(L"☾ Oscuro", ID_BTN_THEME, WS_VISIBLE);

@@ -118,6 +118,40 @@ std::optional<std::string> pick_file_dialog(HWND owner, const wchar_t* title) {
     return result;
 }
 
+std::optional<std::string> pick_import_file_dialog(HWND owner) {
+    IFileOpenDialog* pfd = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pfd)))) {
+        return std::nullopt;
+    }
+    DWORD opts = 0;
+    pfd->GetOptions(&opts);
+    pfd->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+    COMDLG_FILTERSPEC spec[] = {
+        {L"Formatos soportados (*.lst;*.bkp;*.kls;*.kbp;*.xml;*.json)", L"*.lst;*.bkp;*.kls;*.kbp;*.xml;*.json"},
+        {L"Cobian Reflector / Backup 11 (*.lst)", L"*.lst"},
+        {L"KLS Backup (*.bkp;*.kls;*.kbp;*.xml)", L"*.bkp;*.kls;*.kbp;*.xml"},
+        {L"AoniBackup JSON (*.json)", L"*.json"},
+        {L"Todos los archivos (*.*)", L"*.*"}
+    };
+    pfd->SetFileTypes(5, spec);
+    pfd->SetTitle(L"Importar tareas de backup (Cobian, KLS, AoniBackup)");
+
+    std::optional<std::string> result;
+    if (SUCCEEDED(pfd->Show(owner))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(pfd->GetResult(&item))) {
+            PWSTR psz = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &psz))) {
+                result = wide_to_utf8(psz);
+                CoTaskMemFree(psz);
+            }
+            item->Release();
+        }
+    }
+    pfd->Release();
+    return result;
+}
+
 std::optional<std::string> save_json_dialog(HWND owner, const wchar_t* default_name) {
     IFileSaveDialog* pfd = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pfd)))) {
@@ -960,6 +994,321 @@ std::optional<TaskConfig> show_task_editor_dialog(
     CreateWindowW(L"BUTTON", L"Guardar tarea", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, 486, y, 100, 28, dlg, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
 
     set_font_all(dlg, font);
+    center_window(dlg, owner);
+    run_modal_loop(dlg, owner, st.running);
+
+    if (st.accepted) return st.result;
+    return std::nullopt;
+}
+
+// ---- Import Tasks Preview & Assignment Dialog ----
+
+namespace {
+
+std::string lower_ascii_copy(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
+}
+
+std::string describe_schedule_short(const ScheduleConfig& s) {
+    auto pad2 = [](int v) {
+        std::ostringstream os;
+        if (v < 10) os << '0';
+        os << v;
+        return os.str();
+    };
+    switch (s.kind) {
+        case ScheduleKind::Daily:
+            return "Diario " + pad2(s.hour) + ":" + pad2(s.minute);
+        case ScheduleKind::Weekly:
+            return "Semanal " + pad2(s.hour) + ":" + pad2(s.minute);
+        case ScheduleKind::Interval:
+            return "Cada " + std::to_string(s.interval_minutes) + " min";
+        default:
+            return "Manual";
+    }
+}
+
+struct ImportDlgState {
+    bool running = true;
+    bool accepted = false;
+    const ImportResult* imported = nullptr;
+    std::vector<RepositoryConfig>* repos = nullptr;
+    const std::function<std::optional<RepositoryConfig>(HWND)>* on_create_repo = nullptr;
+    HFONT font = nullptr;
+    std::vector<TaskConfig> result;
+
+    HWND lv_tasks = nullptr;
+    HWND edit_detail = nullptr;
+    HWND lv_dests = nullptr;
+};
+
+void refresh_import_dest_checklist(ImportDlgState* st, const std::vector<std::string>& selected_ids) {
+    ListView_DeleteAllItems(st->lv_dests);
+    for (size_t i = 0; i < st->repos->size(); ++i) {
+        const auto& r = (*st->repos)[i];
+        std::wstring label = utf8_to_wide(r.name + "  (" + r.path + ")");
+        LVITEMW item{};
+        item.mask = LVIF_TEXT;
+        item.iItem = static_cast<int>(i);
+        item.pszText = label.data();
+        ListView_InsertItem(st->lv_dests, &item);
+        bool checked = std::find(selected_ids.begin(), selected_ids.end(), r.id) != selected_ids.end();
+        ListView_SetCheckState(st->lv_dests, static_cast<int>(i), checked ? TRUE : FALSE);
+    }
+}
+
+std::vector<std::string> get_checked_import_dest_ids(ImportDlgState* st) {
+    std::vector<std::string> ids;
+    for (size_t i = 0; i < st->repos->size(); ++i) {
+        if (ListView_GetCheckState(st->lv_dests, static_cast<int>(i))) {
+            ids.push_back((*st->repos)[i].id);
+        }
+    }
+    return ids;
+}
+
+void update_import_detail(ImportDlgState* st, int idx) {
+    if (idx < 0 || static_cast<size_t>(idx) >= st->imported->tasks.size()) {
+        SetWindowTextW(st->edit_detail, L"");
+        return;
+    }
+    const auto& it = st->imported->tasks[static_cast<size_t>(idx)];
+    std::ostringstream os;
+    os << "Tarea: " << it.task.name << (it.task.enabled ? " [Activa]" : " [Pausada]")
+       << (it.task.use_vss ? " [VSS]" : "") << "\r\n";
+    os << "Programación: " << describe_schedule_short(it.task.schedule) << "\r\n";
+    os << "Orígenes (" << it.task.sources.size() << "):\r\n";
+    if (it.task.sources.empty()) {
+        os << "  (ninguno)\r\n";
+    } else {
+        for (const auto& s : it.task.sources) os << "  - " << s << "\r\n";
+    }
+    os << "Destinos originales (" << it.original_destinations.size() << "):\r\n";
+    if (it.original_destinations.empty()) {
+        os << "  (ninguno)\r\n";
+    } else {
+        for (const auto& d : it.original_destinations) os << "  - " << d << "\r\n";
+    }
+    if (!it.task.excludes.empty()) {
+        os << "Exclusiones: ";
+        for (size_t i = 0; i < it.task.excludes.size(); ++i) {
+            if (i > 0) os << ", ";
+            os << it.task.excludes[i];
+        }
+        os << "\r\n";
+    }
+    if (!it.task.pre_hooks.empty() || !it.task.post_hooks.empty()) {
+        os << "Hooks: " << it.task.pre_hooks.size() << " pre / " << it.task.post_hooks.size() << " post\r\n";
+    }
+    if (!it.warnings.empty()) {
+        os << "Notas:\r\n";
+        for (const auto& w : it.warnings) os << "  ! " << w << "\r\n";
+    }
+    SetWindowTextW(st->edit_detail, utf8_to_wide(os.str()).c_str());
+}
+
+LRESULT CALLBACK import_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<ImportDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_NOTIFY: {
+            if (!st) break;
+            auto* hdr = reinterpret_cast<NMHDR*>(lp);
+            if (hdr->hwndFrom == st->lv_tasks && hdr->code == LVN_ITEMCHANGED) {
+                auto* nm = reinterpret_cast<NMLISTVIEW*>(lp);
+                if ((nm->uNewState & LVIS_SELECTED) && nm->iItem >= 0) {
+                    update_import_detail(st, nm->iItem);
+                }
+            }
+            return 0;
+        }
+        case WM_COMMAND: {
+            if (!st) break;
+            int id = LOWORD(wp);
+            if (id == 401) { // + Nuevo destino
+                if (st->on_create_repo && *st->on_create_repo) {
+                    auto checked = get_checked_import_dest_ids(st);
+                    if (auto new_repo = (*st->on_create_repo)(hwnd)) {
+                        checked.push_back(new_repo->id);
+                        refresh_import_dest_checklist(st, checked);
+                    }
+                }
+            } else if (id == IDOK) {
+                std::vector<TaskConfig> selected;
+                for (size_t i = 0; i < st->imported->tasks.size(); ++i) {
+                    if (ListView_GetCheckState(st->lv_tasks, static_cast<int>(i))) {
+                        selected.push_back(st->imported->tasks[i].task);
+                    }
+                }
+                if (selected.empty()) {
+                    MessageBoxW(hwnd, L"Marcá al menos una tarea para importar.", L"AoniBackup", MB_ICONWARNING);
+                    return 0;
+                }
+                auto dest_ids = get_checked_import_dest_ids(st);
+                if (dest_ids.empty()) {
+                    MessageBoxW(hwnd, L"Marcá o creá al menos un destino de AoniBackup.", L"AoniBackup", MB_ICONWARNING);
+                    return 0;
+                }
+                for (auto& t : selected) t.repository_ids = dest_ids;
+                st->result = std::move(selected);
+                st->accepted = true;
+                st->running = false;
+                return 0;
+            } else if (id == IDCANCEL) {
+                st->running = false;
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            if (st) st->running = false;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+std::optional<std::vector<TaskConfig>> show_import_tasks_dialog(
+    HWND owner,
+    HFONT font,
+    const ImportResult& imported,
+    std::vector<RepositoryConfig>& repos,
+    const std::function<std::optional<RepositoryConfig>(HWND)>& on_create_repo_inline) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = import_dlg_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"AoniImportDlg";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+
+    ImportDlgState st;
+    st.imported = &imported;
+    st.repos = &repos;
+    st.on_create_repo = &on_create_repo_inline;
+    st.font = font;
+
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"AoniImportDlg", L"Importar tareas de backup",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        0, 0, 720, 580, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
+
+    int y = 12;
+    std::ostringstream hdr_ss;
+    hdr_ss << "Origen detectado: " << imported.provider_name
+           << " · " << imported.tasks.size() << " tarea(s)";
+    if (!imported.warnings.empty()) {
+        hdr_ss << " · " << imported.warnings.size() << " aviso(s)";
+    }
+    CreateWindowW(L"STATIC", utf8_to_wide(hdr_ss.str()).c_str(), WS_CHILD | WS_VISIBLE, 16, y, 672, 20, dlg, nullptr, nullptr, nullptr);
+    y += 24;
+
+    st.lv_tasks = CreateWindowExW(
+        WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+        WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        16, y, 672, 190, dlg, nullptr, nullptr, nullptr);
+    ListView_SetExtendedListViewStyle(st.lv_tasks, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+
+    auto add_col = [&](HWND lv, int idx, const wchar_t* title, int w) {
+        LVCOLUMNW col{};
+        col.mask = LVCF_TEXT | LVCF_WIDTH;
+        col.pszText = const_cast<wchar_t*>(title);
+        col.cx = w;
+        ListView_InsertColumn(lv, idx, &col);
+    };
+    add_col(st.lv_tasks, 0, L"Tarea", 175);
+    add_col(st.lv_tasks, 1, L"Orígenes", 66);
+    add_col(st.lv_tasks, 2, L"Destinos originales", 220);
+    add_col(st.lv_tasks, 3, L"Programación", 112);
+    add_col(st.lv_tasks, 4, L"Notas", 76);
+
+    for (size_t i = 0; i < imported.tasks.size(); ++i) {
+        const auto& it = imported.tasks[i];
+        std::wstring c_name = utf8_to_wide(it.task.name);
+        std::wstring c_src = std::to_wstring(it.task.sources.size());
+        std::string orig_d;
+        for (size_t d = 0; d < it.original_destinations.size(); ++d) {
+            if (d > 0) orig_d += "; ";
+            orig_d += it.original_destinations[d];
+        }
+        std::wstring c_dst = utf8_to_wide(orig_d);
+        std::wstring c_sch = utf8_to_wide(describe_schedule_short(it.task.schedule));
+        std::wstring c_warn = it.warnings.empty() ? L"OK" : (std::to_wstring(it.warnings.size()) + L" aviso(s)");
+
+        LVITEMW item{};
+        item.mask = LVIF_TEXT;
+        item.iItem = static_cast<int>(i);
+        item.pszText = c_name.data();
+        ListView_InsertItem(st.lv_tasks, &item);
+        ListView_SetItemText(st.lv_tasks, static_cast<int>(i), 1, c_src.data());
+        ListView_SetItemText(st.lv_tasks, static_cast<int>(i), 2, c_dst.data());
+        ListView_SetItemText(st.lv_tasks, static_cast<int>(i), 3, c_sch.data());
+        ListView_SetItemText(st.lv_tasks, static_cast<int>(i), 4, c_warn.data());
+        ListView_SetCheckState(st.lv_tasks, static_cast<int>(i), TRUE);
+    }
+    y += 198;
+
+    CreateWindowW(L"STATIC", L"Detalle de la tarea seleccionada:", WS_CHILD | WS_VISIBLE, 16, y, 672, 18, dlg, nullptr, nullptr, nullptr);
+    y += 20;
+    st.edit_detail = CreateWindowExW(
+        WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
+        16, y, 672, 118, dlg, nullptr, nullptr, nullptr);
+    y += 126;
+
+    CreateWindowW(L"STATIC", L"Asignar destino(s) cifrado(s) de AoniBackup para las tareas importadas:", WS_CHILD | WS_VISIBLE, 16, y + 3, 520, 18, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"+ Nuevo destino", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 558, y, 130, 24, dlg, reinterpret_cast<HMENU>(401), nullptr, nullptr);
+    y += 28;
+
+    st.lv_dests = CreateWindowExW(
+        WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+        WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL,
+        16, y, 672, 86, dlg, nullptr, nullptr, nullptr);
+    ListView_SetExtendedListViewStyle(st.lv_dests, LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT);
+    LVCOLUMNW dcol{};
+    dcol.mask = LVCF_WIDTH;
+    dcol.cx = 640;
+    ListView_InsertColumn(st.lv_dests, 0, &dcol);
+
+    // Auto-match existing repos against imported original_destinations paths (case-insensitive)
+    std::vector<std::string> init_dests;
+    for (const auto& r : repos) {
+        std::string rpl = lower_ascii_copy(r.path);
+        if (rpl.empty()) continue;
+        bool matched = false;
+        for (const auto& it : imported.tasks) {
+            for (const auto& od : it.original_destinations) {
+                if (lower_ascii_copy(od).find(rpl) != std::string::npos) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) break;
+        }
+        if (matched) init_dests.push_back(r.id);
+    }
+    if (init_dests.empty() && !repos.empty()) {
+        init_dests.push_back(repos.front().id);
+    }
+    refresh_import_dest_checklist(&st, init_dests);
+    y += 96;
+
+    CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 424, y, 100, 28, dlg, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Importar seleccionadas", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, 532, y, 156, 28, dlg, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
+
+    set_font_all(dlg, font);
+    if (!imported.tasks.empty()) {
+        ListView_SetItemState(st.lv_tasks, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        update_import_detail(&st, 0);
+    }
     center_window(dlg, owner);
     run_modal_loop(dlg, owner, st.running);
 

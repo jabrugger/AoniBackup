@@ -1,4 +1,5 @@
 #include "core/crypto.hpp"
+#include "core/importers.hpp"
 #include "core/models.hpp"
 #include "core/repo.hpp"
 #include "core/runner.hpp"
@@ -30,7 +31,8 @@ int main(int argc, char** argv) {
             std::cout << "AoniBackup CLI (C++20 x64)\n"
                       << "Usage:\n"
                       << "  aoni bench <repo_dir> <source_dir> [zstd_level]\n"
-                      << "  aoni check <repo_dir> <password> [--read-data]\n";
+                      << "  aoni check <repo_dir> <password> [--read-data]\n"
+                      << "  aoni import-preview <file>\n";
             return 0;
         }
 
@@ -108,6 +110,37 @@ int main(int argc, char** argv) {
                       << " duration_ms=" << rep.duration_ms << "\n"
                       << rep.details << "\n";
             return rep.ok ? 0 : 2;
+        }
+
+        if (cmd == "import-preview" && argc >= 3) {
+            auto res = aoni::ImporterRegistry::default_registry().import_file(
+                fs::path(aoni::utf8_to_wide(argv[2])));
+            std::cout << "Provider: " << res.provider_name << " (" << res.provider_id << ")\n"
+                      << "Tasks: " << res.tasks.size() << "\n";
+            for (const auto& w : res.warnings) {
+                std::cout << "  [WARN] " << w << "\n";
+            }
+            for (size_t i = 0; i < res.tasks.size(); ++i) {
+                const auto& it = res.tasks[i];
+                std::cout << "\n[" << (i + 1) << "] " << it.task.name
+                          << (it.task.enabled ? " (enabled)" : " (disabled)")
+                          << (it.task.use_vss ? " [VSS]" : "") << "\n";
+                std::cout << "  Sources (" << it.task.sources.size() << "):\n";
+                for (const auto& s : it.task.sources) std::cout << "    - " << s << "\n";
+                std::cout << "  Original destinations (" << it.original_destinations.size() << "):\n";
+                for (const auto& d : it.original_destinations) std::cout << "    - " << d << "\n";
+                std::cout << "  Schedule: " << static_cast<int>(it.task.schedule.kind)
+                          << " " << it.task.schedule.hour << ":"
+                          << std::setw(2) << std::setfill('0') << it.task.schedule.minute
+                          << std::setfill(' ')
+                          << " (interval=" << it.task.schedule.interval_minutes << "m)\n";
+                std::cout << "  Excludes: " << it.task.excludes.size()
+                          << " | Hooks pre/post: " << it.task.pre_hooks.size() << "/" << it.task.post_hooks.size() << "\n";
+                for (const auto& w : it.warnings) {
+                    std::cout << "  [WARN] " << w << "\n";
+                }
+            }
+            return 0;
         }
 
         std::cerr << "Unknown command: " << cmd << "\n";

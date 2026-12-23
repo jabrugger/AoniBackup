@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/importers.hpp"
 #include "core/models.hpp"
 
 #include <windows.h>
@@ -13,6 +14,7 @@ namespace aoni::gui {
 
 std::optional<std::string> pick_folder_dialog(HWND owner, const wchar_t* title);
 std::optional<std::string> pick_file_dialog(HWND owner, const wchar_t* title);
+std::optional<std::string> pick_import_file_dialog(HWND owner);
 std::optional<std::string> save_json_dialog(HWND owner, const wchar_t* default_name);
 void copy_text_to_clipboard(HWND owner, const std::string& text);
 
@@ -48,6 +50,15 @@ std::optional<TaskConfig> show_task_editor_dialog(
     HWND owner,
     HFONT font,
     const std::optional<TaskConfig>& existing,
+    std::vector<RepositoryConfig>& repos,
+    const std::function<std::optional<RepositoryConfig>(HWND)>& on_create_repo_inline);
+
+/// Modal preview & selection dialog for importing backup tasks from Cobian, KLS Backup,
+/// AoniBackup JSON, or future registered ImportProviders.
+std::optional<std::vector<TaskConfig>> show_import_tasks_dialog(
+    HWND owner,
+    HFONT font,
+    const ImportResult& imported,
     std::vector<RepositoryConfig>& repos,
     const std::function<std::optional<RepositoryConfig>(HWND)>& on_create_repo_inline);
 

@@ -1,6 +1,7 @@
 #include "core/chunker.hpp"
 #include "core/crypto.hpp"
 #include "core/hooks.hpp"
+#include "core/importers.hpp"
 #include "core/models.hpp"
 #include "core/preflight.hpp"
 #include "core/repo.hpp"
@@ -404,6 +405,203 @@ static void test_webdav_readonly_mount() {
     std::cout << "  [OK] webdav_readonly_mount\n";
 }
 
+static void test_importers() {
+    const auto& reg = aoni::ImporterRegistry::default_registry();
+    REQUIRE(reg.providers().size() >= 3);
+
+    // 1. Cobian Reflector XML .lst (multi-task, UseVSC, weekly schedule, pre/post events)
+    {
+        const std::string xml =
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+            "<Tasks>\n"
+            "  <Task>\n"
+            "    <Name>Docs Weekly</Name>\n"
+            "    <Enabled>true</Enabled>\n"
+            "    <UseVSC>true</UseVSC>\n"
+            "    <Sources>\n"
+            "      <Source>1,\"C:\\Data\\Docs\"</Source>\n"
+            "      <Source>2,\"ftp://example.invalid/remote\"</Source>\n"
+            "    </Sources>\n"
+            "    <Destinations>\n"
+            "      <Destination>1,\"D:\\Backups\\Docs\"</Destination>\n"
+            "    </Destinations>\n"
+            "    <Exclusions>\n"
+            "      <Exclusion>*.tmp</Exclusion>\n"
+            "      <Exclusion>*/Cache/*</Exclusion>\n"
+            "    </Exclusions>\n"
+            "    <ScheduleType>Weekly</ScheduleType>\n"
+            "    <Time>19:30:00</Time>\n"
+            "    <DaysOfTheWeek>Mon,Wed,Fri</DaysOfTheWeek>\n"
+            "    <PreBackupEvents>\n"
+            "      <Event><Type>ExecuteAndWait</Type><Program>cmd.exe</Program><Parameters>/c echo pre</Parameters></Event>\n"
+            "    </PreBackupEvents>\n"
+            "    <PostBackupEvents>\n"
+            "      <Event><Type>Shutdown</Type></Event>\n"
+            "    </PostBackupEvents>\n"
+            "  </Task>\n"
+            "  <Task>\n"
+            "    <Name>Photos Manual</Name>\n"
+            "    <Enabled>false</Enabled>\n"
+            "    <Source>\"D:\\Photos\"</Source>\n"
+            "    <Destination>\"E:\\BackupPhotos\"</Destination>\n"
+            "    <ScheduleType>Manually</ScheduleType>\n"
+            "  </Task>\n"
+            "</Tasks>\n";
+
+        auto res = reg.import_text(xml, "MainList.lst");
+        REQUIRE(res.provider_id == "cobian");
+        REQUIRE(res.tasks.size() == 2);
+
+        const auto& t1 = res.tasks[0];
+        REQUIRE(t1.task.name == "Docs Weekly");
+        REQUIRE(t1.task.enabled);
+        REQUIRE(t1.task.use_vss);
+        REQUIRE(t1.task.sources.size() == 1);
+        REQUIRE(t1.task.sources[0] == "C:\\Data\\Docs");
+        REQUIRE(t1.original_destinations.size() == 1);
+        REQUIRE(t1.original_destinations[0] == "D:\\Backups\\Docs");
+        REQUIRE(t1.task.excludes.size() == 2);
+        REQUIRE(t1.task.schedule.kind == aoni::ScheduleKind::Weekly);
+        REQUIRE(t1.task.schedule.hour == 19 && t1.task.schedule.minute == 30);
+        REQUIRE(t1.task.schedule.days == (std::vector<int>{1, 3, 5}));
+        REQUIRE(t1.task.pre_hooks.size() == 1);
+        REQUIRE(t1.task.pre_hooks[0].command == "cmd.exe");
+        REQUIRE(t1.warnings.size() == 2); // FTP source + Shutdown event
+
+        const auto& t2 = res.tasks[1];
+        REQUIRE(t2.task.name == "Photos Manual");
+        REQUIRE(!t2.task.enabled);
+        REQUIRE(t2.task.schedule.kind == aoni::ScheduleKind::Manual);
+    }
+
+    // 2. Cobian Backup 11 Gravity UTF-16 LE BOM .lst file on disk
+    {
+        fs::path tmp = make_temp_dir("imp_cob11");
+        fs::path lst_path = tmp / "gravity.lst";
+        const std::wstring content =
+            L"{11//\r\n"
+            L"Name=Trabajo Gravity\r\n"
+            L"Enabled=true\r\n"
+            L"Use volume shadow copies=true\r\n"
+            L"Source=1,\"C:\\Proyectos\"\r\n"
+            L"Source=0,\"C:\\Config\\app.ini\"\r\n"
+            L"Source=2,\"ftp://example.invalid/old\"\r\n"
+            L"Destination=1,\"E:\\Respaldo\"\r\n"
+            L"Exclusions=*.log\r\n"
+            L"Schedule type=2\r\n"
+            L"Time=08:15:00\r\n"
+            L"Pre backup events=EXECUTEANDWAIT,\"powershell.exe\",\"-NoProfile -File pre.ps1\"\r\n"
+            L"}\r\n";
+
+        {
+            std::ofstream os(lst_path, std::ios::binary | std::ios::trunc);
+            const unsigned char bom[2] = {0xFF, 0xFE};
+            os.write(reinterpret_cast<const char*>(bom), 2);
+            os.write(reinterpret_cast<const char*>(content.data()), static_cast<std::streamsize>(content.size() * sizeof(wchar_t)));
+        }
+
+        auto res = reg.import_file(lst_path);
+        REQUIRE(res.provider_id == "cobian");
+        REQUIRE(res.tasks.size() == 1);
+        const auto& t = res.tasks[0];
+        REQUIRE(t.task.name == "Trabajo Gravity");
+        REQUIRE(t.task.use_vss);
+        REQUIRE(t.task.sources.size() == 2);
+        REQUIRE(t.task.sources[0] == "C:\\Proyectos");
+        REQUIRE(t.task.sources[1] == "C:\\Config\\app.ini");
+        REQUIRE(t.original_destinations.size() == 1);
+        REQUIRE(t.original_destinations[0] == "E:\\Respaldo");
+        REQUIRE(t.task.excludes.size() == 1 && t.task.excludes[0] == "*.log");
+        REQUIRE(t.task.schedule.kind == aoni::ScheduleKind::Daily);
+        REQUIRE(t.task.schedule.hour == 8 && t.task.schedule.minute == 15);
+        REQUIRE(t.task.pre_hooks.size() == 1);
+        REQUIRE(t.task.pre_hooks[0].command == "powershell.exe");
+        REQUIRE(!t.warnings.empty()); // FTP source skipped
+
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+    }
+
+    // 3. KLS Backup XML .bkp profile (folder + registry warning, target, filters, interval, hook)
+    {
+        const std::string kls =
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+            "<KLSBackupProfile>\n"
+            "  <General>\n"
+            "    <Name>Perfil KLS Oficina</Name>\n"
+            "    <Enabled>true</Enabled>\n"
+            "    <UseVSS>true</UseVSS>\n"
+            "  </General>\n"
+            "  <BackupItems>\n"
+            "    <Item type=\"folder\" path=\"C:\\Oficina\\Planillas\" />\n"
+            "    <Item type=\"registry\" path=\"HKCU\\Software\\Demo\" />\n"
+            "  </BackupItems>\n"
+            "  <Target type=\"local\">\n"
+            "    <Path>F:\\KLSBackups</Path>\n"
+            "  </Target>\n"
+            "  <Filters>\n"
+            "    <Exclude>*.bak;*.temp</Exclude>\n"
+            "  </Filters>\n"
+            "  <Schedule>\n"
+            "    <Type>Interval</Type>\n"
+            "    <IntervalMinutes>120</IntervalMinutes>\n"
+            "  </Schedule>\n"
+            "  <BeforeBackup>\n"
+            "    <Command>C:\\Scripts\\prep.bat</Command>\n"
+            "    <Parameters>/quiet</Parameters>\n"
+            "  </BeforeBackup>\n"
+            "</KLSBackupProfile>\n";
+
+        auto res = reg.import_text(kls, "oficina.bkp");
+        REQUIRE(res.provider_id == "kls");
+        REQUIRE(res.tasks.size() == 1);
+        const auto& t = res.tasks[0];
+        REQUIRE(t.task.name == "Perfil KLS Oficina");
+        REQUIRE(t.task.use_vss);
+        REQUIRE(t.task.sources.size() == 1);
+        REQUIRE(t.task.sources[0] == "C:\\Oficina\\Planillas");
+        REQUIRE(t.original_destinations.size() == 1);
+        REQUIRE(t.original_destinations[0] == "F:\\KLSBackups");
+        REQUIRE(t.task.excludes.size() == 2);
+        REQUIRE(t.task.schedule.kind == aoni::ScheduleKind::Interval);
+        REQUIRE(t.task.schedule.interval_minutes == 120);
+        REQUIRE(t.task.pre_hooks.size() == 1);
+        REQUIRE(t.task.pre_hooks[0].command == "C:\\Scripts\\prep.bat");
+        REQUIRE(!t.warnings.empty()); // registry item skipped
+    }
+
+    // 4. AoniBackup JSON export round-trip import
+    {
+        aoni::RepositoryConfig r;
+        r.id = "repo-1";
+        r.name = "DiscoExterno";
+        r.path = "E:\\AoniRepo";
+        aoni::TaskConfig t;
+        t.id = "orig-task-id";
+        t.name = "Respaldo Documentos";
+        t.sources = {"C:\\Users\\Demo\\Documents"};
+        t.repository_ids = {"repo-1"};
+        t.use_vss = true;
+
+        nlohmann::json doc = {
+            {"schema_version", 1},
+            {"repositories", nlohmann::json::array({aoni::to_json_repo(r)})},
+            {"tasks", nlohmann::json::array({aoni::to_json_task(t)})},
+        };
+
+        auto res = reg.import_text(doc.dump(2), "aonibackup-config.json");
+        REQUIRE(res.provider_id == "aoni");
+        REQUIRE(res.tasks.size() == 1);
+        REQUIRE(res.tasks[0].task.name == "Respaldo Documentos");
+        REQUIRE(res.tasks[0].task.id != "orig-task-id");
+        REQUIRE(res.tasks[0].task.repository_ids.empty());
+        REQUIRE(res.tasks[0].original_destinations.size() == 1);
+        REQUIRE(res.tasks[0].original_destinations[0].find("E:\\AoniRepo") != std::string::npos);
+    }
+
+    std::cout << "  [OK] importers\n";
+}
+
 int main() {
     try {
         std::cout << "Running AoniBackup C++20 x64 test suite...\n";
@@ -416,7 +614,8 @@ int main() {
         test_multi_destination_e2e();
         test_vss_mapping_and_fallback();
         test_webdav_readonly_mount();
-        std::cout << "ALL 9 TEST SUITES PASSED!\n";
+        test_importers();
+        std::cout << "ALL 10 TEST SUITES PASSED!\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "TEST FAILED: " << ex.what() << "\n";
