@@ -112,6 +112,7 @@ target_link_libraries(AoniBackup PRIVATE
     ole32
     shlwapi
     gdi32
+    gdiplus
     user32
     uxtheme
     dwmapi

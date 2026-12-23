@@ -113,13 +113,16 @@ Formato abierto, simple, atómico y verificable:
 
 ## 7. Interfaz Gráfica (`AoniBackup.exe`)
 
-* **Distribución (Cobian + Chucao):**
-  * **Barra superior fija (44 px):** `+ Nueva`, `▶ Respaldar`, `■ Cancelar`, `Editar`, `Eliminar`, `Explorador`, `Destinos`, `Exportar`, `Importar`, `Iniciar con Windows` y selector de tema `Claro / Oscuro`.
-  * **Panel izquierdo (280 px):** lista maestra de tareas con estado coloreado (`success`, `partial`, `failed`, `Respaldando...`, `Pausada`).
-  * **Panel derecho dinámico:**
-    * *TaskDetail:* detalles de la tarea seleccionada, historial filtrado de ejecuciones y visor de logs monoespaciado.
-    * *Explorer:* barra responsiva (1 o 2 filas según el ancho), selector de destino, `Actualizar`, `+ Nuevo destino`, `Montar / ■ Desmontar`, `Abrir archivo`, `Restaurar selección`, `Restaurar snapshot`, lista de snapshots, buscador, lista virtual de archivos y vista previa.
-    * *Destinations:* alta, verificación de integridad y baja (sin borrar archivos del disco).
+* **Dashboard nativo estilo SolarWinds / Cove (Win32 + GDI+, doble buffer sin parpadeo):**
+  * **Barra superior oscura (46 px):** marca `AoniBackup` con acento ámbar, botón **`Servicio`** (`● Servicio activo` en verde cuando corre), toggle **`Inicio automático`** y selector de tema **`Claro / Oscuro`**. La barra de título Windows 11 se fusiona con DWM.
+  * **Sidebar izquierda oscura (204 px):** navegación vertical con filtros rápidos (`Panel de tareas` → *Todas*, *Con errores / avisos*, *Sin backup > 48h*, `Explorador`, `Destinos`, `Importar tareas...`, `Exportar config...`).
+  * **3 tarjetas KPI con gráficos Donut GDI+ (antialiasing):**
+    1. *Tareas activas* y almacenamiento (respaldado vs. escrito deduplicado).
+    2. *% Completado* (sin ejecutar, completado, con avisos, en proceso, fallido) con barrita segmentada.
+    3. *Frescura / % Sin backup > 48h* (`< 24h`, `24–48h`, `> 48h`, sin respaldo OK).
+  * **Tabla moderna de tareas (`NM_CUSTOMDRAW`):** barra lateral de color por fila (verde/ámbar/rojo/gris), columna visual **Últimas ejecuciones** (14 cuadraditos históricos), tamaño, estado coloreado, errores y último exitoso, más barra de acciones y buscador rápido.
+  * **Panel inferior dividido:** detalles e historial de ejecuciones de la tarea seleccionada (izquierda) y visor de logs monoespaciado (derecha).
+  * **Vistas `Explorador` y `Destinos`:** barra responsiva con `Montar / ■ Desmontar` WebDAV, `Abrir archivo`, restauración selectiva/completa, verificación de integridad y alta/baja de destinos.
 * **Atajos de teclado:** `Ctrl+D` (tema Claro/Oscuro), `Ctrl+F` (buscar en Explorador), `Ctrl+N` (nueva tarea / nuevo destino según la vista), `F5` (actualizar).
 * **Integración Windows:** icono propio multiresolución, bandeja del sistema (cerrar minimiza al tray), inicio automático con `--minimized` y planificador en segundo plano.
 
@@ -186,3 +189,14 @@ aoni --service | --service-console
 9. `webdav_readonly_mount` — `OPTIONS`, `PROPFIND`, `GET`, `Range` (`206`), `PUT` (`403`) y `404` sobre un repositorio cifrado real.
 10. `importers` — Cobian Reflector XML, Cobian Gravity 11 UTF-16 LE BOM en disco, KLS Backup XML y round-trip de AoniBackup JSON.
 11. `service_vault_and_ipc` — `MachineDpapiCredentialStore` (sin texto plano en disco) y ejecución end-to-end de `ServiceEngine` + `ServiceIpcClient` sobre Named Pipe real.
+
+---
+
+## 11. Roadmap — Próxima Fase (Mejoras de Motor)
+
+Ideas seleccionadas de Kopia, Restic, Duplicati y FreeFileSync para la siguiente iteración (manteniendo el binario liviano y nativo):
+
+1. **Notificaciones:** aviso nativo de Windows (Toast / globo en bandeja) y alerta opcional por **Webhook** (Telegram / Discord / ntfy / Teams) o SMTP ante ejecuciones `Failed` o `Partial`.
+2. **Salud de repositorio a largo plazo:** locks de repositorio (`locks/`) para acceso concurrente desde varias PCs, compactación de packs con alta fragmentación y verificación parcial aleatoria anti-*bit-rot*.
+3. **Diff y exclusiones inteligentes:** comparador visual entre dos snapshots en el Explorador, presets de exclusiones típicas de Windows y soporte de `.aoniignore`.
+4. **Respaldo pendiente (Catch-up) e importadores extra:** ejecución automática apenas reaparece un destino USB/red desconectado, límite opcional de velocidad/hilos e importadores de Duplicati y FreeFileSync.
