@@ -70,7 +70,9 @@ bool schedule_is_due(
         case ScheduleKind::Daily:
         case ScheduleKind::Weekly: {
             auto slot = last_slot_at_or_before(schedule, now_unix);
-            return slot && *slot > ref;
+            if (!slot || *slot <= ref) return false;
+            if (!schedule.run_if_missed && (now_unix - *slot) > 300) return false;
+            return true;
         }
     }
     return false;

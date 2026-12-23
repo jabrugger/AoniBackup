@@ -178,6 +178,35 @@ std::optional<std::string> save_json_dialog(HWND owner, const wchar_t* default_n
     return result;
 }
 
+std::optional<std::string> save_text_dialog(HWND owner, const wchar_t* default_name) {
+    IFileSaveDialog* pfd = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pfd)))) {
+        return std::nullopt;
+    }
+    COMDLG_FILTERSPEC spec[] = {
+        {L"Archivo de texto (*.txt)", L"*.txt"},
+        {L"Todos los archivos (*.*)", L"*.*"}
+    };
+    pfd->SetFileTypes(2, spec);
+    pfd->SetDefaultExtension(L"txt");
+    if (default_name) pfd->SetFileName(default_name);
+
+    std::optional<std::string> result;
+    if (SUCCEEDED(pfd->Show(owner))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(pfd->GetResult(&item))) {
+            PWSTR psz = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &psz))) {
+                result = wide_to_utf8(psz);
+                CoTaskMemFree(psz);
+            }
+            item->Release();
+        }
+    }
+    pfd->Release();
+    return result;
+}
+
 void copy_text_to_clipboard(HWND owner, const std::string& text) {
     std::wstring w = utf8_to_wide(text);
     if (!OpenClipboard(owner)) return;
@@ -703,6 +732,7 @@ namespace {
 struct TaskDlgState {
     bool running = true;
     bool accepted = false;
+    bool run_immediately = false;
     TaskConfig result;
     std::optional<TaskConfig> existing;
     std::vector<HookConfig> pre_hooks;
@@ -720,6 +750,7 @@ struct TaskDlgState {
     HWND edit_hour = nullptr;
     HWND edit_min = nullptr;
     HWND edit_interval = nullptr;
+    HWND chk_catchup = nullptr;
     HWND edit_daily = nullptr;
     HWND edit_monthly = nullptr;
     HWND btn_hooks = nullptr;
@@ -785,7 +816,29 @@ LRESULT CALLBACK task_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     std::wstring lbl = L"Hooks (" + std::to_wstring(total_h) + L")...";
                     SetWindowTextW(st->btn_hooks, lbl.c_str());
                 }
-            } else if (id == IDOK) {
+            } else if (id == 306) { // + Preset Windows exclusions
+                std::string cur = get_win_text(st->edit_excludes);
+                std::vector<std::string> existing_lines;
+                {
+                    std::istringstream iss(cur);
+                    std::string line;
+                    while (std::getline(iss, line)) {
+                        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                        if (!line.empty()) existing_lines.push_back(line);
+                    }
+                }
+                for (const auto& p : default_windows_exclude_presets()) {
+                    if (std::find(existing_lines.begin(), existing_lines.end(), p) == existing_lines.end()) {
+                        existing_lines.push_back(p);
+                    }
+                }
+                std::string joined;
+                for (size_t i = 0; i < existing_lines.size(); ++i) {
+                    if (i > 0) joined += "\r\n";
+                    joined += existing_lines[i];
+                }
+                SetWindowTextW(st->edit_excludes, utf8_to_wide(joined).c_str());
+            } else if (id == IDOK || id == 307) {
                 std::string name = get_win_text(st->edit_name);
                 if (name.empty()) {
                     MessageBoxW(hwnd, L"Ingresá un nombre para la tarea.", L"AoniBackup", MB_ICONWARNING);
@@ -829,6 +882,7 @@ LRESULT CALLBACK task_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
                 int sk = static_cast<int>(SendMessageW(st->combo_sched, CB_GETCURSEL, 0, 0));
                 t.schedule = ScheduleConfig{};
+                t.schedule.run_if_missed = (SendMessageW(st->chk_catchup, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 try { t.schedule.hour = std::clamp(std::stoi(get_win_text(st->edit_hour)), 0, 23); } catch (...) {}
                 try { t.schedule.minute = std::clamp(std::stoi(get_win_text(st->edit_min)), 0, 59); } catch (...) {}
                 try { t.schedule.interval_minutes = std::max(5, std::stoi(get_win_text(st->edit_interval))); } catch (...) {}
@@ -850,6 +904,7 @@ LRESULT CALLBACK task_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
 
                 st->result = std::move(t);
+                st->run_immediately = (id == 307);
                 st->accepted = true;
                 st->running = false;
             } else if (id == IDCANCEL) {
@@ -865,7 +920,7 @@ LRESULT CALLBACK task_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 } // namespace
 
-std::optional<TaskConfig> show_task_editor_dialog(
+std::optional<TaskEditorOutcome> show_task_editor_dialog(
     HWND owner,
     HFONT font,
     const std::optional<TaskConfig>& existing,
@@ -897,7 +952,7 @@ std::optional<TaskConfig> show_task_editor_dialog(
     HWND dlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME, L"AoniTaskDlg", title.c_str(),
         WS_POPUP | WS_CAPTION | WS_SYSMENU,
-        0, 0, 620, 592, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+        0, 0, 620, 624, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
     SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
 
     int y = 12;
@@ -960,7 +1015,15 @@ std::optional<TaskConfig> show_task_editor_dialog(
     st.edit_min = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::to_wstring(existing ? existing->schedule.minute : 0).c_str(), WS_CHILD | WS_VISIBLE | ES_NUMBER, 354, y, 42, 24, dlg, nullptr, nullptr, nullptr);
     CreateWindowW(L"STATIC", L"Cada (min):", WS_CHILD | WS_VISIBLE, 412, y + 3, 74, 18, dlg, nullptr, nullptr, nullptr);
     st.edit_interval = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::to_wstring(existing ? existing->schedule.interval_minutes : 60).c_str(), WS_CHILD | WS_VISIBLE | ES_NUMBER, 490, y, 96, 24, dlg, nullptr, nullptr, nullptr);
-    y += 34;
+    y += 28;
+
+    st.chk_catchup = CreateWindowW(
+        L"BUTTON",
+        L"Ejecutar si se perdió una ejecución programada (catch-up)",
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+        16, y, 570, 20, dlg, nullptr, nullptr, nullptr);
+    SendMessageW(st.chk_catchup, BM_SETCHECK, (!existing || existing->schedule.run_if_missed) ? BST_CHECKED : BST_UNCHECKED, 0);
+    y += 28;
 
     CreateWindowW(L"STATIC", L"Retención diaria mín (días):", WS_CHILD | WS_VISIBLE, 16, y + 3, 175, 18, dlg, nullptr, nullptr, nullptr);
     st.edit_daily = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::to_wstring(existing ? existing->retention.daily_min_days : 35).c_str(), WS_CHILD | WS_VISIBLE | ES_NUMBER, 194, y, 60, 24, dlg, nullptr, nullptr, nullptr);
@@ -968,18 +1031,19 @@ std::optional<TaskConfig> show_task_editor_dialog(
     st.edit_monthly = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", std::to_wstring(existing ? existing->retention.monthly_distinct_keep : 6).c_str(), WS_CHILD | WS_VISIBLE | ES_NUMBER, 404, y, 56, 24, dlg, nullptr, nullptr, nullptr);
     std::wstring hooks_lbl = L"Hooks (" + std::to_wstring(st.pre_hooks.size() + st.post_hooks.size()) + L")...";
     st.btn_hooks = CreateWindowW(L"BUTTON", hooks_lbl.c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP, 474, y, 112, 24, dlg, reinterpret_cast<HMENU>(305), nullptr, nullptr);
-    y += 32;
+    y += 30;
 
     st.chk_vss = CreateWindowW(
         L"BUTTON",
-        L"Usar VSS (respaldar archivos abiertos / en uso — requiere ejecutar como Administrador)",
+        L"Usar VSS (respaldar archivos abiertos / en uso — automático en modo Servicio)",
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
         16, y, 570, 22, dlg, nullptr, nullptr, nullptr);
     SendMessageW(st.chk_vss, BM_SETCHECK, (existing && existing->use_vss) ? BST_CHECKED : BST_UNCHECKED, 0);
-    y += 30;
+    y += 28;
 
-    CreateWindowW(L"STATIC", L"Exclusiones (una por línea, ej: *.tmp, */Temp/*):", WS_CHILD | WS_VISIBLE, 16, y, 570, 18, dlg, nullptr, nullptr, nullptr);
-    y += 20;
+    CreateWindowW(L"STATIC", L"Exclusiones (una por línea · también soporta .aoniignore por carpeta):", WS_CHILD | WS_VISIBLE, 16, y + 3, 424, 18, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"+ Preset Windows", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 456, y, 130, 22, dlg, reinterpret_cast<HMENU>(306), nullptr, nullptr);
+    y += 26;
     std::string exc_join;
     if (existing) {
         for (size_t i = 0; i < existing->excludes.size(); ++i) {
@@ -990,14 +1054,15 @@ std::optional<TaskConfig> show_task_editor_dialog(
     st.edit_excludes = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", utf8_to_wide(exc_join).c_str(), WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL, 16, y, 570, 62, dlg, nullptr, nullptr, nullptr);
     y += 72;
 
-    CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 376, y, 100, 28, dlg, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
-    CreateWindowW(L"BUTTON", L"Guardar tarea", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, 486, y, 100, 28, dlg, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 232, y, 96, 28, dlg, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Guardar y ejecutar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 336, y, 138, 28, dlg, reinterpret_cast<HMENU>(307), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Guardar tarea", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, 482, y, 104, 28, dlg, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
 
     set_font_all(dlg, font);
     center_window(dlg, owner);
     run_modal_loop(dlg, owner, st.running);
 
-    if (st.accepted) return st.result;
+    if (st.accepted) return TaskEditorOutcome{st.result, st.run_immediately};
     return std::nullopt;
 }
 
@@ -1478,6 +1543,144 @@ std::optional<NotificationConfig> show_notifications_dialog(
 
     if (st.accepted) return st.result;
     return std::nullopt;
+}
+
+// ---- Snapshot Diff Dialog ----
+
+namespace {
+
+std::wstring fmt_diff_bytes(uint64_t b) {
+    if (b == 0) return L"—";
+    static constexpr const wchar_t* U[] = {L"B", L"KiB", L"MiB", L"GiB"};
+    double v = static_cast<double>(b);
+    int i = 0;
+    while (v >= 1024.0 && i < 3) { v /= 1024.0; ++i; }
+    std::wostringstream os;
+    os.precision(i == 0 ? 0 : 1);
+    os << std::fixed << v << L" " << U[i];
+    return os.str();
+}
+
+struct DiffDlgState {
+    bool running = true;
+    const SnapshotDiffReport* report = nullptr;
+};
+
+LRESULT CALLBACK diff_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<DiffDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_NOTIFY: {
+            if (!st || !st->report) break;
+            auto* hdr = reinterpret_cast<NMHDR*>(lp);
+            if (hdr->code == NM_CUSTOMDRAW) {
+                auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lp);
+                if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW;
+                if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
+                    size_t row = static_cast<size_t>(cd->nmcd.dwItemSpec);
+                    if (cd->iSubItem == 0 && row < st->report->entries.size()) {
+                        auto k = st->report->entries[row].kind;
+                        if (k == DiffKind::Added) cd->clrText = RGB(22, 130, 58);
+                        else if (k == DiffKind::Modified) cd->clrText = RGB(194, 110, 0);
+                        else cd->clrText = RGB(198, 40, 40);
+                        return CDRF_NEWFONT;
+                    }
+                    return CDRF_DODEFAULT;
+                }
+            }
+            return 0;
+        }
+        case WM_COMMAND:
+            if (st && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) {
+                st->running = false;
+                return 0;
+            }
+            break;
+        case WM_CLOSE:
+            if (st) st->running = false;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+void show_snapshot_diff_dialog(
+    HWND owner,
+    HFONT font,
+    HFONT /*font_mono*/,
+    const SnapshotDiffReport& report) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = diff_dlg_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"AoniDiffDlg";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+
+    DiffDlgState st;
+    st.report = &report;
+
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"AoniDiffDlg", L"Comparación entre snapshots",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        0, 0, 740, 520, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
+
+    std::wstring summary =
+        L"Comparando " + utf8_to_wide(report.base_snapshot_id.substr(0, 8)) + L" → " +
+        utf8_to_wide(report.target_snapshot_id.substr(0, 8)) + L"   ·   +" +
+        std::to_wstring(report.added) + L" agregados   ·   ~" +
+        std::to_wstring(report.modified) + L" modificados   ·   -" +
+        std::to_wstring(report.removed) + L" eliminados   (" +
+        std::to_wstring(report.duration_ms) + L" ms)";
+    CreateWindowW(L"STATIC", summary.c_str(), WS_CHILD | WS_VISIBLE, 16, 14, 692, 20, dlg, nullptr, nullptr, nullptr);
+
+    HWND lv = CreateWindowExW(
+        WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+        WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        16, 42, 692, 392, dlg, nullptr, nullptr, nullptr);
+    ListView_SetExtendedListViewStyle(lv, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
+
+    auto add_col = [&](int idx, const wchar_t* title, int w) {
+        LVCOLUMNW col{};
+        col.mask = LVCF_TEXT | LVCF_WIDTH;
+        col.pszText = const_cast<wchar_t*>(title);
+        col.cx = w;
+        ListView_InsertColumn(lv, idx, &col);
+    };
+    add_col(0, L"Cambio", 104);
+    add_col(1, L"Ruta", 396);
+    add_col(2, L"Anterior", 88);
+    add_col(3, L"Nuevo", 88);
+
+    for (size_t i = 0; i < report.entries.size(); ++i) {
+        const auto& e = report.entries[i];
+        std::wstring k = (e.kind == DiffKind::Added) ? L"+ Agregado"
+                       : (e.kind == DiffKind::Modified) ? L"~ Modificado"
+                       : L"- Eliminado";
+        std::wstring p = utf8_to_wide(e.path);
+        std::wstring os = fmt_diff_bytes(e.old_size);
+        std::wstring ns = fmt_diff_bytes(e.new_size);
+        LVITEMW item{};
+        item.mask = LVIF_TEXT;
+        item.iItem = static_cast<int>(i);
+        item.pszText = k.data();
+        ListView_InsertItem(lv, &item);
+        ListView_SetItemText(lv, static_cast<int>(i), 1, p.data());
+        ListView_SetItemText(lv, static_cast<int>(i), 2, os.data());
+        ListView_SetItemText(lv, static_cast<int>(i), 3, ns.data());
+    }
+
+    CreateWindowW(L"BUTTON", L"Cerrar", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, 608, 444, 100, 28, dlg, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
+
+    set_font_all(dlg, font);
+    center_window(dlg, owner);
+    run_modal_loop(dlg, owner, st.running);
 }
 
 } // namespace aoni::gui

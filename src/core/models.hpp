@@ -34,6 +34,7 @@ struct ScheduleConfig {
     int minute = 0;
     std::vector<int> days; // ISO 1=Mon..7=Sun
     int interval_minutes = 60;
+    bool run_if_missed = true;
 };
 
 struct RetentionPolicy {

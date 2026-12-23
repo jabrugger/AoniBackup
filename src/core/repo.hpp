@@ -48,6 +48,28 @@ struct SnapshotFull {
     std::vector<FileEntry> entries;
 };
 
+enum class DiffKind { Added, Modified, Removed };
+
+struct SnapshotDiffEntry {
+    DiffKind kind = DiffKind::Added;
+    std::string path;
+    uint64_t old_size = 0;
+    uint64_t new_size = 0;
+};
+
+struct SnapshotDiffReport {
+    std::string base_snapshot_id;
+    std::string target_snapshot_id;
+    size_t added = 0;
+    size_t modified = 0;
+    size_t removed = 0;
+    uint64_t duration_ms = 0;
+    std::vector<SnapshotDiffEntry> entries;
+};
+
+/// Default exclusion patterns for common Windows temporary/system files and caches.
+std::vector<std::string> default_windows_exclude_presets();
+
 struct RepoLockInfo {
     std::string id;
     bool exclusive = false;
@@ -156,6 +178,11 @@ public:
         const std::string& snapshot_id,
         const std::string& subpath,
         const std::filesystem::path& destination) const;
+
+    /// Compare two snapshots and return added, modified, and removed files.
+    SnapshotDiffReport diff_snapshots(
+        const std::string& base_snapshot_id,
+        const std::string& target_snapshot_id) const;
 
     size_t delete_snapshots_and_prune(const std::vector<std::string>& snapshot_ids);
     /// Repack fragmented packs whose dead byte ratio is >= `min_dead_ratio` (zero re-encryption).

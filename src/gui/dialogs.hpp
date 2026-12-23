@@ -3,6 +3,7 @@
 #include "core/importers.hpp"
 #include "core/models.hpp"
 #include "core/notify.hpp"
+#include "core/repo.hpp"
 
 #include <windows.h>
 
@@ -17,6 +18,7 @@ std::optional<std::string> pick_folder_dialog(HWND owner, const wchar_t* title);
 std::optional<std::string> pick_file_dialog(HWND owner, const wchar_t* title);
 std::optional<std::string> pick_import_file_dialog(HWND owner);
 std::optional<std::string> save_json_dialog(HWND owner, const wchar_t* default_name);
+std::optional<std::string> save_text_dialog(HWND owner, const wchar_t* default_name);
 void copy_text_to_clipboard(HWND owner, const std::string& text);
 
 bool get_autostart();
@@ -45,14 +47,26 @@ bool show_hooks_editor_dialog(
     std::vector<HookConfig>& pre_hooks,
     std::vector<HookConfig>& post_hooks);
 
-/// Modal dialog to create or edit a task, with an inline "+ Nuevo destino" callback so the user
-/// can create destinations right inside the task flow without leaving the dialog.
-std::optional<TaskConfig> show_task_editor_dialog(
+struct TaskEditorOutcome {
+    TaskConfig task;
+    bool run_immediately = false;
+};
+
+/// Modal dialog to create or edit a task, with inline "+ Nuevo destino", catch-up toggle,
+/// exclusion presets, and optional "Guardar y ejecutar".
+std::optional<TaskEditorOutcome> show_task_editor_dialog(
     HWND owner,
     HFONT font,
     const std::optional<TaskConfig>& existing,
     std::vector<RepositoryConfig>& repos,
     const std::function<std::optional<RepositoryConfig>(HWND)>& on_create_repo_inline);
+
+/// Modal dialog showing added, modified, and removed files between two snapshots.
+void show_snapshot_diff_dialog(
+    HWND owner,
+    HFONT font,
+    HFONT font_mono,
+    const SnapshotDiffReport& report);
 
 /// Modal preview & selection dialog for importing backup tasks from supported formats.
 std::optional<std::vector<TaskConfig>> show_import_tasks_dialog(

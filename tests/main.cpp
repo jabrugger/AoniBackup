@@ -949,6 +949,80 @@ static void test_repo_locks_compact_and_sample_check() {
     std::cout << "  [OK] repo_locks_compact_and_sample_check\n";
 }
 
+static void test_diff_aoniignore_and_catchup() {
+    // 1. Windows exclusion presets exist
+    auto presets = aoni::default_windows_exclude_presets();
+    REQUIRE(presets.size() >= 5);
+
+    // 2. .aoniignore + Snapshot Diff
+    fs::path tmp = make_temp_dir("diff_ignore");
+    fs::path src = tmp / "src";
+    fs::path sub = src / "sub";
+    fs::path repo_dir = tmp / "repo";
+    fs::create_directories(sub);
+
+    {
+        std::ofstream(src / ".aoniignore", std::ios::binary) << "# Ignore logs\n*.log\n";
+        std::ofstream(src / "keep.txt", std::ios::binary) << "v1-content";
+        std::ofstream(src / "remove_me.txt", std::ios::binary) << "to-be-removed";
+        std::ofstream(src / "skip.log", std::ios::binary) << "ignored-log";
+        std::ofstream(sub / ".aoniignore", std::ios::binary) << "*.bak\n";
+        std::ofstream(sub / "data.txt", std::ios::binary) << "sub-data";
+        std::ofstream(sub / "old.bak", std::ios::binary) << "ignored-bak";
+    }
+
+    std::string key = aoni::generate_recovery_key();
+    std::string repo_u8 = aoni::wide_to_utf8(repo_dir.wstring());
+    aoni::AoniRepo::init(repo_u8, key, 1);
+    auto repo = aoni::AoniRepo::open(repo_u8, key);
+
+    auto b1 = repo->backup({aoni::wide_to_utf8(src.wstring())}, {}, {}, "T", "DiffTask");
+    auto s1 = repo->load_snapshot(b1.snapshot_id);
+    bool saw_keep = false, saw_log = false, saw_bak = false;
+    for (const auto& e : s1.entries) {
+        if (e.path.ends_with("keep.txt")) saw_keep = true;
+        if (e.path.ends_with("skip.log")) saw_log = true;
+        if (e.path.ends_with("old.bak")) saw_bak = true;
+    }
+    REQUIRE(saw_keep && !saw_log && !saw_bak);
+
+    // Mutate: modify keep.txt, remove remove_me.txt, add added.txt
+    std::error_code ec;
+    fs::remove(src / "remove_me.txt", ec);
+    {
+        std::ofstream(src / "keep.txt", std::ios::binary | std::ios::trunc) << "v2-modified-content!";
+        std::ofstream(src / "added.txt", std::ios::binary) << "brand-new";
+    }
+    auto b2 = repo->backup({aoni::wide_to_utf8(src.wstring())}, {}, {}, "T", "DiffTask");
+
+    auto diff = repo->diff_snapshots(b1.snapshot_id, b2.snapshot_id);
+    REQUIRE(diff.added == 1);
+    REQUIRE(diff.modified == 1);
+    REQUIRE(diff.removed == 1);
+    REQUIRE(diff.entries.size() == 3);
+
+    // 3. Catch-up (run_if_missed) scheduling rule
+    // Build a deterministic timestamp 3 hours after 10:00 local time
+    std::time_t now_t = std::time(nullptr);
+    std::tm loc{};
+    localtime_s(&loc, &now_t);
+    loc.tm_hour = 10; loc.tm_min = 0; loc.tm_sec = 0; loc.tm_isdst = -1;
+    int64_t slot_10 = static_cast<int64_t>(std::mktime(&loc));
+
+    aoni::ScheduleConfig sc;
+    sc.kind = aoni::ScheduleKind::Daily;
+    sc.hour = 10;
+    sc.minute = 0;
+    sc.run_if_missed = true;
+    REQUIRE(aoni::schedule_is_due(sc, slot_10 - 86400, 0, slot_10 + 3 * 3600));
+    sc.run_if_missed = false;
+    REQUIRE(!aoni::schedule_is_due(sc, slot_10 - 86400, 0, slot_10 + 3 * 3600));
+    REQUIRE(aoni::schedule_is_due(sc, slot_10 - 86400, 0, slot_10 + 120));
+
+    fs::remove_all(tmp, ec);
+    std::cout << "  [OK] diff_aoniignore_and_catchup\n";
+}
+
 int main() {
     try {
         std::cout << "Running AoniBackup C++20 x64 test suite...\n";
@@ -965,7 +1039,8 @@ int main() {
         test_service_vault_and_ipc();
         test_notifications_and_webhook();
         test_repo_locks_compact_and_sample_check();
-        std::cout << "ALL 13 TEST SUITES PASSED!\n";
+        test_diff_aoniignore_and_catchup();
+        std::cout << "ALL 14 TEST SUITES PASSED!\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "TEST FAILED: " << ex.what() << "\n";

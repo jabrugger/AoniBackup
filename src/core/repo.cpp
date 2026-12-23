@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <random>
 #include <set>
@@ -144,6 +145,44 @@ struct PackBuilder {
 };
 
 } // namespace
+
+std::vector<std::string> default_windows_exclude_presets() {
+    return {
+        "$RECYCLE.BIN",
+        "System Volume Information",
+        "pagefile.sys",
+        "hiberfil.sys",
+        "swapfile.sys",
+        "*.tmp",
+        "*.temp",
+        "Thumbs.db",
+        "desktop.ini",
+        "*/Temp/*",
+        "*/Cache/*",
+    };
+}
+
+static std::vector<std::string> load_aoniignore_file(const fs::path& dir_path) {
+    std::vector<std::string> out;
+    fs::path p = dir_path / L".aoniignore";
+    std::error_code ec;
+    if (!fs::is_regular_file(p, ec)) return out;
+    std::ifstream is(p, std::ios::binary);
+    if (!is) return out;
+    std::string line;
+    while (std::getline(is, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t a = 0;
+        while (a < line.size() && static_cast<unsigned char>(line[a]) <= ' ') ++a;
+        size_t b = line.size();
+        while (b > a && static_cast<unsigned char>(line[b - 1]) <= ' ') --b;
+        if (b <= a) continue;
+        std::string trimmed = line.substr(a, b - a);
+        if (trimmed.front() == '#') continue;
+        out.push_back(std::move(trimmed));
+    }
+    return out;
+}
 
 fs::path AoniRepo::pack_file_path(const std::string& pack_id) const {
     std::string sub = pack_id.size() >= 2 ? pack_id.substr(0, 2) : "00";
@@ -419,10 +458,11 @@ BackupReport AoniRepo::backup(
     auto dir_opts = fs::directory_options::skip_permission_denied;
     if (follow_symlinks) dir_opts |= fs::directory_options::follow_directory_symlink;
 
-    auto classify_file = [&](const fs::path& read_path, const fs::path& logical_path, const fs::directory_entry& dentry) {
+    auto classify_file = [&](const fs::path& read_path, const fs::path& logical_path, const fs::directory_entry& dentry,
+                             const std::vector<std::string>& extra_excludes) {
         std::string norm = normalize_snapshot_path(logical_path);
         std::string fname = wide_to_utf8(logical_path.filename().wstring());
-        if (is_excluded(norm, fname, excludes)) return;
+        if (is_excluded(norm, fname, excludes) || is_excluded(norm, fname, extra_excludes)) return;
 
         std::error_code ec;
         uint64_t fsize = dentry.file_size(ec);
@@ -459,6 +499,40 @@ BackupReport AoniRepo::backup(
         work_queue.push_back(std::move(wi));
     };
 
+    std::function<void(const fs::path&, const std::vector<std::string>&)> scan_dir =
+        [&](const fs::path& read_dir, const std::vector<std::string>& inherited_ignores) {
+            std::vector<std::string> active_ignores = inherited_ignores;
+            auto local_ignores = load_aoniignore_file(read_dir);
+            if (!local_ignores.empty()) {
+                active_ignores.insert(active_ignores.end(), local_ignores.begin(), local_ignores.end());
+            }
+
+            std::error_code ec;
+            for (fs::directory_iterator it(read_dir, dir_opts, ec), end; !ec && it != end; it.increment(ec)) {
+                if (is_cancelled()) throw BackupCancelledError();
+                const auto& dentry = *it;
+                std::error_code tec;
+                bool is_sym = dentry.is_symlink(tec);
+                if (is_sym && !follow_symlinks) continue;
+
+                fs::path logical_path = use_vss_map ? vss->untranslate_path(dentry.path()) : dentry.path();
+                std::string norm = normalize_snapshot_path(logical_path);
+                std::string fname = wide_to_utf8(logical_path.filename().wstring());
+                if (is_excluded(norm, fname, excludes) || is_excluded(norm, fname, active_ignores)) continue;
+
+                if (dentry.is_directory(tec)) {
+                    FileEntry de;
+                    de.path = std::move(norm);
+                    de.is_dir = true;
+                    de.mtime_ns = file_mtime_ns(dentry);
+                    entries.push_back(std::move(de));
+                    scan_dir(dentry.path(), active_ignores);
+                } else if (dentry.is_regular_file(tec)) {
+                    classify_file(dentry.path(), logical_path, dentry, active_ignores);
+                }
+            }
+        };
+
     for (const auto& src_str : sources) {
         if (is_cancelled()) throw BackupCancelledError();
         fs::path logical_src(utf8_to_wide(src_str));
@@ -467,42 +541,11 @@ BackupReport AoniRepo::backup(
         if (!fs::exists(read_src, ec)) continue;
 
         if (fs::is_regular_file(read_src, ec)) {
-            classify_file(read_src, logical_src, fs::directory_entry(read_src));
+            classify_file(read_src, logical_src, fs::directory_entry(read_src), {});
             continue;
         }
 
-        fs::recursive_directory_iterator it(read_src, dir_opts, ec);
-        fs::recursive_directory_iterator end;
-        while (!ec && it != end) {
-            if (is_cancelled()) throw BackupCancelledError();
-            const auto& dentry = *it;
-            std::error_code tec;
-            bool is_sym = dentry.is_symlink(tec);
-            if (is_sym && !follow_symlinks) {
-                it.disable_recursion_pending();
-                it.increment(ec);
-                continue;
-            }
-            fs::path logical_path = use_vss_map ? vss->untranslate_path(dentry.path()) : dentry.path();
-            std::string norm = normalize_snapshot_path(logical_path);
-            std::string fname = wide_to_utf8(logical_path.filename().wstring());
-            if (is_excluded(norm, fname, excludes)) {
-                if (dentry.is_directory(tec)) it.disable_recursion_pending();
-                it.increment(ec);
-                continue;
-            }
-
-            if (dentry.is_directory(tec)) {
-                FileEntry de;
-                de.path = std::move(norm);
-                de.is_dir = true;
-                de.mtime_ns = file_mtime_ns(dentry);
-                entries.push_back(std::move(de));
-            } else if (dentry.is_regular_file(tec)) {
-                classify_file(dentry.path(), logical_path, dentry);
-            }
-            it.increment(ec);
-        }
+        scan_dir(read_src, {});
     }
 
     // ---- Stage 2: Multithreaded chunking, BLAKE3, zstd, and AES-256-GCM ----
@@ -959,6 +1002,51 @@ RestoreReport AoniRepo::restore(
         rep.bytes_restored += e.size;
     }
 
+    rep.duration_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_tp).count());
+    return rep;
+}
+
+SnapshotDiffReport AoniRepo::diff_snapshots(
+    const std::string& base_snapshot_id,
+    const std::string& target_snapshot_id) const {
+    auto start_tp = std::chrono::steady_clock::now();
+    auto base = load_snapshot(base_snapshot_id);
+    auto target = load_snapshot(target_snapshot_id);
+
+    std::unordered_map<std::string, const FileEntry*> base_map;
+    for (const auto& e : base.entries) {
+        if (!e.is_dir) base_map.emplace(e.path, &e);
+    }
+
+    SnapshotDiffReport rep;
+    rep.base_snapshot_id = base_snapshot_id;
+    rep.target_snapshot_id = target_snapshot_id;
+
+    std::unordered_set<std::string> seen_in_target;
+    for (const auto& e : target.entries) {
+        if (e.is_dir) continue;
+        seen_in_target.insert(e.path);
+        auto it = base_map.find(e.path);
+        if (it == base_map.end()) {
+            rep.entries.push_back({DiffKind::Added, e.path, 0, e.size});
+            ++rep.added;
+        } else if (e.size != it->second->size || e.chunks != it->second->chunks) {
+            rep.entries.push_back({DiffKind::Modified, e.path, it->second->size, e.size});
+            ++rep.modified;
+        }
+    }
+
+    for (const auto& [path, ptr] : base_map) {
+        if (!seen_in_target.count(path)) {
+            rep.entries.push_back({DiffKind::Removed, path, ptr->size, 0});
+            ++rep.removed;
+        }
+    }
+
+    std::sort(rep.entries.begin(), rep.entries.end(), [](const SnapshotDiffEntry& a, const SnapshotDiffEntry& b) {
+        return a.path < b.path;
+    });
     rep.duration_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_tp).count());
     return rep;

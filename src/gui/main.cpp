@@ -52,6 +52,7 @@ enum class TaskFilter {
     All = 0,
     Issues = 1,
     Stale48h = 2,
+    Scheduled = 3,
 };
 
 enum ControlIds : int {
@@ -65,6 +66,7 @@ enum ControlIds : int {
     ID_BTN_FLT_ALL = 1021,
     ID_BTN_FLT_ISSUES = 1022,
     ID_BTN_FLT_STALE = 1023,
+    ID_BTN_FLT_SCHED = 1024,
     ID_BTN_NAV_EXPLORER = 1006,
     ID_BTN_NAV_DESTS = 1007,
     ID_BTN_RUN_IMPORT = 1011,
@@ -76,6 +78,7 @@ enum ControlIds : int {
     ID_BTN_TASK_RUN = 1002,
     ID_BTN_TASK_CANCEL = 1003,
     ID_BTN_TASK_EDIT = 1004,
+    ID_BTN_TASK_DUP = 1032,
     ID_BTN_TASK_DEL = 1005,
     ID_EDIT_TASK_SEARCH = 1030,
     ID_BTN_RESET_FILTER = 1031,
@@ -85,11 +88,13 @@ enum ControlIds : int {
     ID_EDIT_TASK_DETAIL = 1201,
     ID_LV_RUNS = 1202,
     ID_EDIT_RUN_LOGS = 1203,
+    ID_BTN_SAVE_LOG = 1204,
 
     // Explorer view
     ID_CB_EXP_REPO = 1301,
     ID_BTN_EXP_REFRESH = 1302,
     ID_BTN_EXP_NEWREPO = 1303,
+    ID_BTN_EXP_DIFF = 1312,
     ID_BTN_EXP_MOUNT = 1311,
     ID_BTN_EXP_OPEN = 1304,
     ID_BTN_EXP_RESTORE_SEL = 1305,
@@ -247,6 +252,7 @@ struct MainApp {
     HWND btn_flt_all = nullptr;
     HWND btn_flt_issues = nullptr;
     HWND btn_flt_stale = nullptr;
+    HWND btn_flt_sched = nullptr;
     HWND btn_nav_explorer = nullptr;
     HWND btn_nav_dests = nullptr;
     HWND btn_run_import = nullptr;
@@ -255,11 +261,12 @@ struct MainApp {
 
     // Bottom status bar
     HWND status_bar = nullptr;
+    HWND status_counters = nullptr;
     HWND progress_bar = nullptr;
 
     // Dashboard action bar
     HWND btn_task_new = nullptr, btn_task_run = nullptr, btn_task_cancel = nullptr;
-    HWND btn_task_edit = nullptr, btn_task_del = nullptr;
+    HWND btn_task_edit = nullptr, btn_task_dup = nullptr, btn_task_del = nullptr;
     HWND edit_task_search = nullptr, btn_reset_filter = nullptr;
 
     // Dashboard task table + lower detail/runs/logs split pane
@@ -267,10 +274,11 @@ struct MainApp {
     HWND edit_task_detail = nullptr;
     HWND lv_runs = nullptr;
     HWND edit_run_logs = nullptr;
+    HWND btn_save_log = nullptr;
 
     // Explorer view
     HWND cb_exp_repo = nullptr, btn_exp_refresh = nullptr, btn_exp_newrepo = nullptr;
-    HWND btn_exp_mount = nullptr, btn_exp_open = nullptr, btn_exp_restore_sel = nullptr, btn_exp_restore_all = nullptr;
+    HWND btn_exp_diff = nullptr, btn_exp_mount = nullptr, btn_exp_open = nullptr, btn_exp_restore_sel = nullptr, btn_exp_restore_all = nullptr;
     HWND lv_exp_snaps = nullptr, edit_exp_search = nullptr, lv_exp_files = nullptr, edit_exp_preview = nullptr;
     std::unique_ptr<aoni::WebDavMount> webdav_mount;
 
@@ -526,6 +534,8 @@ struct MainApp {
             const auto& rv = all_row_views[i];
             if (task_filter == TaskFilter::Issues && !rv.has_issue) continue;
             if (task_filter == TaskFilter::Stale48h && !rv.is_stale_48h) continue;
+            if (task_filter == TaskFilter::Scheduled &&
+                tasks[rv.task_index].schedule.kind == aoni::ScheduleKind::Manual) continue;
             if (!ql.empty()) {
                 if (to_lower_str(rv.name).find(ql) == std::string::npos &&
                     to_lower_str(rv.sources_summary).find(ql) == std::string::npos) {
@@ -559,7 +569,13 @@ struct MainApp {
         bool has_sel = (find_selected_task() != nullptr);
         EnableWindow(btn_task_run, has_sel ? TRUE : FALSE);
         EnableWindow(btn_task_edit, has_sel ? TRUE : FALSE);
+        EnableWindow(btn_task_dup, has_sel ? TRUE : FALSE);
         EnableWindow(btn_task_del, has_sel ? TRUE : FALSE);
+        if (status_counters) {
+            std::wstring cnt = L"Tareas: " + std::to_wstring(dash_metrics.total_tasks) +
+                               L"  ·  En curso: " + std::to_wstring(dash_metrics.count_running);
+            SetWindowTextW(status_counters, cnt.c_str());
+        }
         InvalidateRect(hwnd, nullptr, FALSE);
     }
 
@@ -1052,13 +1068,14 @@ struct MainApp {
         bool m_dst = (mode == ViewMode::Destinations);
 
         show(btn_task_new, m_dash); show(btn_task_run, m_dash); show(btn_task_cancel, m_dash);
-        show(btn_task_edit, m_dash); show(btn_task_del, m_dash);
+        show(btn_task_edit, m_dash); show(btn_task_dup, m_dash); show(btn_task_del, m_dash);
         show(edit_task_search, m_dash); show(btn_reset_filter, m_dash);
         show(lv_tasks, m_dash);
         show(edit_task_detail, m_dash); show(lv_runs, m_dash); show(edit_run_logs, m_dash);
+        show(btn_save_log, m_dash);
 
         show(cb_exp_repo, m_exp); show(btn_exp_refresh, m_exp); show(btn_exp_newrepo, m_exp);
-        show(btn_exp_mount, m_exp); show(btn_exp_open, m_exp); show(btn_exp_restore_sel, m_exp); show(btn_exp_restore_all, m_exp);
+        show(btn_exp_diff, m_exp); show(btn_exp_mount, m_exp); show(btn_exp_open, m_exp); show(btn_exp_restore_sel, m_exp); show(btn_exp_restore_all, m_exp);
         show(lv_exp_snaps, m_exp); show(edit_exp_search, m_exp); show(lv_exp_files, m_exp); show(edit_exp_preview, m_exp);
 
         show(btn_dest_new, m_dst); show(btn_dest_check, m_dst); show(btn_dest_check_sample, m_dst);
@@ -1074,7 +1091,7 @@ struct MainApp {
             }
         }
 
-        HWND navs[] = {btn_nav_dash, btn_flt_all, btn_flt_issues, btn_flt_stale, btn_nav_explorer, btn_nav_dests};
+        HWND navs[] = {btn_nav_dash, btn_flt_all, btn_flt_issues, btn_flt_stale, btn_flt_sched, btn_nav_explorer, btn_nav_dests};
         for (HWND n : navs) InvalidateRect(n, nullptr, FALSE);
         InvalidateRect(hwnd, nullptr, FALSE);
     }
@@ -1090,7 +1107,8 @@ struct MainApp {
         MoveWindow(btn_nav_dash, 0, sy_nav, SIDEBAR_W, 34, TRUE); sy_nav += 36;
         MoveWindow(btn_flt_all, 0, sy_nav, SIDEBAR_W, 26, TRUE); sy_nav += 27;
         MoveWindow(btn_flt_issues, 0, sy_nav, SIDEBAR_W, 26, TRUE); sy_nav += 27;
-        MoveWindow(btn_flt_stale, 0, sy_nav, SIDEBAR_W, 26, TRUE); sy_nav += 38;
+        MoveWindow(btn_flt_stale, 0, sy_nav, SIDEBAR_W, 26, TRUE); sy_nav += 27;
+        MoveWindow(btn_flt_sched, 0, sy_nav, SIDEBAR_W, 26, TRUE); sy_nav += 38;
         MoveWindow(btn_nav_explorer, 0, sy_nav, SIDEBAR_W, 34, TRUE); sy_nav += 36;
         MoveWindow(btn_nav_dests, 0, sy_nav, SIDEBAR_W, 34, TRUE); sy_nav += 50;
         MoveWindow(btn_run_import, 0, sy_nav, SIDEBAR_W, 32, TRUE); sy_nav += 34;
@@ -1099,7 +1117,8 @@ struct MainApp {
 
         // 3. Bottom status bar
         int bot_y = h - STATUS_H;
-        MoveWindow(status_bar, 10, bot_y + 2, std::max(100, w - 220), STATUS_H - 4, TRUE);
+        MoveWindow(status_bar, 10, bot_y + 2, std::max(100, w - 410), STATUS_H - 4, TRUE);
+        MoveWindow(status_counters, w - 392, bot_y + 2, 178, STATUS_H - 4, TRUE);
         MoveWindow(progress_bar, w - 208, bot_y + 6, 196, 18, TRUE);
 
         // 4. Right workspace area
@@ -1111,11 +1130,12 @@ struct MainApp {
         // ViewMode::Dashboard
         int act_y = ry + KPI_H + 12;
         int ax = rx;
-        MoveWindow(btn_task_new, ax, act_y, 82, 28, TRUE); ax += 88;
-        MoveWindow(btn_task_run, ax, act_y, 102, 28, TRUE); ax += 108;
-        MoveWindow(btn_task_cancel, ax, act_y, 86, 28, TRUE); ax += 92;
-        MoveWindow(btn_task_edit, ax, act_y, 64, 28, TRUE); ax += 70;
-        MoveWindow(btn_task_del, ax, act_y, 70, 28, TRUE); ax += 78;
+        MoveWindow(btn_task_new, ax, act_y, 78, 28, TRUE); ax += 84;
+        MoveWindow(btn_task_run, ax, act_y, 98, 28, TRUE); ax += 104;
+        MoveWindow(btn_task_cancel, ax, act_y, 82, 28, TRUE); ax += 88;
+        MoveWindow(btn_task_edit, ax, act_y, 60, 28, TRUE); ax += 66;
+        MoveWindow(btn_task_dup, ax, act_y, 72, 28, TRUE); ax += 78;
+        MoveWindow(btn_task_del, ax, act_y, 68, 28, TRUE); ax += 76;
 
         int btn_rst_w = 104;
         int srch_w = std::clamp(rw - (ax - rx) - btn_rst_w - 16, 120, 260);
@@ -1137,27 +1157,30 @@ struct MainApp {
         MoveWindow(edit_task_detail, rx, lower_y, left_col_w, det_h, TRUE);
         MoveWindow(lv_runs, rx, lower_y + det_h + 8, left_col_w, std::max(44, lower_h - det_h - 8), TRUE);
         MoveWindow(edit_run_logs, right_col_x, lower_y, right_col_w, lower_h, TRUE);
+        MoveWindow(btn_save_log, rx + rw - 98, lower_y - 23, 98, 21, TRUE);
 
         // ViewMode::Explorer (responsive: never overlaps at any window width)
-        const int w_ref = 78, w_new = 122, w_mnt = 104, w_open = 96, w_rsel = 132, w_rall = 132;
-        const int right_grp = w_mnt + 6 + w_open + 6 + w_rsel + 6 + w_rall;
+        const int w_ref = 74, w_new = 114, w_diff = 80, w_mnt = 98, w_open = 90, w_rsel = 122, w_rall = 122;
+        const int right_grp = w_diff + 6 + w_mnt + 6 + w_open + 6 + w_rsel + 6 + w_rall;
         const int left_btns = w_ref + 6 + w_new;
         int py = ry + 38;
 
-        if (rw >= left_btns + right_grp + 12 + 140) {
-            int cb_w = std::clamp(rw - left_btns - right_grp - 24, 140, 290);
+        if (rw >= left_btns + right_grp + 12 + 130) {
+            int cb_w = std::clamp(rw - left_btns - right_grp - 24, 130, 260);
             MoveWindow(cb_exp_repo, rx, ry + 3, cb_w, 200, TRUE);
             MoveWindow(btn_exp_refresh, rx + cb_w + 6, ry, w_ref, 30, TRUE);
             MoveWindow(btn_exp_newrepo, rx + cb_w + 6 + w_ref + 6, ry, w_new, 30, TRUE);
 
-            int r4 = rx + rw - w_rall;
-            int r3 = r4 - 6 - w_rsel;
-            int r2 = r3 - 6 - w_open;
-            int r1 = r2 - 6 - w_mnt;
-            MoveWindow(btn_exp_mount, r1, ry, w_mnt, 30, TRUE);
-            MoveWindow(btn_exp_open, r2, ry, w_open, 30, TRUE);
-            MoveWindow(btn_exp_restore_sel, r3, ry, w_rsel, 30, TRUE);
-            MoveWindow(btn_exp_restore_all, r4, ry, w_rall, 30, TRUE);
+            int r5 = rx + rw - w_rall;
+            int r4 = r5 - 6 - w_rsel;
+            int r3 = r4 - 6 - w_open;
+            int r2 = r3 - 6 - w_mnt;
+            int r1 = r2 - 6 - w_diff;
+            MoveWindow(btn_exp_diff, r1, ry, w_diff, 30, TRUE);
+            MoveWindow(btn_exp_mount, r2, ry, w_mnt, 30, TRUE);
+            MoveWindow(btn_exp_open, r3, ry, w_open, 30, TRUE);
+            MoveWindow(btn_exp_restore_sel, r4, ry, w_rsel, 30, TRUE);
+            MoveWindow(btn_exp_restore_all, r5, ry, w_rall, 30, TRUE);
         } else {
             int cb_w = std::max(120, rw - left_btns - 12);
             MoveWindow(cb_exp_repo, rx, ry + 3, cb_w, 200, TRUE);
@@ -1165,10 +1188,11 @@ struct MainApp {
             MoveWindow(btn_exp_newrepo, rx + cb_w + 6 + w_ref + 6, ry, w_new, 30, TRUE);
 
             int ry2 = ry + 36;
-            MoveWindow(btn_exp_mount, rx, ry2, w_mnt, 28, TRUE);
-            MoveWindow(btn_exp_open, rx + w_mnt + 6, ry2, w_open, 28, TRUE);
-            MoveWindow(btn_exp_restore_sel, rx + w_mnt + 6 + w_open + 6, ry2, w_rsel, 28, TRUE);
-            MoveWindow(btn_exp_restore_all, rx + w_mnt + 6 + w_open + 6 + w_rsel + 6, ry2, w_rall, 28, TRUE);
+            MoveWindow(btn_exp_diff, rx, ry2, w_diff, 28, TRUE);
+            MoveWindow(btn_exp_mount, rx + w_diff + 6, ry2, w_mnt, 28, TRUE);
+            MoveWindow(btn_exp_open, rx + w_diff + 6 + w_mnt + 6, ry2, w_open, 28, TRUE);
+            MoveWindow(btn_exp_restore_sel, rx + w_diff + 6 + w_mnt + 6 + w_open + 6, ry2, w_rsel, 28, TRUE);
+            MoveWindow(btn_exp_restore_all, rx + w_diff + 6 + w_mnt + 6 + w_open + 6 + w_rsel + 6, ry2, w_rall, 28, TRUE);
             py = ry2 + 36;
         }
 
@@ -1365,7 +1389,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     FillRect(dc, &side_rc, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 
                     // Subtle section divider before Import/Export in sidebar
-                    RECT sdiv{16, tb_h + 216, sb_w - 16, tb_h + 217};
+                    RECT sdiv{16, tb_h + 243, sb_w - 16, tb_h + 244};
                     SetDCBrushColor(dc, app->pal.topbar_border);
                     FillRect(dc, &sdiv, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 
@@ -1440,6 +1464,9 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (id == ID_BTN_FLT_STALE) {
                 var = FlatBtnVariant::SidebarSub;
                 active_tab = (app->view_mode == ViewMode::Dashboard && app->task_filter == TaskFilter::Stale48h);
+            } else if (id == ID_BTN_FLT_SCHED) {
+                var = FlatBtnVariant::SidebarSub;
+                active_tab = (app->view_mode == ViewMode::Dashboard && app->task_filter == TaskFilter::Scheduled);
             } else if (id == ID_BTN_NAV_EXPLORER) {
                 var = FlatBtnVariant::SidebarItem;
                 active_tab = (app->view_mode == ViewMode::Explorer);
@@ -1466,7 +1493,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!app) break;
             HDC dc = reinterpret_cast<HDC>(wp);
             HWND ctrl = reinterpret_cast<HWND>(lp);
-            if (ctrl == app->status_bar) {
+            if (ctrl == app->status_bar || ctrl == app->status_counters) {
                 SetTextColor(dc, app->pal.muted);
                 SetBkColor(dc, app->pal.bar);
                 return reinterpret_cast<LRESULT>(app->br_bar);
@@ -1655,6 +1682,10 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 app->task_filter = TaskFilter::Stale48h;
                 app->set_view_mode(ViewMode::Dashboard);
                 app->refresh_tasks_lv();
+            } else if (id == ID_BTN_FLT_SCHED) {
+                app->task_filter = TaskFilter::Scheduled;
+                app->set_view_mode(ViewMode::Dashboard);
+                app->refresh_tasks_lv();
             } else if (id == ID_BTN_RESET_FILTER) {
                 app->task_filter = TaskFilter::All;
                 SetWindowTextW(app->edit_task_search, L"");
@@ -1662,6 +1693,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 InvalidateRect(app->btn_flt_all, nullptr, FALSE);
                 InvalidateRect(app->btn_flt_issues, nullptr, FALSE);
                 InvalidateRect(app->btn_flt_stale, nullptr, FALSE);
+                InvalidateRect(app->btn_flt_sched, nullptr, FALSE);
             } else if (id == ID_EDIT_TASK_SEARCH && code == EN_CHANGE) {
                 app->refresh_tasks_lv();
             } else if (id == ID_BTN_NAV_EXPLORER) {
@@ -1687,36 +1719,73 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     app->set_status(want ? "Inicio automático con Windows activado." : "Inicio automático desactivado.");
                 }
             } else if (id == ID_BTN_TASK_NEW) {
-                auto created = aoni::gui::show_task_editor_dialog(
+                auto outcome = aoni::gui::show_task_editor_dialog(
                     hwnd, app->font_ui, std::nullopt, app->repos,
                     [app](HWND parent) { return app->create_repo_flow(parent); });
-                if (created) {
+                if (outcome) {
                     try {
                         aoni::Store store(aoni::Store::default_db_path());
-                        store.upsert_task(*created);
-                        app->selected_task_id = created->id;
+                        store.upsert_task(outcome->task);
+                        app->selected_task_id = outcome->task.id;
                         app->set_view_mode(ViewMode::Dashboard);
                         app->reload_db();
-                        app->set_status("Tarea \"" + created->name + "\" creada.");
+                        app->set_status("Tarea \"" + outcome->task.name + "\" creada.");
+                        if (outcome->run_immediately) app->run_task_async(outcome->task.id, false);
                     } catch (const std::exception& ex) {
                         MessageBoxW(hwnd, aoni::utf8_to_wide(ex.what()).c_str(), L"Error", MB_ICONERROR);
                     }
                 }
             } else if (id == ID_BTN_TASK_EDIT) {
                 if (const auto* t = app->find_selected_task()) {
-                    auto edited = aoni::gui::show_task_editor_dialog(
+                    auto outcome = aoni::gui::show_task_editor_dialog(
                         hwnd, app->font_ui, *t, app->repos,
                         [app](HWND parent) { return app->create_repo_flow(parent); });
-                    if (edited) {
+                    if (outcome) {
                         try {
                             aoni::Store store(aoni::Store::default_db_path());
-                            store.upsert_task(*edited);
-                            app->selected_task_id = edited->id;
+                            store.upsert_task(outcome->task);
+                            app->selected_task_id = outcome->task.id;
                             app->reload_db();
-                            app->set_status("Tarea \"" + edited->name + "\" actualizada.");
+                            app->set_status("Tarea \"" + outcome->task.name + "\" actualizada.");
+                            if (outcome->run_immediately) app->run_task_async(outcome->task.id, false);
                         } catch (const std::exception& ex) {
                             MessageBoxW(hwnd, aoni::utf8_to_wide(ex.what()).c_str(), L"Error", MB_ICONERROR);
                         }
+                    }
+                }
+            } else if (id == ID_BTN_TASK_DUP) {
+                if (const auto* t = app->find_selected_task()) {
+                    aoni::TaskConfig copy = *t;
+                    std::unordered_set<std::string> used;
+                    for (const auto& ex : app->tasks) used.insert(ex.name);
+                    std::string base = t->name + " (copia)";
+                    std::string cname = base;
+                    int n = 2;
+                    while (used.count(cname)) cname = base + " " + std::to_string(n++);
+                    copy.id = aoni::generate_uuid_v4();
+                    copy.name = std::move(cname);
+                    copy.created_at = aoni::now_utc_iso();
+                    copy.updated_at = copy.created_at;
+                    try {
+                        aoni::Store store(aoni::Store::default_db_path());
+                        store.upsert_task(copy);
+                        app->selected_task_id = copy.id;
+                        app->reload_db();
+                        app->set_status("Tarea duplicada como \"" + copy.name + "\".");
+                    } catch (const std::exception& ex) {
+                        MessageBoxW(hwnd, aoni::utf8_to_wide(ex.what()).c_str(), L"Error al duplicar", MB_ICONERROR);
+                    }
+                }
+            } else if (id == ID_BTN_SAVE_LOG) {
+                int len = GetWindowTextLengthW(app->edit_run_logs);
+                if (len > 0) {
+                    if (auto dest = aoni::gui::save_text_dialog(hwnd, L"aonibackup-log.txt")) {
+                        std::wstring w(static_cast<size_t>(len), L'\0');
+                        GetWindowTextW(app->edit_run_logs, w.data(), len + 1);
+                        std::string u8 = aoni::wide_to_utf8(w);
+                        std::ofstream os(fs::path(aoni::utf8_to_wide(*dest)), std::ios::binary | std::ios::trunc);
+                        os.write(u8.data(), static_cast<std::streamsize>(u8.size()));
+                        app->set_status("Log guardado en " + *dest);
                     }
                 }
             } else if (id == ID_BTN_TASK_RUN) {
@@ -1858,6 +1927,35 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (!app->exp_repo_id.empty()) app->load_explorer_snapshots_async(app->exp_repo_id, true);
             } else if (id == ID_EDIT_EXP_SEARCH && code == EN_CHANGE) {
                 app->rebuild_exp_filter();
+            } else if (id == ID_BTN_EXP_DIFF) {
+                if (app->exp_repo_id.empty() || app->exp_snaps.size() < 2) {
+                    app->set_status("Se necesitan al menos 2 snapshots en este destino para comparar.");
+                } else {
+                    int sel = ListView_GetNextItem(app->lv_exp_snaps, -1, LVNI_SELECTED);
+                    if (sel < 0) sel = 0;
+                    size_t target_idx = static_cast<size_t>(sel);
+                    size_t base_idx = (target_idx + 1 < app->exp_snaps.size()) ? (target_idx + 1) : (target_idx - 1);
+                    std::string rid = app->exp_repo_id;
+                    std::string base_id = app->exp_snaps[base_idx].id;
+                    std::string target_id = app->exp_snaps[target_idx].id;
+                    app->set_status("Comparando snapshots...");
+                    std::thread([app, hwnd, rid, base_id, target_id]() {
+                        try {
+                            auto repo = app->get_or_open_repo_cached(rid, false);
+                            auto rep = repo->diff_snapshots(base_id, target_id);
+                            post_ui(hwnd, [app, hwnd, rep = std::move(rep)]() {
+                                app->set_status(
+                                    "Diff listo: +" + std::to_string(rep.added) +
+                                    " ~" + std::to_string(rep.modified) +
+                                    " -" + std::to_string(rep.removed));
+                                aoni::gui::show_snapshot_diff_dialog(hwnd, app->font_ui, app->font_mono, rep);
+                            });
+                        } catch (const std::exception& ex) {
+                            std::string err = ex.what();
+                            post_ui(hwnd, [app, err]() { app->set_status("Error al comparar: " + err); });
+                        }
+                    }).detach();
+                }
             } else if (id == ID_BTN_EXP_MOUNT) {
                 if (app->webdav_mount && app->webdav_mount->is_running()) {
                     app->webdav_mount->stop();
@@ -2104,6 +2202,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.btn_flt_all = make_btn(L"• Todas las tareas", ID_BTN_FLT_ALL, WS_VISIBLE);
     app.btn_flt_issues = make_btn(L"• Con errores / avisos", ID_BTN_FLT_ISSUES, WS_VISIBLE);
     app.btn_flt_stale = make_btn(L"• Sin backup > 48h", ID_BTN_FLT_STALE, WS_VISIBLE);
+    app.btn_flt_sched = make_btn(L"• Programadas", ID_BTN_FLT_SCHED, WS_VISIBLE);
     app.btn_nav_explorer = make_btn(L"Explorador", ID_BTN_NAV_EXPLORER, WS_VISIBLE);
     app.btn_nav_dests = make_btn(L"Destinos", ID_BTN_NAV_DESTS, WS_VISIBLE);
     app.btn_run_import = make_btn(L"Importar tareas...", ID_BTN_RUN_IMPORT, WS_VISIBLE);
@@ -2112,6 +2211,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
 
     // 3. Bottom Status Bar
     app.status_bar = CreateWindowW(L"STATIC", L"  Planificador activo · Cerrar minimiza a la bandeja · Ctrl+D tema · Ctrl+F explorador", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 100, 24, app.hwnd, nullptr, hinst, nullptr);
+    app.status_counters = CreateWindowW(L"STATIC", L"Tareas: 0  ·  En curso: 0", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE | SS_RIGHT, 0, 0, 178, 24, app.hwnd, nullptr, hinst, nullptr);
     app.progress_bar = CreateWindowW(PROGRESS_CLASSW, L"", WS_CHILD | PBS_SMOOTH, 0, 0, 100, 18, app.hwnd, nullptr, hinst, nullptr);
     SendMessageW(app.progress_bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
 
@@ -2120,6 +2220,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.btn_task_run = make_btn(L"▶ Respaldar", ID_BTN_TASK_RUN, WS_VISIBLE);
     app.btn_task_cancel = make_btn(L"■ Cancelar", ID_BTN_TASK_CANCEL, WS_VISIBLE | WS_DISABLED);
     app.btn_task_edit = make_btn(L"Editar", ID_BTN_TASK_EDIT, WS_VISIBLE);
+    app.btn_task_dup = make_btn(L"Duplicar", ID_BTN_TASK_DUP, WS_VISIBLE);
     app.btn_task_del = make_btn(L"Eliminar", ID_BTN_TASK_DEL, WS_VISIBLE);
     app.edit_task_search = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_TASK_SEARCH), hinst, nullptr);
     SendMessageW(app.edit_task_search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Buscar tarea u origen..."));
@@ -2144,11 +2245,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     lv_add_col(app.lv_runs, 1, L"Estado", 82);
     lv_add_col(app.lv_runs, 2, L"Resumen", 260);
     app.edit_run_logs = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_RUN_LOGS), hinst, nullptr);
+    app.btn_save_log = make_btn(L"Guardar log...", ID_BTN_SAVE_LOG, WS_VISIBLE);
 
     // 7. Explorer View
     app.cb_exp_repo = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_CB_EXP_REPO), hinst, nullptr);
     app.btn_exp_refresh = make_btn(L"Actualizar", ID_BTN_EXP_REFRESH);
     app.btn_exp_newrepo = make_btn(L"+ Nuevo destino", ID_BTN_EXP_NEWREPO);
+    app.btn_exp_diff = make_btn(L"Comparar", ID_BTN_EXP_DIFF);
     app.btn_exp_mount = make_btn(L"Montar", ID_BTN_EXP_MOUNT);
     app.btn_exp_open = make_btn(L"Abrir archivo", ID_BTN_EXP_OPEN);
     app.btn_exp_restore_sel = make_btn(L"Restaurar selección", ID_BTN_EXP_RESTORE_SEL);

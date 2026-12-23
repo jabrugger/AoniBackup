@@ -74,11 +74,11 @@ std::string year_month_local(int64_t unix_secs) {
 nlohmann::json to_json_schedule(const ScheduleConfig& s) {
     switch (s.kind) {
         case ScheduleKind::Daily:
-            return {{"kind", "daily"}, {"hour", s.hour}, {"minute", s.minute}};
+            return {{"kind", "daily"}, {"hour", s.hour}, {"minute", s.minute}, {"run_if_missed", s.run_if_missed}};
         case ScheduleKind::Weekly:
-            return {{"kind", "weekly"}, {"days", s.days}, {"hour", s.hour}, {"minute", s.minute}};
+            return {{"kind", "weekly"}, {"days", s.days}, {"hour", s.hour}, {"minute", s.minute}, {"run_if_missed", s.run_if_missed}};
         case ScheduleKind::Interval:
-            return {{"kind", "interval"}, {"minutes", s.interval_minutes}};
+            return {{"kind", "interval"}, {"minutes", s.interval_minutes}, {"run_if_missed", s.run_if_missed}};
         default:
             return {{"kind", "manual"}};
     }
@@ -102,6 +102,7 @@ ScheduleConfig from_json_schedule(const nlohmann::json& j) {
         s.kind = ScheduleKind::Interval;
         s.interval_minutes = j.value("minutes", 60);
     }
+    s.run_if_missed = j.value("run_if_missed", true);
     return s;
 }
 

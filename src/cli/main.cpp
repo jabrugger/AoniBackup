@@ -37,6 +37,7 @@ int main(int argc, char** argv) {
                       << "  aoni check <repo_dir> <password> [--read-data] [--sample <1..100>]\n"
                       << "  aoni compact <repo_dir> <password> [min_dead_pct]\n"
                       << "  aoni append-only <repo_dir> <password> <on|off>\n"
+                      << "  aoni diff <repo_dir> <password> <base_snap_id> <target_snap_id>\n"
                       << "  aoni import-preview <file>\n"
                       << "  aoni service-install [account] [password]\n"
                       << "  aoni service-uninstall\n"
@@ -159,6 +160,20 @@ int main(int argc, char** argv) {
             auto repo = aoni::AoniRepo::open(argv[2], argv[3]);
             repo->set_append_only(enable);
             std::cout << "append_only=" << (repo->is_append_only() ? "on" : "off") << "\n";
+            return 0;
+        }
+
+        if (cmd == "diff" && argc >= 6) {
+            auto repo = aoni::AoniRepo::open(argv[2], argv[3]);
+            auto rep = repo->diff_snapshots(argv[4], argv[5]);
+            std::cout << "added=" << rep.added
+                      << " modified=" << rep.modified
+                      << " removed=" << rep.removed
+                      << " duration_ms=" << rep.duration_ms << "\n";
+            for (const auto& e : rep.entries) {
+                char sym = e.kind == aoni::DiffKind::Added ? '+' : (e.kind == aoni::DiffKind::Modified ? '~' : '-');
+                std::cout << sym << " " << e.path << "\n";
+            }
             return 0;
         }
 

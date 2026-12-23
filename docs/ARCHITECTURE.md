@@ -45,12 +45,12 @@
 | `crypto.hpp/.cpp` | CNG AES-256-GCM, PBKDF2-SHA256, generación/validación de **Recovery Key** (`AONI-XXXXX-...`), SHA-256 y almacén de credenciales en Windows Credential Manager. |
 | `chunker.hpp/.cpp` | FastCDC por contenido, hashing BLAKE3 SIMD y compresión `ZstdCompressor` reutilizable por hilo. |
 | `vss.hpp/.cpp` | `VssSnapshotSet` RAII sobre `IVssBackupComponents` (`VSS_CTX_BACKUP`, `VSS_BT_COPY`, `DeleteSnapshots(VSS_OBJECT_SNAPSHOT_SET)`), extracción de raíz de volumen local fijo, detección de elevación y traducción transparente de rutas (`translate_path` / `untranslate_path`). |
-| `repo.hpp/.cpp` | Motor `AoniRepo v1`: inicialización, apertura indexada en memoria, bloqueos cooperativos (`locks/`), modo `append_only`, backup multihilo con skip incremental por metadatos, `ProgressCallback`, cancelación cooperativa, `files_failed`, `read_file_bytes` (0 escrituras en disco), `extract_file_ephemeral`, `restore`, `delete_snapshots_and_prune`, `compact` (sin re-cifrado) y `check(read_data, sample_percent)`. |
+| `repo.hpp/.cpp` | Motor `AoniRepo v1`: inicialización, apertura indexada en memoria, bloqueos cooperativos (`locks/`), modo `append_only`, soporte de `.aoniignore` por carpeta y presets de exclusión, backup multihilo con skip incremental por metadatos, `ProgressCallback`, cancelación cooperativa, `files_failed`, `read_file_bytes` (0 escrituras en disco), `extract_file_ephemeral`, `restore`, `diff_snapshots`, `delete_snapshots_and_prune`, `compact` (sin re-cifrado) y `check(read_data, sample_percent)`. |
 | `store.hpp/.cpp` | Persistencia SQLite3 (modo WAL, `busy_timeout`, foreign keys) para repositorios, tareas, historial de ejecuciones, logs, ajustes (`app_settings`) y exportación sin secretos con SHA-256; migraciones idempotentes vía `ensure_column`. |
 | `preflight.hpp/.cpp` | Verificaciones previas por destino (accesibilidad, escritura, repositorio inicializado y espacio libre mínimo). |
 | `hooks.hpp/.cpp` | Ejecución de hooks Pre/Post-Backup con timeout y soporte de códigos de salida (`0` OK, `2` Parcial, otro error). |
 | `retention.hpp/.cpp` | Cálculo de retención: días mínimos diarios + *N* versiones mensuales distintas por `tree_id` real. |
-| `scheduler.hpp/.cpp` | Evaluación de programación (`Manual`, `Daily`, `Weekly` con días ISO 1..7, `Interval` en minutos). |
+| `scheduler.hpp/.cpp` | Evaluación de programación (`Manual`, `Daily`, `Weekly` con días ISO 1..7, `Interval` en minutos) y ejecución pendiente opcional (`run_if_missed` / *catch-up*). |
 | `power.hpp/.cpp` | Guardia RAII `KeepAwake` mediante `SetThreadExecutionState`. |
 | `runner.hpp/.cpp` | Orquestador de ejecución de tareas multidestino: hooks pre/post, VSS opcional, aislamiento de fallos por destino, registro de logs, resumen y retención automática. |
 | `webdav.hpp/.cpp` | `WebDavMount`: servidor WebDAV RFC 4918 estrictamente solo lectura en `127.0.0.1` (puerto efímero) con árbol `VNode` en memoria y streaming directo de a 2 MiB desde los chunks cifrados. |
@@ -67,8 +67,8 @@
 | `src/gui/dialogs.hpp/.cpp` | Diálogos modales nativos: alta de repositorio (tipos genéricos de almacenamiento), Recovery Key, editor visual de Hooks Pre/Post, editor de tareas (con `+ Nuevo destino` inline y checkbox VSS), asistente de importación con vista previa y asignación de destinos, selectores `IFileOpenDialog` y registro de inicio automático / tema oscuro. |
 | `src/gui/theme.hpp` | Paletas Claro/Oscuro (`UiPalette`), integración DWM para barra de título Windows 11 y botones planos `BS_OWNERDRAW` (`Primary`, `Secondary`, `Danger`, `NavTab`, `Ghost`, `SidebarItem`, `SidebarSub`, `TopBarGhost`, `TopBarPrimary`). |
 | `src/gui/aoni.rc`, `resource.h`, `AoniBackup.manifest` | Icono multiresolución (`16/32/48/64` DIB + `256` PNG) y manifiesto Common Controls v6 / DPI. |
-| `src/cli/main.cpp` | Subcomandos: `bench`, `check [--read-data] [--sample <1..100>]`, `compact [min_dead_pct]`, `append-only <on|off>`, `import-preview <archivo>`, `service-install`, `service-uninstall`, `service-start`, `service-stop`, `service-status`, `--service` y `--service-console`. |
-| `tests/main.cpp` | Suite de 13 pruebas unitarias y de integración (`aoni_tests.exe`). |
+| `src/cli/main.cpp` | Subcomandos: `bench`, `check [--read-data] [--sample <1..100>]`, `compact [min_dead_pct]`, `append-only <on|off>`, `diff <base> <target>`, `import-preview <archivo>`, `service-install`, `service-uninstall`, `service-start`, `service-stop`, `service-status`, `--service` y `--service-console`. |
+| `tests/main.cpp` | Suite de 14 pruebas unitarias y de integración (`aoni_tests.exe`). |
 
 ---
 
@@ -171,6 +171,7 @@ aoni bench <repo_dir> <source_dir> [zstd_level]
 aoni check <repo_dir> <password> [--read-data] [--sample <1..100>]
 aoni compact <repo_dir> <password> [min_dead_pct]
 aoni append-only <repo_dir> <password> <on|off>
+aoni diff <repo_dir> <password> <base_snap_id> <target_snap_id>
 aoni import-preview <file>
 aoni service-install [account] [password]
 aoni service-uninstall
@@ -178,7 +179,7 @@ aoni service-start | service-stop | service-status
 aoni --service | --service-console
 ```
 
-### Tests automatizados (13/13)
+### Tests automatizados (14/14)
 
 1. `crypto_and_recovery_key` — AES-256-GCM, PBKDF2 y formato/validación de Recovery Key.
 2. `chunker_and_zstd` — FastCDC, BLAKE3 y compresión Zstd reutilizable.
@@ -193,3 +194,4 @@ aoni --service | --service-console
 11. `service_vault_and_ipc` — `MachineDpapiCredentialStore` (sin texto plano en disco) y ejecución end-to-end de `ServiceEngine` + `ServiceIpcClient` sobre Named Pipe real.
 12. `notifications_and_webhook` — matriz de niveles de alerta, persistencia en `app_settings` (excluida del export) y envío POST JSON real vía WinHTTP contra servidor loopback local.
 13. `repo_locks_compact_and_sample_check` — bloqueos compartidos/exclusivos y limpieza de locks vencidos, compactación real de packs sin re-cifrado, verificación por muestreo, detección de corrupción y bloqueo destructivo en modo `append_only`.
+14. `diff_aoniignore_and_catchup` — exclusiones locales `.aoniignore` anidadas, presets de exclusión, `diff_snapshots` exacto (`+`/`~`/`-`) y regla `run_if_missed` (*catch-up*).
