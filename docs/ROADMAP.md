@@ -23,9 +23,3 @@
 ## 3. Importadores adicionales
 
 - Ampliación de `ImporterRegistry` con nuevos proveedores `ImportProvider` para otros formatos populares de configuración de respaldos (JSON, XML e INI), manteniendo vista previa, reasignación de destinos y autodetección de codificación.
-
----
-
-## 4. Distribución e instalación
-
-- **Instalador liviano para Windows x64:** asistente sencillo con elección directa entre **modo Aplicación** (bandeja del usuario) y **modo Servicio de Windows**, accesos directos y desinstalación limpia.

@@ -1,0 +1,188 @@
+; AoniBackup - Windows x64 Installer Script (Inno Setup 7)
+; Build: "C:\Program Files\Inno Setup 7\ISCC.exe" installer\AoniBackup.iss
+; Override version: ISCC.exe /DMyAppVersion=0.2.0 installer\AoniBackup.iss
+
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.0"
+#endif
+
+#define MyAppName "AoniBackup"
+#define MyAppPublisher "AoniBackup"
+#define MyAppURL "https://github.com/jabrugger/AoniBackup"
+#define MyAppExeName "AoniBackup.exe"
+#define MyCliExeName "aoni.exe"
+
+[Setup]
+AppId={{B4E7F1C2-9A3D-4F6B-8C21-5A0D9E7C4B12}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppVerName={#MyAppName} {#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+AppPublisherURL={#MyAppURL}
+AppSupportURL={#MyAppURL}
+AppUpdatesURL={#MyAppURL}
+DefaultDirName={autopf}\{#MyAppName}
+DefaultGroupName={#MyAppName}
+AllowNoIcons=yes
+PrivilegesRequired=admin
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+LicenseFile=..\LICENSE
+SetupIconFile=..\assets\aoni.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
+UninstallDisplayName={#MyAppName} {#MyAppVersion}
+OutputDir=..\dist
+OutputBaseFilename=AoniBackup-{#MyAppVersion}-Setup
+Compression=lzma2/ultra64
+SolidCompression=yes
+WizardStyle=modern
+CloseApplications=yes
+RestartApplications=no
+
+[Languages]
+Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "autostart"; Description: "Iniciar la bandeja de AoniBackup automáticamente con Windows"; GroupDescription: "Opciones de inicio:"
+
+[Files]
+Source: "..\build\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build\{#MyCliExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{group}\Desinstalar {#MyAppName}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "AoniBackup"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Tasks: autostart; Flags: uninsdeletevalue
+
+[Run]
+Filename: "{app}\{#MyCliExeName}"; Parameters: "service-install"; StatusMsg: "Instalando e iniciando el servicio AoniBackupService..."; Flags: runhidden waituntilterminated; Check: IsServiceMode
+Filename: "{app}\{#MyCliExeName}"; Parameters: "service-uninstall"; StatusMsg: "Configurando modo aplicación..."; Flags: runhidden waituntilterminated; Check: not IsServiceMode
+Filename: "{app}\{#MyAppExeName}"; Description: "Iniciar {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+
+[UninstallRun]
+Filename: "{app}\{#MyCliExeName}"; Parameters: "service-uninstall"; RunOnceId: "UninstallAoniService"; Flags: runhidden waituntilterminated
+
+[Code]
+var
+  ModePage: TInputOptionWizardPage;
+
+function HasCmdSwitch(const SwitchName: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), SwitchName) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+procedure InitializeWizard;
+begin
+  ModePage := CreateInputOptionPage(
+    wpSelectDir,
+    'Modo de ejecución',
+    'Elegí cómo querés que AoniBackup ejecute los respaldos programados.',
+    'Podés cambiar este modo en cualquier momento desde el menú "Servicio" dentro de AoniBackup.',
+    True,
+    False
+  );
+  ModePage.Add('Servicio de Windows (recomendado) — Respaldos sin sesión iniciada y VSS automático sin UAC');
+  ModePage.Add('Modo Aplicación — Corre en la bandeja del sistema al iniciar sesión');
+
+  if HasCmdSwitch('/APPMODE') then
+    ModePage.SelectedValueIndex := 1
+  else
+    ModePage.SelectedValueIndex := 0;
+end;
+
+function IsServiceMode: Boolean;
+begin
+  Result := (ModePage = nil) or (ModePage.SelectedValueIndex = 0);
+end;
+
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
+  MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
+var
+  ModeText: String;
+begin
+  Result := '';
+  if MemoDirInfo <> '' then
+    Result := Result + MemoDirInfo + NewLine + NewLine;
+
+  if IsServiceMode then
+    ModeText := 'Servicio de Windows (AoniBackupService)'
+  else
+    ModeText := 'Modo Aplicación (bandeja del sistema)';
+
+  Result := Result + 'Modo de ejecución:' + NewLine + Space + ModeText + NewLine + NewLine;
+
+  if MemoGroupInfo <> '' then
+    Result := Result + MemoGroupInfo + NewLine + NewLine;
+  if MemoTasksInfo <> '' then
+    Result := Result + MemoTasksInfo + NewLine;
+end;
+
+procedure StopRunningInstances;
+var
+  ResultCode: Integer;
+begin
+  { Stop Windows Service if running so binaries can be replaced or removed cleanly }
+  if Exec(ExpandConstant('{sys}\sc.exe'), 'stop AoniBackupService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    if ResultCode = 0 then
+      Sleep(1500);
+  end;
+
+  { Close tray GUI if running (WM_CLOSE only minimizes to tray) }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopRunningInstances;
+  Result := '';
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  LocalDataDir: String;
+  ProgramDataDir: String;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    StopRunningInstances;
+  end
+  else if CurUninstallStep = usPostUninstall then
+  begin
+    if not UninstallSilent then
+    begin
+      if MsgBox(
+        '¿Querés eliminar también la base de datos y la configuración local de AoniBackup?' + #13#10 +
+        '(Esto NO borra tus archivos respaldados en los destinos.)',
+        mbConfirmation,
+        MB_YESNO or MB_DEFBUTTON2
+      ) = IDYES then
+      begin
+        LocalDataDir := ExpandConstant('{localappdata}\AoniBackup');
+        ProgramDataDir := ExpandConstant('{commonappdata}\AoniBackup');
+        if DirExists(LocalDataDir) then
+          DelTree(LocalDataDir, True, True, True);
+        if DirExists(ProgramDataDir) then
+          DelTree(ProgramDataDir, True, True, True);
+        RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\AoniBackup');
+      end;
+    end;
+  end;
+end;

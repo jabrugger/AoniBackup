@@ -69,6 +69,7 @@
 | `src/gui/aoni.rc`, `resource.h`, `AoniBackup.manifest` | Icono multiresolución (`16/32/48/64` DIB + `256` PNG) y manifiesto Common Controls v6 / DPI. |
 | `src/cli/main.cpp` | Subcomandos: `bench`, `check [--read-data] [--sample <1..100>]`, `compact [min_dead_pct]`, `append-only <on|off>`, `diff <base> <target>`, `import-preview <archivo>`, `service-install`, `service-uninstall`, `service-start`, `service-stop`, `service-status`, `--service` y `--service-console`. |
 | `tests/main.cpp` | Suite de 14 pruebas unitarias y de integración (`aoni_tests.exe`). |
+| `installer/AoniBackup.iss` | Script de instalador Windows x64 que genera `dist/AoniBackup-<ver>-Setup.exe` con elección de modo Servicio/Aplicación, accesos directos y desinstalación limpia. |
 
 ---
 
