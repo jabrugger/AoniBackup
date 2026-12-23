@@ -12,6 +12,7 @@ Aplicación de respaldo nativa para Windows (x64), **muy rápida**, **liviana (~
 - **Hooks Pre/Post-Backup:** editor visual y soporte nativo para scripts externos con códigos de salida (`0` OK, `2` Parcial, error).
 - **Exploración sin extraer + Montaje virtual WebDAV:** `ListView` virtual para cientos de miles de archivos, vista previa en memoria (*0 escrituras en disco*), doble clic para abrir archivos efímeros en solo lectura y botón **Montar** (`\\localhost@<puerto>\aoni`, solo lectura, RFC 4918, sin drivers de kernel) para explorar snapshots de esta u otra PC directo en el Explorador de Windows.
 - **Importación extensible de tareas:** autodetección e importación con vista previa desde **Cobian Reflector / Backup 11 Gravity** (`.lst`), **KLS Backup** (`.bkp`/`.kls`/`.kbp`/`.xml`) y **AoniBackup** (`.json`), preparada para sumar otros backupers mediante `ImportProvider`.
+- **Modo dual (App en bandeja o Servicio de Windows):** instalá `AoniBackupService` para correr respaldos sin sesión iniciada y con **VSS automático sin UAC**, compartiendo base de datos (`%ProgramData%\AoniBackup`) y bóveda DPAPI máquina con la GUI vía Named Pipe en vivo.
 - **UI nativa Win32 (Common Controls v6):** barra superior + lista de tareas (estilo Cobian) + panel de detalles/historial/logs, tema **Claro/Oscuro** (`Ctrl+D`), arranque instantáneo (< 20 ms), planificador automático, `KeepAwake`, bandeja del sistema e inicio con Windows.
 
 ## Compilación y tests (Windows x64 + Visual Studio)
@@ -20,7 +21,7 @@ Aplicación de respaldo nativa para Windows (x64), **muy rápida**, **liviana (~
 # Compilar en Release:
 .\build.ps1
 
-# Compilar y ejecutar las 10 suites de tests:
+# Compilar y ejecutar las 11 suites de tests:
 .\build.ps1 -Config Release -RunTests
 ```
 
@@ -30,6 +31,9 @@ Aplicación de respaldo nativa para Windows (x64), **muy rápida**, **liviana (~
 aoni bench <repo_dir> <source_dir> [zstd_level]
 aoni check <repo_dir> <password> [--read-data]
 aoni import-preview <file>
+aoni service-install [account] [password]
+aoni service-uninstall
+aoni service-start | service-stop | service-status
 ```
 
 ## Documentación

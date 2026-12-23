@@ -77,6 +77,7 @@ add_library(aoni_core STATIC
     src/core/runner.cpp
     src/core/webdav.cpp
     src/core/importers.cpp
+    src/core/service.cpp
 )
 target_include_directories(aoni_core PUBLIC src)
 target_link_libraries(aoni_core PUBLIC
@@ -90,6 +91,7 @@ target_link_libraries(aoni_core PUBLIC
     ole32
     vssapi
     ws2_32
+    crypt32
 )
 
 # ---- CLI + Benchmark executable (aoni.exe) ----

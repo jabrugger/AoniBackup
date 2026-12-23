@@ -2,6 +2,8 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -68,6 +70,44 @@ public:
 private:
     std::mutex mu_;
 };
+
+/// Credential storage backed by Windows DPAPI (CRYPTPROTECT_LOCAL_MACHINE) under
+/// `%ProgramData%\AoniBackup\keys` so both the Session 0 Windows Service (LocalSystem)
+/// and the interactive desktop GUI can access encrypted repository keys seamlessly.
+class MachineDpapiCredentialStore final : public CredentialStore {
+public:
+    explicit MachineDpapiCredentialStore(std::filesystem::path vault_dir);
+    static std::filesystem::path default_vault_dir();
+
+    void set_repo_key(const std::string& repo_id, const std::string& key) override;
+    std::string get_repo_key(const std::string& repo_id) override;
+    void delete_repo_key(const std::string& repo_id) override;
+
+private:
+    std::filesystem::path vault_dir_;
+    std::mutex mu_;
+    std::filesystem::path key_file_for(const std::string& repo_id) const;
+};
+
+/// Hybrid vault used when Windows Service mode is installed: writes to the shared
+/// MachineDpapiCredentialStore and falls back to WindowsCredentialStore on reads
+/// for repositories created before service installation.
+class HybridCredentialStore final : public CredentialStore {
+public:
+    explicit HybridCredentialStore(std::filesystem::path vault_dir = MachineDpapiCredentialStore::default_vault_dir());
+
+    void set_repo_key(const std::string& repo_id, const std::string& key) override;
+    std::string get_repo_key(const std::string& repo_id) override;
+    void delete_repo_key(const std::string& repo_id) override;
+
+private:
+    MachineDpapiCredentialStore machine_;
+    WindowsCredentialStore user_;
+};
+
+/// Returns HybridCredentialStore when Windows Service mode is installed or active,
+/// otherwise WindowsCredentialStore (100% compatible with standalone app mode).
+std::unique_ptr<CredentialStore> create_default_credential_store();
 
 class MemoryCredentialStore final : public CredentialStore {
 public:

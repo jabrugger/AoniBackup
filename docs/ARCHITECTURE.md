@@ -30,6 +30,7 @@
 | **Instantáneas de archivos en uso** | **Windows VSS (`vssapi.lib`)** | Nativo Windows | Copias de sombra nativas (`IVssBackupComponents`) con limpieza RAII. |
 | **Energía** | **KeepAwake (`SetThreadExecutionState`)** | Nativo Windows | Evita suspensión del sistema durante respaldos activos. |
 | **Montaje virtual sin extracción** | **WebDAV local RFC 4918 (`ws2_32`)** | Nativo Windows | Servidor solo lectura en `127.0.0.1` expuesto al Explorador como `\\localhost@<puerto>\aoni`. |
+| **Servicio de Windows (modo dual)** | **Windows SCM + Named Pipe + DPAPI Machine (`crypt32`)** | Nativo Windows | Ejecución en Session 0 sin sesión iniciada + VSS automático sin UAC; GUI se conecta por pipe local. |
 
 ---
 
@@ -53,6 +54,7 @@
 | `runner.hpp/.cpp` | Orquestador de ejecución de tareas multidestino: hooks pre/post, VSS opcional, aislamiento de fallos por destino, registro de logs, resumen y retención automática. |
 | `webdav.hpp/.cpp` | `WebDavMount`: servidor WebDAV RFC 4918 estrictamente solo lectura en `127.0.0.1` (puerto efímero) con árbol `VNode` en memoria y streaming directo de a 2 MiB desde los chunks cifrados. |
 | `importers.hpp/.cpp` | Interfaz extensible `ImportProvider`, `ImporterRegistry` con autodetección por contenido/extensión, lector de archivos con autodetección de encoding (UTF-8, UTF-16 LE/BE BOM, CP_ACP) y parser XML liviano propio. |
+| `service.hpp/.cpp` | Modo **Servicio de Windows** (`AoniBackupService`): ciclo de vida SCM, migración inicial a `%ProgramData%\AoniBackup`, `ServiceEngine` (scheduler + ejecutor + Named Pipe JSON `\\.\pipe\AoniBackupService`) y `ServiceIpcClient`. |
 
 ### Interfaz Gráfica (`AoniBackup.exe` — `src/gui/`), CLI (`aoni.exe` — `src/cli/`) y Tests (`tests/`)
 
@@ -62,8 +64,8 @@
 | `src/gui/dialogs.hpp/.cpp` | Diálogos modales nativos: alta de repositorio (tipos genéricos de almacenamiento), Recovery Key, editor visual de Hooks Pre/Post, editor de tareas (con `+ Nuevo destino` inline y checkbox VSS), asistente de importación con vista previa y asignación de destinos, selectores `IFileOpenDialog` y registro de inicio automático / tema oscuro. |
 | `src/gui/theme.hpp` | Paletas Claro/Oscuro (`UiPalette`), integración DWM para barra de título Windows 11 y botones planos `BS_OWNERDRAW` (`Primary`, `Secondary`, `Danger`, `NavTab`, `Ghost`). |
 | `src/gui/aoni.rc`, `resource.h`, `AoniBackup.manifest` | Icono multiresolución (`16/32/48/64` DIB + `256` PNG) y manifiesto Common Controls v6 / DPI. |
-| `src/cli/main.cpp` | Subcomandos: `bench`, `check [--read-data]` e `import-preview <archivo>`. |
-| `tests/main.cpp` | Suite de 10 pruebas unitarias y de integración (`aoni_tests.exe`). |
+| `src/cli/main.cpp` | Subcomandos: `bench`, `check [--read-data]`, `import-preview <archivo>`, `service-install`, `service-uninstall`, `service-start`, `service-stop`, `service-status`, `--service` y `--service-console`. |
+| `tests/main.cpp` | Suite de 11 pruebas unitarias y de integración (`aoni_tests.exe`). |
 
 ---
 
@@ -146,7 +148,18 @@ Agregar un nuevo backuper requiere únicamente implementar una subclase de `Impo
 
 ---
 
-## 9. CLI (`aoni.exe`) y Suite de Tests (`aoni_tests.exe`)
+## 9. Modo Dual: Aplicación vs. Servicio de Windows (`AoniBackupService`)
+
+Igual que Cobian Reflector, AoniBackup puede correr como **aplicación en bandeja** o como **Servicio de Windows nativo**:
+
+* **Base de datos y claves compartidas:** en modo servicio usa `%ProgramData%\AoniBackup\aoni.db` (SQLite WAL con ACLs explícitas `SY/BA/AU`) y **`MachineDpapiCredentialStore`** (`CRYPTPROTECT_LOCAL_MACHINE` en `%ProgramData%\AoniBackup\keys`), con respaldo de lectura hacia Windows Credential Manager (`HybridCredentialStore`).
+* **Ejecución sin sesión + VSS automático:** `aoni.exe --service` corre en Session 0 bajo `LocalSystem` (o con cuenta de usuario opcional para unidades mapeadas de red), eliminando carteles UAC al usar VSS.
+* **Control en vivo desde la GUI:** comunicación JSON de una línea por **Named Pipe** local (`\\.\pipe\AoniBackupService`): `status`/`ping`, `run` y `cancel`. La GUI delega backups manuales al servicio cuando está activo y sincroniza la barra de progreso y los logs en tiempo real.
+* **Gestión integrada:** menú **Servicio** en la barra superior (con elevación UAC puntual hacia `aoni.exe service-*`) y reinicio automático ante fallos configurado en el SCM.
+
+---
+
+## 10. CLI (`aoni.exe`) y Suite de Tests (`aoni_tests.exe`)
 
 ### Comandos CLI
 
@@ -154,9 +167,13 @@ Agregar un nuevo backuper requiere únicamente implementar una subclase de `Impo
 aoni bench <repo_dir> <source_dir> [zstd_level]
 aoni check <repo_dir> <password> [--read-data]
 aoni import-preview <file>
+aoni service-install [account] [password]
+aoni service-uninstall
+aoni service-start | service-stop | service-status
+aoni --service | --service-console
 ```
 
-### Tests automatizados (10/10)
+### Tests automatizados (11/11)
 
 1. `crypto_and_recovery_key` — AES-256-GCM, PBKDF2 y formato/validación de Recovery Key.
 2. `chunker_and_zstd` — FastCDC, BLAKE3 y compresión Zstd reutilizable.
@@ -168,3 +185,4 @@ aoni import-preview <file>
 8. `vss_mapping_and_fallback` — extracción de volumen, traducción ida/vuelta de rutas shadow, pass-through UNC y fallback sin elevación.
 9. `webdav_readonly_mount` — `OPTIONS`, `PROPFIND`, `GET`, `Range` (`206`), `PUT` (`403`) y `404` sobre un repositorio cifrado real.
 10. `importers` — Cobian Reflector XML, Cobian Gravity 11 UTF-16 LE BOM en disco, KLS Backup XML y round-trip de AoniBackup JSON.
+11. `service_vault_and_ipc` — `MachineDpapiCredentialStore` (sin texto plano en disco) y ejecución end-to-end de `ServiceEngine` + `ServiceIpcClient` sobre Named Pipe real.

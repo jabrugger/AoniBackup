@@ -1,12 +1,16 @@
 #include "core/crypto.hpp"
 #include "core/models.hpp"
+#include "core/service.hpp"
 
 #include <windows.h>
 #include <bcrypt.h>
+#include <shlobj.h>
+#include <wincrypt.h>
 #include <wincred.h>
 
 #include <chrono>
 #include <ctime>
+#include <fstream>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
@@ -508,6 +512,158 @@ void WindowsCredentialStore::delete_repo_key(const std::string& repo_id) {
     std::lock_guard<std::mutex> lk(mu_);
     std::wstring target = cred_target_name(repo_id);
     CredDeleteW(target.c_str(), CRED_TYPE_GENERIC, 0);
+}
+
+// ---- MachineDpapiCredentialStore (shared Service + Desktop GUI) ----
+
+namespace {
+constexpr char kMachineVaultEntropy[] = "AoniBackup-MachineVault-v1";
+
+std::string sanitize_key_filename(const std::string& repo_id) {
+    std::string out;
+    out.reserve(repo_id.size());
+    for (unsigned char c : repo_id) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('_');
+        }
+    }
+    if (out.empty()) out = "repo";
+    return out;
+}
+} // namespace
+
+MachineDpapiCredentialStore::MachineDpapiCredentialStore(std::filesystem::path vault_dir)
+    : vault_dir_(std::move(vault_dir)) {}
+
+std::filesystem::path MachineDpapiCredentialStore::default_vault_dir() {
+    PWSTR prog_data = nullptr;
+    std::filesystem::path base;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &prog_data))) {
+        base = std::filesystem::path(prog_data);
+        CoTaskMemFree(prog_data);
+    } else {
+        base = std::filesystem::path(L"C:\\ProgramData");
+    }
+    return base / L"AoniBackup" / L"keys";
+}
+
+std::filesystem::path MachineDpapiCredentialStore::key_file_for(const std::string& repo_id) const {
+    return vault_dir_ / utf8_to_wide(sanitize_key_filename(repo_id) + ".key");
+}
+
+void MachineDpapiCredentialStore::set_repo_key(const std::string& repo_id, const std::string& key) {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::filesystem::create_directories(vault_dir_);
+
+    DATA_BLOB in_blob{};
+    in_blob.cbData = static_cast<DWORD>(key.size());
+    in_blob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(key.data()));
+
+    DATA_BLOB entropy{};
+    entropy.cbData = static_cast<DWORD>(sizeof(kMachineVaultEntropy) - 1);
+    entropy.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kMachineVaultEntropy));
+
+    DATA_BLOB out_blob{};
+    if (!CryptProtectData(
+            &in_blob, L"AoniBackup Repo Key", &entropy,
+            nullptr, nullptr,
+            CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN,
+            &out_blob)) {
+        throw std::runtime_error("CryptProtectData failed (error " + std::to_string(GetLastError()) + ")");
+    }
+
+    auto dst = key_file_for(repo_id);
+    auto tmp = dst;
+    tmp += L".tmp";
+    {
+        std::ofstream os(tmp, std::ios::binary | std::ios::trunc);
+        if (!os) {
+            LocalFree(out_blob.pbData);
+            throw std::runtime_error("Failed to write machine key temp file");
+        }
+        os.write(reinterpret_cast<const char*>(out_blob.pbData), static_cast<std::streamsize>(out_blob.cbData));
+        os.flush();
+    }
+    LocalFree(out_blob.pbData);
+
+    if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DWORD err = GetLastError();
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+        throw std::runtime_error("MoveFileExW failed for machine key (error " + std::to_string(err) + ")");
+    }
+}
+
+std::string MachineDpapiCredentialStore::get_repo_key(const std::string& repo_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto path = key_file_for(repo_id);
+    std::ifstream is(path, std::ios::binary);
+    if (!is) {
+        throw std::runtime_error("Key not found in machine DPAPI vault for repo '" + repo_id + "'");
+    }
+    std::vector<BYTE> enc((std::istreambuf_iterator<char>(is)), std::istreambuf_iterator<char>());
+    if (enc.empty()) {
+        throw std::runtime_error("Empty machine DPAPI key file for repo '" + repo_id + "'");
+    }
+
+    DATA_BLOB in_blob{};
+    in_blob.cbData = static_cast<DWORD>(enc.size());
+    in_blob.pbData = enc.data();
+
+    DATA_BLOB entropy{};
+    entropy.cbData = static_cast<DWORD>(sizeof(kMachineVaultEntropy) - 1);
+    entropy.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kMachineVaultEntropy));
+
+    DATA_BLOB out_blob{};
+    if (!CryptUnprotectData(
+            &in_blob, nullptr, &entropy,
+            nullptr, nullptr,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &out_blob)) {
+        throw std::runtime_error("CryptUnprotectData failed (error " + std::to_string(GetLastError()) + ")");
+    }
+    std::string out(reinterpret_cast<const char*>(out_blob.pbData), out_blob.cbData);
+    SecureZeroMemory(out_blob.pbData, out_blob.cbData);
+    LocalFree(out_blob.pbData);
+    return out;
+}
+
+void MachineDpapiCredentialStore::delete_repo_key(const std::string& repo_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::error_code ec;
+    std::filesystem::remove(key_file_for(repo_id), ec);
+}
+
+// ---- HybridCredentialStore ----
+
+HybridCredentialStore::HybridCredentialStore(std::filesystem::path vault_dir)
+    : machine_(std::move(vault_dir)) {}
+
+void HybridCredentialStore::set_repo_key(const std::string& repo_id, const std::string& key) {
+    machine_.set_repo_key(repo_id, key);
+}
+
+std::string HybridCredentialStore::get_repo_key(const std::string& repo_id) {
+    try {
+        return machine_.get_repo_key(repo_id);
+    } catch (...) {
+        return user_.get_repo_key(repo_id);
+    }
+}
+
+void HybridCredentialStore::delete_repo_key(const std::string& repo_id) {
+    machine_.delete_repo_key(repo_id);
+    user_.delete_repo_key(repo_id);
+}
+
+std::unique_ptr<CredentialStore> create_default_credential_store() {
+    if (is_running_as_service() || is_service_installed()) {
+        return std::make_unique<HybridCredentialStore>();
+    }
+    return std::make_unique<WindowsCredentialStore>();
 }
 
 // ---- MemoryCredentialStore ----

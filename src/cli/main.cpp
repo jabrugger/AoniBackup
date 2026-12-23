@@ -3,7 +3,10 @@
 #include "core/models.hpp"
 #include "core/repo.hpp"
 #include "core/runner.hpp"
+#include "core/service.hpp"
 #include "core/store.hpp"
+
+#include <windows.h>
 
 #include <chrono>
 #include <filesystem>
@@ -32,7 +35,11 @@ int main(int argc, char** argv) {
                       << "Usage:\n"
                       << "  aoni bench <repo_dir> <source_dir> [zstd_level]\n"
                       << "  aoni check <repo_dir> <password> [--read-data]\n"
-                      << "  aoni import-preview <file>\n";
+                      << "  aoni import-preview <file>\n"
+                      << "  aoni service-install [account] [password]\n"
+                      << "  aoni service-uninstall\n"
+                      << "  aoni service-start | service-stop | service-status\n"
+                      << "  aoni --service | --service-console\n";
             return 0;
         }
 
@@ -138,6 +145,54 @@ int main(int argc, char** argv) {
                           << " | Hooks pre/post: " << it.task.pre_hooks.size() << "/" << it.task.post_hooks.size() << "\n";
                 for (const auto& w : it.warnings) {
                     std::cout << "  [WARN] " << w << "\n";
+                }
+            }
+            return 0;
+        }
+
+        if (cmd == "--service") {
+            return aoni::run_windows_service();
+        }
+        if (cmd == "--service-console") {
+            return aoni::run_service_console();
+        }
+        if (cmd == "service-install") {
+            wchar_t self_buf[MAX_PATH]{};
+            DWORD len = GetModuleFileNameW(nullptr, self_buf, MAX_PATH);
+            if (len == 0 || len >= MAX_PATH) {
+                throw std::runtime_error("No se pudo obtener la ruta de aoni.exe");
+            }
+            std::string acct = argc >= 3 ? argv[2] : "";
+            std::string pass = argc >= 4 ? argv[3] : "";
+            aoni::install_service(fs::path(self_buf), acct, pass);
+            std::cout << "Servicio AoniBackupService instalado e iniciado.\n";
+            return 0;
+        }
+        if (cmd == "service-uninstall") {
+            aoni::uninstall_service();
+            std::cout << "Servicio AoniBackupService desinstalado.\n";
+            return 0;
+        }
+        if (cmd == "service-start") {
+            aoni::start_service();
+            std::cout << "Servicio AoniBackupService iniciado.\n";
+            return 0;
+        }
+        if (cmd == "service-stop") {
+            aoni::stop_service();
+            std::cout << "Servicio AoniBackupService detenido.\n";
+            return 0;
+        }
+        if (cmd == "service-status") {
+            auto st = aoni::query_service_state();
+            std::cout << "scm_state=" << aoni::service_state_str(st) << "\n";
+            if (st == aoni::ServiceState::Running) {
+                aoni::ServiceIpcClient client;
+                if (auto snap = client.query_status(800)) {
+                    std::cout << "ipc=ok elevated=" << (snap->elevated ? "true" : "false")
+                              << " active_tasks=" << snap->active_task_ids.size() << "\n";
+                } else {
+                    std::cout << "ipc=unreachable\n";
                 }
             }
             return 0;

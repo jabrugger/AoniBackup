@@ -4,6 +4,7 @@
 #include "core/repo.hpp"
 #include "core/runner.hpp"
 #include "core/scheduler.hpp"
+#include "core/service.hpp"
 #include "core/store.hpp"
 #include "core/webdav.hpp"
 #include "gui/dialogs.hpp"
@@ -55,6 +56,7 @@ enum ControlIds : int {
     ID_BTN_MODE_DESTS = 1007,
     ID_BTN_RUN_EXPORT = 1008,
     ID_BTN_RUN_IMPORT = 1011,
+    ID_BTN_SERVICE = 1012,
     ID_CHK_AUTOSTART = 1009,
     ID_BTN_THEME = 1010,
 
@@ -88,6 +90,12 @@ enum ControlIds : int {
     // Tray menu
     ID_TRAY_SHOW = 2001,
     ID_TRAY_QUIT = 2002,
+
+    // Service popup menu
+    ID_SVC_INSTALL = 2101,
+    ID_SVC_START = 2102,
+    ID_SVC_STOP = 2103,
+    ID_SVC_UNINSTALL = 2104,
 };
 
 std::string fmt_bytes(uint64_t b) {
@@ -184,7 +192,10 @@ struct MainApp {
     HWND btn_task_new = nullptr, btn_task_run = nullptr, btn_task_cancel = nullptr;
     HWND btn_task_edit = nullptr, btn_task_del = nullptr;
     HWND btn_mode_explorer = nullptr, btn_mode_dests = nullptr, btn_run_export = nullptr, btn_run_import = nullptr;
+    HWND btn_service = nullptr;
     HWND chk_autostart = nullptr, btn_theme = nullptr;
+    bool service_running_cached = false;
+    uint64_t last_svc_seq = 0;
 
     // Bottom status bar
     HWND status_bar = nullptr;
@@ -256,8 +267,8 @@ struct MainApp {
         aoni::Store store(aoni::Store::default_db_path());
         auto rcfg = store.get_repository(repo_id);
         if (!rcfg) throw std::runtime_error("Destino no encontrado");
-        aoni::WindowsCredentialStore creds;
-        std::shared_ptr<aoni::AoniRepo> opened = aoni::open_repo_for_config(*rcfg, creds);
+        auto creds = aoni::create_default_credential_store();
+        std::shared_ptr<aoni::AoniRepo> opened = aoni::open_repo_for_config(*rcfg, *creds);
         repo_cache[repo_id] = opened;
         return opened;
     }
@@ -597,7 +608,94 @@ struct MainApp {
         }).detach();
     }
 
+    void refresh_service_button_ui(bool running) {
+        if (service_running_cached == running) return;
+        service_running_cached = running;
+        if (btn_service) {
+            SetWindowTextW(btn_service, running ? L"● Servicio" : L"Servicio");
+            InvalidateRect(btn_service, nullptr, FALSE);
+        }
+    }
+
+    void run_service_admin_action(const wchar_t* verb_arg, const std::string& label) {
+        wchar_t self_buf[MAX_PATH]{};
+        DWORD len = GetModuleFileNameW(nullptr, self_buf, MAX_PATH);
+        if (len == 0 || len >= MAX_PATH) return;
+        fs::path aoni_cli = fs::path(self_buf).parent_path() / L"aoni.exe";
+        if (!fs::exists(aoni_cli)) {
+            set_status("No se encontró aoni.exe junto a AoniBackup.exe.");
+            return;
+        }
+        SHELLEXECUTEINFOW sei{sizeof(sei)};
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.hwnd = hwnd;
+        sei.lpVerb = L"runas";
+        sei.lpFile = aoni_cli.c_str();
+        sei.lpParameters = verb_arg;
+        sei.nShow = SW_HIDE;
+        if (!ShellExecuteExW(&sei)) {
+            set_status("Acción de servicio cancelada.");
+            return;
+        }
+        set_status(label + "...");
+        HANDLE proc = sei.hProcess;
+        HWND h = hwnd;
+        std::thread([this, h, proc, label]() {
+            if (proc) {
+                WaitForSingleObject(proc, 25000);
+                DWORD exit_code = 1;
+                GetExitCodeProcess(proc, &exit_code);
+                CloseHandle(proc);
+                bool running_now = aoni::is_service_running();
+                post_ui(h, [this, running_now, exit_code, label]() {
+                    refresh_service_button_ui(running_now);
+                    reload_db();
+                    if (exit_code == 0) {
+                        set_status(label + " — OK.");
+                    } else {
+                        set_status(label + " — error (código " + std::to_string(exit_code) + ").");
+                    }
+                });
+            }
+        }).detach();
+    }
+
     void run_task_async(const std::string& task_id, bool scheduled) {
+        // When Windows Service mode is active, delegate manual runs over Named Pipe IPC
+        // so VSS works automatically with zero UAC prompt and runs survive closing the GUI.
+        if (!scheduled && aoni::is_service_running()) {
+            HWND h = hwnd;
+            {
+                std::lock_guard<std::mutex> lk(active_mu);
+                if (!active_task_ids.insert(task_id).second) return;
+            }
+            post_ui(h, [this]() {
+                refresh_tasks_lv();
+                EnableWindow(btn_task_cancel, TRUE);
+                ShowWindow(progress_bar, SW_SHOW);
+                SendMessageW(progress_bar, PBM_SETPOS, 0, 0);
+                set_status("Backup enviado al Servicio de Windows (VSS listo)...");
+            });
+            std::thread([this, h, task_id]() {
+                aoni::ServiceIpcClient client;
+                std::string err;
+                bool ok = client.trigger_run(task_id, err, 2500);
+                if (!ok) {
+                    {
+                        std::lock_guard<std::mutex> lk(active_mu);
+                        active_task_ids.erase(task_id);
+                    }
+                    post_ui(h, [this, err]() {
+                        refresh_tasks_lv();
+                        EnableWindow(btn_task_cancel, FALSE);
+                        ShowWindow(progress_bar, SW_HIDE);
+                        set_status("Error comunicando con el servicio: " + err);
+                    });
+                }
+            }).detach();
+            return;
+        }
+
         {
             std::lock_guard<std::mutex> lk(active_mu);
             if (!active_task_ids.insert(task_id).second) return;
@@ -617,7 +715,7 @@ struct MainApp {
             try {
                 std::lock_guard<std::mutex> serial(backup_serial_mu);
                 aoni::Store store(aoni::Store::default_db_path());
-                aoni::WindowsCredentialStore creds;
+                auto creds = aoni::create_default_credential_store();
 
                 auto on_prog = [this, h](const aoni::BackupProgress& p) {
                     int pct = 0;
@@ -647,7 +745,7 @@ struct MainApp {
                     });
                 };
 
-                auto run = aoni::run_task(store, creds, task_id, on_prog, &cancel_active_backup);
+                auto run = aoni::run_task(store, *creds, task_id, on_prog, &cancel_active_backup);
                 final_msg = "Tarea \"" + run.task_name + "\" finalizada: " + run.summary.value_or(aoni::run_status_str(run.status));
             } catch (const std::exception& ex) {
                 final_msg = std::string("Error en tarea: ") + ex.what();
@@ -678,9 +776,9 @@ struct MainApp {
         if (!form) return std::nullopt;
         try {
             aoni::Store store(aoni::Store::default_db_path());
-            aoni::WindowsCredentialStore creds;
+            auto creds = aoni::create_default_credential_store();
             auto [cfg, key] = aoni::register_repository(
-                store, creds, form->name, form->path, form->zstd_level, form->min_free_bytes, form->existing_key);
+                store, *creds, form->name, form->path, form->zstd_level, form->min_free_bytes, form->existing_key);
             reload_db();
             aoni::gui::show_recovery_key_dialog(parent_win, font_ui, cfg.name, key);
             set_status("Destino \"" + cfg.name + "\" listo y cifrado.");
@@ -756,19 +854,20 @@ struct MainApp {
 
     void layout(int w, int h) {
         // 1. Top Toolbar (Chucao-inspired clean flat bar)
-        int tx = 44;
-        MoveWindow(btn_task_new, tx, 7, 86, 30, TRUE); tx += 92;
-        MoveWindow(btn_task_run, tx, 7, 102, 30, TRUE); tx += 108;
-        MoveWindow(btn_task_cancel, tx, 7, 86, 30, TRUE); tx += 98; // +divider gap
-        MoveWindow(btn_task_edit, tx, 7, 68, 30, TRUE); tx += 74;
-        MoveWindow(btn_task_del, tx, 7, 74, 30, TRUE); tx += 86;    // +divider gap
-        MoveWindow(btn_mode_explorer, tx, 7, 94, 30, TRUE); tx += 100;
-        MoveWindow(btn_mode_dests, tx, 7, 82, 30, TRUE); tx += 88;
-        MoveWindow(btn_run_export, tx, 7, 82, 30, TRUE); tx += 88;
-        MoveWindow(btn_run_import, tx, 7, 82, 30, TRUE);
+        int tx = 40;
+        MoveWindow(btn_task_new, tx, 7, 74, 30, TRUE); tx += 79;
+        MoveWindow(btn_task_run, tx, 7, 96, 30, TRUE); tx += 101;
+        MoveWindow(btn_task_cancel, tx, 7, 82, 30, TRUE); tx += 92; // +divider gap
+        MoveWindow(btn_task_edit, tx, 7, 58, 30, TRUE); tx += 63;
+        MoveWindow(btn_task_del, tx, 7, 66, 30, TRUE); tx += 76;    // +divider gap
+        MoveWindow(btn_mode_explorer, tx, 7, 86, 30, TRUE); tx += 91;
+        MoveWindow(btn_mode_dests, tx, 7, 74, 30, TRUE); tx += 79;
+        MoveWindow(btn_run_export, tx, 7, 72, 30, TRUE); tx += 77;
+        MoveWindow(btn_run_import, tx, 7, 72, 30, TRUE); tx += 82;  // +divider gap
+        MoveWindow(btn_service, tx, 7, 92, 30, TRUE);
 
-        MoveWindow(btn_theme, w - 98, 7, 86, 30, TRUE);
-        MoveWindow(chk_autostart, w - 260, 11, 154, 22, TRUE);
+        MoveWindow(btn_theme, w - 94, 7, 86, 30, TRUE);
+        MoveWindow(chk_autostart, w - 252, 11, 152, 22, TRUE);
 
         // 2. Bottom status bar
         int sy = h - STATUS_H;
@@ -865,22 +964,103 @@ struct MainApp {
 
     void start_scheduler_loop() {
         scheduler_thread = std::thread([this]() {
-            for (int i = 0; i < 15 && !stop_scheduler; ++i) std::this_thread::sleep_for(std::chrono::seconds(1));
+            int ticks_since_local_sched = 15;
+            HWND h = hwnd;
+            aoni::ServiceIpcClient client;
             while (!stop_scheduler) {
-                try {
-                    aoni::Store store(aoni::Store::default_db_path());
-                    auto all_tasks = store.list_tasks();
-                    int64_t now = aoni::now_unix_secs();
-                    for (const auto& t : all_tasks) {
-                        if (!t.enabled) continue;
-                        auto rlist = store.list_runs(t.id, 1);
-                        std::optional<int64_t> last_u = rlist.empty() ? std::nullopt : std::optional<int64_t>(rlist[0].started_unix);
-                        if (aoni::schedule_is_due(t.schedule, last_u, 0, now)) {
-                            run_task_async(t.id, true);
+                bool svc_running = aoni::is_service_running();
+                if (svc_running != service_running_cached) {
+                    post_ui(h, [this, svc_running]() { refresh_service_button_ui(svc_running); });
+                }
+
+                if (svc_running) {
+                    // Service owns scheduling; sync live progress & completion events into the GUI.
+                    if (auto snap = client.query_status(400)) {
+                        std::unordered_set<std::string> new_active(
+                            snap->active_task_ids.begin(), snap->active_task_ids.end());
+                        bool active_changed = false;
+                        {
+                            std::lock_guard<std::mutex> lk(active_mu);
+                            if (active_task_ids != new_active) {
+                                active_task_ids = std::move(new_active);
+                                active_changed = true;
+                            }
+                        }
+                        if (snap->progress.running) {
+                            const auto& p = snap->progress;
+                            std::ostringstream os;
+                            os << "[Servicio · " << p.destination_name << "] " << p.pct << "% · "
+                               << p.files_done << "/" << p.files_total << " arch · "
+                               << fmt_bytes(p.bytes_done) << "/" << fmt_bytes(p.bytes_total);
+                            if (!p.current_file.empty()) {
+                                std::string tail = p.current_file.size() > 42
+                                    ? "..." + p.current_file.substr(p.current_file.size() - 39)
+                                    : p.current_file;
+                                os << " · " << tail;
+                            }
+                            int pct = p.pct;
+                            std::string line = os.str();
+                            post_ui(h, [this, pct, line = std::move(line), active_changed]() {
+                                if (active_changed) refresh_tasks_lv();
+                                EnableWindow(btn_task_cancel, TRUE);
+                                ShowWindow(progress_bar, SW_SHOW);
+                                SendMessageW(progress_bar, PBM_SETPOS, pct, 0);
+                                set_status(line);
+                            });
+                        } else if (active_changed) {
+                            post_ui(h, [this]() {
+                                refresh_tasks_lv();
+                                EnableWindow(btn_task_cancel, FALSE);
+                                ShowWindow(progress_bar, SW_HIDE);
+                            });
+                        }
+
+                        if (snap->last_finished_seq != last_svc_seq) {
+                            bool first_sync = (last_svc_seq == 0);
+                            last_svc_seq = snap->last_finished_seq;
+                            if (!first_sync && !snap->last_finished_msg.empty()) {
+                                std::string fmsg = snap->last_finished_msg;
+                                {
+                                    std::lock_guard<std::mutex> lk(repo_cache_mu);
+                                    repo_cache.clear();
+                                }
+                                post_ui(h, [this, fmsg = std::move(fmsg)]() {
+                                    reload_db();
+                                    EnableWindow(btn_task_cancel, FALSE);
+                                    ShowWindow(progress_bar, SW_HIDE);
+                                    set_status(fmsg);
+                                });
+                            }
                         }
                     }
-                } catch (...) {}
-                for (int i = 0; i < 30 && !stop_scheduler; ++i) std::this_thread::sleep_for(std::chrono::seconds(1));
+                    for (int i = 0; i < 2 && !stop_scheduler; ++i) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(750));
+                    }
+                    ticks_since_local_sched = 0;
+                    continue;
+                }
+
+                // Standalone user-app mode: run local scheduler every 30s.
+                if (ticks_since_local_sched >= 30) {
+                    ticks_since_local_sched = 0;
+                    try {
+                        aoni::Store store(aoni::Store::default_db_path());
+                        auto all_tasks = store.list_tasks();
+                        int64_t now = aoni::now_unix_secs();
+                        for (const auto& t : all_tasks) {
+                            if (!t.enabled) continue;
+                            auto rlist = store.list_runs(t.id, 1);
+                            std::optional<int64_t> last_u = rlist.empty() ? std::nullopt : std::optional<int64_t>(rlist[0].started_unix);
+                            if (aoni::schedule_is_due(t.schedule, last_u, 0, now)) {
+                                run_task_async(t.id, true);
+                            }
+                        }
+                    } catch (...) {}
+                }
+                for (int i = 0; i < 2 && !stop_scheduler; ++i) {
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+                }
+                ticks_since_local_sched += 2;
             }
         });
     }
@@ -924,8 +1104,9 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     SetDCBrushColor(dc, app->pal.border);
                     FillRect(dc, &dv, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
                 };
-                draw_vdiv(335);
-                draw_vdiv(495);
+                draw_vdiv(307);
+                draw_vdiv(446);
+                draw_vdiv(775);
 
                 // 1px divider under toolbar
                 RECT line_top{0, tb_h - 1, w, tb_h};
@@ -997,7 +1178,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             using aoni::gui::FlatBtnVariant;
             FlatBtnVariant var = FlatBtnVariant::Secondary;
             bool active_nav = false;
-            if (id == ID_BTN_TASK_NEW || id == ID_BTN_DEST_NEW || id == ID_BTN_EXP_NEWREPO) {
+            if (id == ID_BTN_TASK_NEW || id == ID_BTN_DEST_NEW || id == ID_BTN_EXP_NEWREPO ||
+                (id == ID_BTN_SERVICE && app->service_running_cached)) {
                 var = FlatBtnVariant::Primary;
             } else if (id == ID_BTN_TASK_CANCEL || id == ID_BTN_TASK_DEL || id == ID_BTN_DEST_DEL ||
                        (id == ID_BTN_EXP_MOUNT && app->webdav_mount && app->webdav_mount->is_running())) {
@@ -1008,7 +1190,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (id == ID_BTN_MODE_DESTS) {
                 var = FlatBtnVariant::NavTab;
                 active_nav = (app->right_mode == RightMode::Destinations);
-            } else if (id == ID_BTN_THEME || id == ID_BTN_TASK_RUN || id == ID_BTN_TASK_EDIT || id == ID_BTN_RUN_EXPORT || id == ID_BTN_RUN_IMPORT) {
+            } else if (id == ID_BTN_THEME || id == ID_BTN_TASK_RUN || id == ID_BTN_TASK_EDIT ||
+                       id == ID_BTN_RUN_EXPORT || id == ID_BTN_RUN_IMPORT || id == ID_BTN_SERVICE) {
                 var = FlatBtnVariant::Ghost;
             }
             aoni::gui::paint_flat_button(*dis, app->pal, var, active_nav, app->font_ui, app->font_bold);
@@ -1218,7 +1401,47 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             } else if (id == ID_BTN_TASK_CANCEL) {
                 app->cancel_active_backup.store(true, std::memory_order_relaxed);
+                if (app->service_running_cached) {
+                    std::thread([]() {
+                        aoni::ServiceIpcClient client;
+                        std::string err;
+                        client.trigger_cancel(err, 1500);
+                    }).detach();
+                }
                 app->set_status("Cancelando backup en curso...");
+            } else if (id == ID_BTN_SERVICE) {
+                auto st = aoni::query_service_state();
+                HMENU menu = CreatePopupMenu();
+                std::wstring hdr_lbl = L"Estado: ";
+                switch (st) {
+                    case aoni::ServiceState::Running: hdr_lbl += L"En ejecución (VSS automático)"; break;
+                    case aoni::ServiceState::Stopped: hdr_lbl += L"Instalado (detenido)"; break;
+                    case aoni::ServiceState::Pending: hdr_lbl += L"En transición..."; break;
+                    default: hdr_lbl += L"No instalado (modo aplicación)"; break;
+                }
+                AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, hdr_lbl.c_str());
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                if (st == aoni::ServiceState::NotInstalled) {
+                    AppendMenuW(menu, MF_STRING, ID_SVC_INSTALL, L"Instalar e iniciar servicio de Windows (Admin)...");
+                } else if (st == aoni::ServiceState::Stopped) {
+                    AppendMenuW(menu, MF_STRING, ID_SVC_START, L"Iniciar servicio (Admin)...");
+                    AppendMenuW(menu, MF_STRING, ID_SVC_UNINSTALL, L"Desinstalar servicio (Admin)...");
+                } else {
+                    AppendMenuW(menu, MF_STRING, ID_SVC_STOP, L"Detener servicio (Admin)...");
+                    AppendMenuW(menu, MF_STRING, ID_SVC_UNINSTALL, L"Desinstalar servicio (Admin)...");
+                }
+                RECT br{};
+                GetWindowRect(app->btn_service, &br);
+                TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN, br.left, br.bottom + 2, 0, hwnd, nullptr);
+                DestroyMenu(menu);
+            } else if (id == ID_SVC_INSTALL) {
+                app->run_service_admin_action(L"service-install", "Instalando servicio AoniBackupService");
+            } else if (id == ID_SVC_START) {
+                app->run_service_admin_action(L"service-start", "Iniciando servicio AoniBackupService");
+            } else if (id == ID_SVC_STOP) {
+                app->run_service_admin_action(L"service-stop", "Deteniendo servicio AoniBackupService");
+            } else if (id == ID_SVC_UNINSTALL) {
+                app->run_service_admin_action(L"service-uninstall", "Desinstalando servicio AoniBackupService");
             } else if (id == ID_BTN_TASK_DEL) {
                 if (const auto* t = app->find_selected_task()) {
                     std::string tid = t->id, tname = t->name;
@@ -1376,9 +1599,9 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         auto res = aoni::ImporterRegistry::default_registry().import_file(
                             fs::path(aoni::utf8_to_wide(*src)));
                         if (res.tasks.empty()) {
-                            std::string msg = "No se encontraron tareas para importar en el archivo seleccionado.";
-                            if (!res.warnings.empty()) msg += "\n\n" + res.warnings.front();
-                            MessageBoxW(hwnd, aoni::utf8_to_wide(msg).c_str(), L"Importar tareas", MB_ICONINFORMATION);
+                            std::string empty_msg = "No se encontraron tareas para importar en el archivo seleccionado.";
+                            if (!res.warnings.empty()) empty_msg += "\n\n" + res.warnings.front();
+                            MessageBoxW(hwnd, aoni::utf8_to_wide(empty_msg).c_str(), L"Importar tareas", MB_ICONINFORMATION);
                             return 0;
                         }
                         auto chosen = aoni::gui::show_import_tasks_dialog(
@@ -1501,6 +1724,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.btn_mode_dests = make_btn(L"Destinos", ID_BTN_MODE_DESTS, WS_VISIBLE);
     app.btn_run_export = make_btn(L"Exportar", ID_BTN_RUN_EXPORT, WS_VISIBLE);
     app.btn_run_import = make_btn(L"Importar", ID_BTN_RUN_IMPORT, WS_VISIBLE);
+    app.service_running_cached = aoni::is_service_running();
+    app.btn_service = make_btn(app.service_running_cached ? L"● Servicio" : L"Servicio", ID_BTN_SERVICE, WS_VISIBLE);
     app.chk_autostart = CreateWindowW(L"BUTTON", L"Iniciar con Windows", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 160, 22, app.hwnd, reinterpret_cast<HMENU>(ID_CHK_AUTOSTART), hinst, nullptr);
     SendMessageW(app.chk_autostart, BM_SETCHECK, aoni::gui::get_autostart() ? BST_CHECKED : BST_UNCHECKED, 0);
     app.btn_theme = make_btn(L"☾ Oscuro", ID_BTN_THEME, WS_VISIBLE);

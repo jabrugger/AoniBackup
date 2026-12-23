@@ -16,7 +16,10 @@ class Store {
 public:
     explicit Store(const std::filesystem::path& db_path);
     static Store open_in_memory();
+    static std::filesystem::path user_db_path();
+    static std::filesystem::path service_db_path();
     static std::filesystem::path default_db_path();
+    static void ensure_service_data_dir_acls();
 
     ~Store();
     Store(Store&& other) noexcept;

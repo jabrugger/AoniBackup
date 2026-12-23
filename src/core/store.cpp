@@ -1,6 +1,9 @@
 #include "core/store.hpp"
 #include "core/crypto.hpp"
+#include "core/service.hpp"
 
+#include <aclapi.h>
+#include <sddl.h>
 #include <shlobj.h>
 #include <sqlite3.h>
 
@@ -60,7 +63,7 @@ Store Store::open_in_memory() {
     return Store(db);
 }
 
-fs::path Store::default_db_path() {
+fs::path Store::user_db_path() {
     PWSTR local_app = nullptr;
     fs::path base;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local_app))) {
@@ -70,6 +73,62 @@ fs::path Store::default_db_path() {
         base = fs::temp_directory_path();
     }
     return base / L"AoniBackup" / L"aoni.db";
+}
+
+fs::path Store::service_db_path() {
+    PWSTR prog_data = nullptr;
+    fs::path base;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &prog_data))) {
+        base = fs::path(prog_data);
+        CoTaskMemFree(prog_data);
+    } else {
+        base = fs::path(L"C:\\ProgramData");
+    }
+    return base / L"AoniBackup" / L"aoni.db";
+}
+
+fs::path Store::default_db_path() {
+    if (is_running_as_service() || is_service_installed()) {
+        return service_db_path();
+    }
+    return user_db_path();
+}
+
+void Store::ensure_service_data_dir_acls() {
+    fs::path root = service_db_path().parent_path();
+    fs::path keys = root / L"keys";
+
+    // Explicit DACL: SYSTEM full, Administrators full, Authenticated Users modify/rw
+    // so both Session 0 service and interactive non-elevated GUI share SQLite WAL + DPAPI keys.
+    const wchar_t* sddl = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;AU)";
+    PSECURITY_DESCRIPTOR psd = nullptr;
+    SECURITY_ATTRIBUTES sa{};
+    SECURITY_ATTRIBUTES* psa = nullptr;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &psd, nullptr)) {
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = psd;
+        sa.bInheritHandle = FALSE;
+        psa = &sa;
+    }
+
+    CreateDirectoryW(root.c_str(), psa);
+    CreateDirectoryW(keys.c_str(), psa);
+
+    if (psd) {
+        BOOL dacl_present = FALSE, dacl_defaulted = FALSE;
+        PACL dacl = nullptr;
+        if (GetSecurityDescriptorDacl(psd, &dacl_present, &dacl, &dacl_defaulted) && dacl_present) {
+            SetNamedSecurityInfoW(
+                const_cast<LPWSTR>(root.c_str()), SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                nullptr, nullptr, dacl, nullptr);
+            SetNamedSecurityInfoW(
+                const_cast<LPWSTR>(keys.c_str()), SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                nullptr, nullptr, dacl, nullptr);
+        }
+        LocalFree(psd);
+    }
 }
 
 Store::~Store() {
