@@ -44,6 +44,9 @@ public:
     void append_log(const std::string& run_id, const std::string& level, const std::string& message);
     std::vector<LogEntry> list_logs(const std::string& run_id) const;
 
+    std::optional<std::string> get_setting(const std::string& key) const;
+    void set_setting(const std::string& key, const std::string& value);
+
     ConfigExportBundle export_config() const;
 
 private:

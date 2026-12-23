@@ -56,6 +56,8 @@ struct ServiceStatusSnapshot {
     ServiceProgressInfo progress;
     uint64_t last_finished_seq = 0;
     std::string last_finished_msg;
+    std::string last_finished_status;
+    std::string last_finished_task;
 };
 
 // ---- SCM & runtime mode helpers ----
@@ -114,6 +116,8 @@ private:
     ServiceProgressInfo progress_;
     uint64_t last_finished_seq_ = 0;
     std::string last_finished_msg_;
+    std::string last_finished_status_;
+    std::string last_finished_task_;
 
     std::mutex backup_serial_mu_;
 

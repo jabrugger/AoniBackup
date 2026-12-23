@@ -211,6 +211,10 @@ void Store::migrate() {
         "  level TEXT NOT NULL,"
         "  message TEXT NOT NULL,"
         "  FOREIGN KEY (run_id) REFERENCES task_runs(id) ON DELETE CASCADE"
+        ");"
+        "CREATE TABLE IF NOT EXISTS app_settings ("
+        "  key TEXT PRIMARY KEY,"
+        "  value TEXT NOT NULL"
         ");");
 
     // Idempotent schema upgrades for databases created by earlier prototypes
@@ -405,6 +409,24 @@ std::vector<LogEntry> Store::list_logs(const std::string& run_id) const {
         out.push_back(std::move(e));
     }
     return out;
+}
+
+std::optional<std::string> Store::get_setting(const std::string& key) const {
+    Stmt st(db_, "SELECT value FROM app_settings WHERE key=?1");
+    st.bind_text(1, key);
+    if (sqlite3_step(st.s) == SQLITE_ROW) {
+        return st.col_text(0);
+    }
+    return std::nullopt;
+}
+
+void Store::set_setting(const std::string& key, const std::string& value) {
+    Stmt st(db_,
+        "INSERT INTO app_settings (key, value) VALUES (?1, ?2) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
+    st.bind_text(1, key);
+    st.bind_text(2, value);
+    sqlite3_step(st.s);
 }
 
 ConfigExportBundle Store::export_config() const {

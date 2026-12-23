@@ -31,6 +31,7 @@
 | **Energía** | **KeepAwake (`SetThreadExecutionState`)** | Nativo Windows | Evita suspensión del sistema durante respaldos activos. |
 | **Montaje virtual sin extracción** | **WebDAV local RFC 4918 (`ws2_32`)** | Nativo Windows | Servidor solo lectura en `127.0.0.1` expuesto al Explorador como `\\localhost@<puerto>\aoni`. |
 | **Servicio de Windows (modo dual)** | **Windows SCM + Named Pipe + DPAPI Machine (`crypt32`)** | Nativo Windows | Ejecución en Session 0 sin sesión iniciada + VSS automático sin UAC; GUI se conecta por pipe local. |
+| **Notificaciones** | **Bandeja Win32 + WinHTTP (`winhttp`)** | Nativo Windows | Avisos de escritorio y alertas HTTP/JSON webhook configurables con **0 KB** de librerías externas. |
 
 ---
 
@@ -45,7 +46,7 @@
 | `chunker.hpp/.cpp` | FastCDC por contenido, hashing BLAKE3 SIMD y compresión `ZstdCompressor` reutilizable por hilo. |
 | `vss.hpp/.cpp` | `VssSnapshotSet` RAII sobre `IVssBackupComponents` (`VSS_CTX_BACKUP`, `VSS_BT_COPY`, `DeleteSnapshots(VSS_OBJECT_SNAPSHOT_SET)`), extracción de raíz de volumen local fijo, detección de elevación y traducción transparente de rutas (`translate_path` / `untranslate_path`). |
 | `repo.hpp/.cpp` | Motor `AoniRepo v1`: inicialización, apertura indexada en memoria, backup multihilo con skip incremental por metadatos, `ProgressCallback`, cancelación cooperativa, `files_failed`, `read_file_bytes` (0 escrituras en disco), `extract_file_ephemeral`, `restore`, `delete_snapshots_and_prune` y `check`. |
-| `store.hpp/.cpp` | Persistencia SQLite3 (modo WAL, `busy_timeout`, foreign keys) para repositorios, tareas, historial de ejecuciones, logs y exportación sin secretos con SHA-256; migraciones idempotentes vía `ensure_column`. |
+| `store.hpp/.cpp` | Persistencia SQLite3 (modo WAL, `busy_timeout`, foreign keys) para repositorios, tareas, historial de ejecuciones, logs, ajustes (`app_settings`) y exportación sin secretos con SHA-256; migraciones idempotentes vía `ensure_column`. |
 | `preflight.hpp/.cpp` | Verificaciones previas por destino (accesibilidad, escritura, repositorio inicializado y espacio libre mínimo). |
 | `hooks.hpp/.cpp` | Ejecución de hooks Pre/Post-Backup con timeout y soporte de códigos de salida (`0` OK, `2` Parcial, otro error). |
 | `retention.hpp/.cpp` | Cálculo de retención: días mínimos diarios + *N* versiones mensuales distintas por `tree_id` real. |
@@ -55,6 +56,7 @@
 | `webdav.hpp/.cpp` | `WebDavMount`: servidor WebDAV RFC 4918 estrictamente solo lectura en `127.0.0.1` (puerto efímero) con árbol `VNode` en memoria y streaming directo de a 2 MiB desde los chunks cifrados. |
 | `importers.hpp/.cpp` | Interfaz extensible `ImportProvider`, `ImporterRegistry` con autodetección por contenido/extensión, lector de archivos con autodetección de encoding (UTF-8, UTF-16 LE/BE BOM, CP_ACP) y parser XML liviano propio. |
 | `service.hpp/.cpp` | Modo **Servicio de Windows** (`AoniBackupService`): ciclo de vida SCM, migración inicial a `%ProgramData%\AoniBackup`, `ServiceEngine` (scheduler + ejecutor + Named Pipe JSON `\\.\pipe\AoniBackupService`) y `ServiceIpcClient`. |
+| `notify.hpp/.cpp` | Filtrado por nivel (`Never`, `ErrorsOnly`, `ErrorsAndPartial`, `Always`), persistencia en `app_settings` y envío de webhooks HTTP/JSON vía WinHTTP nativo. |
 
 ### Interfaz Gráfica (`AoniBackup.exe` — `src/gui/`), CLI (`aoni.exe` — `src/cli/`) y Tests (`tests/`)
 
@@ -66,7 +68,7 @@
 | `src/gui/theme.hpp` | Paletas Claro/Oscuro (`UiPalette`), integración DWM para barra de título Windows 11 y botones planos `BS_OWNERDRAW` (`Primary`, `Secondary`, `Danger`, `NavTab`, `Ghost`, `SidebarItem`, `SidebarSub`, `TopBarGhost`, `TopBarPrimary`). |
 | `src/gui/aoni.rc`, `resource.h`, `AoniBackup.manifest` | Icono multiresolución (`16/32/48/64` DIB + `256` PNG) y manifiesto Common Controls v6 / DPI. |
 | `src/cli/main.cpp` | Subcomandos: `bench`, `check [--read-data]`, `import-preview <archivo>`, `service-install`, `service-uninstall`, `service-start`, `service-stop`, `service-status`, `--service` y `--service-console`. |
-| `tests/main.cpp` | Suite de 11 pruebas unitarias y de integración (`aoni_tests.exe`). |
+| `tests/main.cpp` | Suite de 12 pruebas unitarias y de integración (`aoni_tests.exe`). |
 
 ---
 
@@ -173,7 +175,7 @@ aoni service-start | service-stop | service-status
 aoni --service | --service-console
 ```
 
-### Tests automatizados (11/11)
+### Tests automatizados (12/12)
 
 1. `crypto_and_recovery_key` — AES-256-GCM, PBKDF2 y formato/validación de Recovery Key.
 2. `chunker_and_zstd` — FastCDC, BLAKE3 y compresión Zstd reutilizable.
@@ -186,3 +188,4 @@ aoni --service | --service-console
 9. `webdav_readonly_mount` — `OPTIONS`, `PROPFIND`, `GET`, `Range` (`206`), `PUT` (`403`) y `404` sobre un repositorio cifrado real.
 10. `importers` — Cobian Reflector XML, Cobian Gravity 11 UTF-16 LE BOM en disco, KLS Backup XML y round-trip de AoniBackup JSON.
 11. `service_vault_and_ipc` — `MachineDpapiCredentialStore` (sin texto plano en disco) y ejecución end-to-end de `ServiceEngine` + `ServiceIpcClient` sobre Named Pipe real.
+12. `notifications_and_webhook` — matriz de niveles de alerta, persistencia en `app_settings` (excluida del export) y envío POST JSON real vía WinHTTP contra servidor loopback local.

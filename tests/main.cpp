@@ -3,6 +3,7 @@
 #include "core/hooks.hpp"
 #include "core/importers.hpp"
 #include "core/models.hpp"
+#include "core/notify.hpp"
 #include "core/preflight.hpp"
 #include "core/repo.hpp"
 #include "core/retention.hpp"
@@ -705,6 +706,130 @@ static void test_service_vault_and_ipc() {
     std::cout << "  [OK] service_vault_and_ipc\n";
 }
 
+static void test_notifications_and_webhook() {
+    // 1. Level filtering matrix
+    REQUIRE(!aoni::should_notify(aoni::NotifyLevel::Never, aoni::RunStatus::Failed));
+    REQUIRE(!aoni::should_notify(aoni::NotifyLevel::ErrorsOnly, aoni::RunStatus::Success));
+    REQUIRE(!aoni::should_notify(aoni::NotifyLevel::ErrorsOnly, aoni::RunStatus::Partial));
+    REQUIRE(aoni::should_notify(aoni::NotifyLevel::ErrorsOnly, aoni::RunStatus::Failed));
+    REQUIRE(!aoni::should_notify(aoni::NotifyLevel::ErrorsAndPartial, aoni::RunStatus::Success));
+    REQUIRE(aoni::should_notify(aoni::NotifyLevel::ErrorsAndPartial, aoni::RunStatus::Partial));
+    REQUIRE(aoni::should_notify(aoni::NotifyLevel::ErrorsAndPartial, aoni::RunStatus::Failed));
+    REQUIRE(aoni::should_notify(aoni::NotifyLevel::Always, aoni::RunStatus::Success));
+    REQUIRE(!aoni::should_notify(aoni::NotifyLevel::Always, aoni::RunStatus::Cancelled));
+    REQUIRE(!aoni::should_notify(aoni::NotifyLevel::Always, aoni::RunStatus::Running));
+
+    // 2. Settings round-trip in SQLite app_settings & absent from export_config()
+    {
+        auto store = aoni::Store::open_in_memory();
+        aoni::NotificationConfig cfg;
+        cfg.desktop_toast = false;
+        cfg.level = aoni::NotifyLevel::Always;
+        cfg.webhook_enabled = true;
+        cfg.webhook_url = "https://hooks.example.invalid/notify";
+        cfg.webhook_auth_header = "Bearer super-secret-token";
+        cfg.timeout_ms = 5000;
+        aoni::save_notification_config(store, cfg);
+
+        auto loaded = aoni::load_notification_config(store);
+        REQUIRE(!loaded.desktop_toast);
+        REQUIRE(loaded.level == aoni::NotifyLevel::Always);
+        REQUIRE(loaded.webhook_enabled);
+        REQUIRE(loaded.webhook_url == cfg.webhook_url);
+        REQUIRE(loaded.webhook_auth_header == cfg.webhook_auth_header);
+        REQUIRE(loaded.timeout_ms == 5000);
+
+        auto bundle = store.export_config();
+        REQUIRE(bundle.repositories.empty());
+        REQUIRE(bundle.tasks.empty());
+    }
+
+    // 3. Real WinHTTP POST JSON webhook against a local loopback server
+    {
+        WSADATA wsa{};
+        REQUIRE(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+        SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        REQUIRE(srv != INVALID_SOCKET);
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        addr.sin_port = 0;
+        REQUIRE(bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        REQUIRE(listen(srv, 1) == 0);
+
+        int addr_len = sizeof(addr);
+        REQUIRE(getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &addr_len) == 0);
+        uint16_t port = ntohs(addr.sin_port);
+
+        std::string captured;
+        std::thread server_thread([srv, &captured]() {
+            SOCKET cli = accept(srv, nullptr, nullptr);
+            if (cli != INVALID_SOCKET) {
+                char buf[4096];
+                size_t content_len = 0;
+                size_t header_end = std::string::npos;
+                for (;;) {
+                    int n = recv(cli, buf, sizeof(buf), 0);
+                    if (n <= 0) break;
+                    captured.append(buf, buf + n);
+                    if (header_end == std::string::npos) {
+                        header_end = captured.find("\r\n\r\n");
+                        if (header_end != std::string::npos) {
+                            std::string hdrs = captured.substr(0, header_end);
+                            std::string lower = hdrs;
+                            std::transform(lower.begin(), lower.end(), lower.begin(),
+                                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                            size_t clp = lower.find("content-length:");
+                            if (clp != std::string::npos) {
+                                content_len = static_cast<size_t>(std::strtoul(lower.c_str() + clp + 15, nullptr, 10));
+                            }
+                        }
+                    }
+                    if (header_end != std::string::npos && captured.size() >= header_end + 4 + content_len) {
+                        break;
+                    }
+                }
+                const char* resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+                send(cli, resp, static_cast<int>(strlen(resp)), 0);
+                closesocket(cli);
+            }
+            closesocket(srv);
+        });
+
+        aoni::TaskRunRecord run;
+        run.id = "run-hook-1";
+        run.task_id = "task-hook-1";
+        run.task_name = "RespaldoNocturno";
+        run.status = aoni::RunStatus::Failed;
+        run.summary = "0/1 destination(s) succeeded (failed)";
+        run.started_at = aoni::now_utc_iso();
+        run.finished_at = run.started_at;
+        auto payload = aoni::build_webhook_payload(run, "TEST-PC");
+
+        std::string url = "http://127.0.0.1:" + std::to_string(port) + "/aoni-hook";
+        auto res = aoni::send_webhook_json(url, payload, "Bearer test-secret-123", 4000);
+        server_thread.join();
+        WSACleanup();
+
+        if (!res.ok) {
+            std::cerr << "webhook failed: " << res.error << " (status=" << res.http_status << ")\n";
+        }
+        REQUIRE(res.ok && res.http_status == 200);
+        REQUIRE(captured.find("POST /aoni-hook") != std::string::npos);
+        REQUIRE(captured.find("Bearer test-secret-123") != std::string::npos);
+        REQUIRE(captured.find("application/json") != std::string::npos);
+        auto bpos = captured.find("\r\n\r\n");
+        REQUIRE(bpos != std::string::npos);
+        auto parsed = nlohmann::json::parse(captured.substr(bpos + 4));
+        REQUIRE(parsed.value("app", "") == "AoniBackup");
+        REQUIRE(parsed.value("status", "") == "failed");
+        REQUIRE(parsed.value("task_name", "") == "RespaldoNocturno");
+    }
+
+    std::cout << "  [OK] notifications_and_webhook\n";
+}
+
 int main() {
     try {
         std::cout << "Running AoniBackup C++20 x64 test suite...\n";
@@ -719,7 +844,8 @@ int main() {
         test_webdav_readonly_mount();
         test_importers();
         test_service_vault_and_ipc();
-        std::cout << "ALL 11 TEST SUITES PASSED!\n";
+        test_notifications_and_webhook();
+        std::cout << "ALL 12 TEST SUITES PASSED!\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "TEST FAILED: " << ex.what() << "\n";

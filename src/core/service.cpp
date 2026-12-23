@@ -357,6 +357,8 @@ void ServiceEngine::dispatch_task(const std::string& task_id) {
 
     std::thread([this, task_id]() {
         std::string final_msg;
+        std::string final_status = "failed";
+        std::string final_task = task_id;
         try {
             std::lock_guard<std::mutex> serial(backup_serial_mu_);
             Store store(db_path_);
@@ -380,8 +382,10 @@ void ServiceEngine::dispatch_task(const std::string& task_id) {
                 progress_.current_file = p.current_file;
             };
             auto run = run_task(store, *creds_, task_id, on_prog, &cancel_active_);
+            final_status = run_status_str(run.status);
+            final_task = run.task_name;
             final_msg = "Tarea \"" + run.task_name + "\" finalizada: " +
-                        run.summary.value_or(run_status_str(run.status));
+                        run.summary.value_or(final_status);
         } catch (const std::exception& ex) {
             final_msg = std::string("Error en servicio: ") + ex.what();
         }
@@ -393,6 +397,8 @@ void ServiceEngine::dispatch_task(const std::string& task_id) {
         }
         ++last_finished_seq_;
         last_finished_msg_ = std::move(final_msg);
+        last_finished_status_ = std::move(final_status);
+        last_finished_task_ = std::move(final_task);
     }).detach();
 }
 
@@ -412,6 +418,8 @@ std::string ServiceEngine::handle_request(const std::string& json_line) {
             {"active_task_ids", active},
             {"last_finished_seq", last_finished_seq_},
             {"last_finished_msg", last_finished_msg_},
+            {"last_finished_status", last_finished_status_},
+            {"last_finished_task", last_finished_task_},
             {"progress", {
                 {"running", progress_.running},
                 {"task_id", progress_.task_id},
@@ -650,6 +658,8 @@ std::optional<ServiceStatusSnapshot> ServiceIpcClient::query_status(uint32_t tim
     s.elevated = j.value("elevated", false);
     s.last_finished_seq = j.value("last_finished_seq", uint64_t{0});
     s.last_finished_msg = j.value("last_finished_msg", "");
+    s.last_finished_status = j.value("last_finished_status", "");
+    s.last_finished_task = j.value("last_finished_task", "");
     if (j.contains("active_task_ids") && j["active_task_ids"].is_array()) {
         s.active_task_ids = j["active_task_ids"].get<std::vector<std::string>>();
     }

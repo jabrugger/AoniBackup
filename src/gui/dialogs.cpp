@@ -1316,4 +1316,168 @@ std::optional<std::vector<TaskConfig>> show_import_tasks_dialog(
     return std::nullopt;
 }
 
+// ---- Notifications Configuration Dialog ----
+
+namespace {
+
+struct NotifyDlgState {
+    bool running = true;
+    bool accepted = false;
+    NotificationConfig result;
+
+    HWND chk_toast = nullptr;
+    HWND cb_level = nullptr;
+    HWND chk_webhook = nullptr;
+    HWND edit_url = nullptr;
+    HWND edit_auth = nullptr;
+    HWND btn_test = nullptr;
+};
+
+LRESULT CALLBACK notify_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<NotifyDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_COMMAND: {
+            if (!st) break;
+            int id = LOWORD(wp);
+            if (id == 501) { // Probar webhook
+                std::string url = get_win_text(st->edit_url);
+                std::string auth = get_win_text(st->edit_auth);
+                if (url.empty()) {
+                    MessageBoxW(hwnd, L"Ingresá una URL http:// o https:// para probar el webhook.", L"Notificaciones", MB_ICONWARNING);
+                    return 0;
+                }
+                EnableWindow(st->btn_test, FALSE);
+                nlohmann::json test_payload = {
+                    {"event", "test"},
+                    {"app", "AoniBackup"},
+                    {"status", "test"},
+                    {"text", "Prueba de notificación desde AoniBackup"},
+                };
+                auto res = send_webhook_json(url, test_payload, auth, 8000);
+                EnableWindow(st->btn_test, TRUE);
+                if (res.ok) {
+                    std::wstring ok_msg = L"Webhook enviado correctamente (HTTP " + std::to_wstring(res.http_status) + L").";
+                    MessageBoxW(hwnd, ok_msg.c_str(), L"Notificaciones", MB_ICONINFORMATION);
+                } else {
+                    std::wstring err_msg = L"Error al enviar webhook:\n" + utf8_to_wide(res.error);
+                    MessageBoxW(hwnd, err_msg.c_str(), L"Notificaciones", MB_ICONERROR);
+                }
+                return 0;
+            } else if (id == IDOK) {
+                bool want_wh = (SendMessageW(st->chk_webhook, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                std::string url = get_win_text(st->edit_url);
+                if (want_wh && url.empty()) {
+                    MessageBoxW(hwnd, L"Ingresá la URL del webhook o desactivá la opción.", L"Notificaciones", MB_ICONWARNING);
+                    return 0;
+                }
+                st->result.desktop_toast = (SendMessageW(st->chk_toast, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                int sel = static_cast<int>(SendMessageW(st->cb_level, CB_GETCURSEL, 0, 0));
+                switch (sel) {
+                    case 0: st->result.level = NotifyLevel::ErrorsAndPartial; break;
+                    case 1: st->result.level = NotifyLevel::ErrorsOnly; break;
+                    case 2: st->result.level = NotifyLevel::Always; break;
+                    default: st->result.level = NotifyLevel::Never; break;
+                }
+                st->result.webhook_enabled = want_wh;
+                st->result.webhook_url = std::move(url);
+                st->result.webhook_auth_header = get_win_text(st->edit_auth);
+                st->accepted = true;
+                st->running = false;
+                return 0;
+            } else if (id == IDCANCEL) {
+                st->running = false;
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            if (st) st->running = false;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+std::optional<NotificationConfig> show_notifications_dialog(
+    HWND owner,
+    HFONT font,
+    const NotificationConfig& current) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = notify_dlg_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"AoniNotifyDlg";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+
+    NotifyDlgState st;
+    st.result = current;
+
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"AoniNotifyDlg", L"Configuración de notificaciones",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        0, 0, 540, 344, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
+
+    int y = 16;
+    st.chk_toast = CreateWindowW(
+        L"BUTTON", L"Mostrar notificaciones de escritorio (Windows)",
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+        18, y, 480, 22, dlg, nullptr, nullptr, nullptr);
+    SendMessageW(st.chk_toast, BM_SETCHECK, current.desktop_toast ? BST_CHECKED : BST_UNCHECKED, 0);
+    y += 34;
+
+    CreateWindowW(L"STATIC", L"Cuándo notificar:", WS_CHILD | WS_VISIBLE, 18, y + 3, 120, 18, dlg, nullptr, nullptr, nullptr);
+    st.cb_level = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_TABSTOP, 144, y, 360, 140, dlg, nullptr, nullptr, nullptr);
+    SendMessageW(st.cb_level, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Errores y respaldos parciales (recomendado)"));
+    SendMessageW(st.cb_level, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Solo ante errores"));
+    SendMessageW(st.cb_level, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Siempre (incluye exitosos)"));
+    SendMessageW(st.cb_level, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Desactivadas"));
+    int cur_sel = 0;
+    if (current.level == NotifyLevel::ErrorsOnly) cur_sel = 1;
+    else if (current.level == NotifyLevel::Always) cur_sel = 2;
+    else if (current.level == NotifyLevel::Never) cur_sel = 3;
+    SendMessageW(st.cb_level, CB_SETCURSEL, cur_sel, 0);
+    y += 38;
+
+    st.chk_webhook = CreateWindowW(
+        L"BUTTON", L"Enviar alerta por Webhook HTTP/JSON",
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+        18, y, 480, 22, dlg, nullptr, nullptr, nullptr);
+    SendMessageW(st.chk_webhook, BM_SETCHECK, current.webhook_enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+    y += 30;
+
+    CreateWindowW(L"STATIC", L"URL del Webhook (http:// o https://):", WS_CHILD | WS_VISIBLE, 18, y, 480, 18, dlg, nullptr, nullptr, nullptr);
+    y += 20;
+    st.edit_url = CreateWindowExW(
+        WS_EX_CLIENTEDGE, L"EDIT", utf8_to_wide(current.webhook_url).c_str(),
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
+        18, y, 486, 24, dlg, nullptr, nullptr, nullptr);
+    y += 34;
+
+    CreateWindowW(L"STATIC", L"Cabecera Authorization (opcional, ej: Bearer ...):", WS_CHILD | WS_VISIBLE, 18, y, 480, 18, dlg, nullptr, nullptr, nullptr);
+    y += 20;
+    st.edit_auth = CreateWindowExW(
+        WS_EX_CLIENTEDGE, L"EDIT", utf8_to_wide(current.webhook_auth_header).c_str(),
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
+        18, y, 486, 24, dlg, nullptr, nullptr, nullptr);
+    y += 40;
+
+    st.btn_test = CreateWindowW(L"BUTTON", L"Probar webhook", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 18, y, 130, 28, dlg, reinterpret_cast<HMENU>(501), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 294, y, 100, 28, dlg, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Guardar", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, 404, y, 100, 28, dlg, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
+
+    set_font_all(dlg, font);
+    center_window(dlg, owner);
+    run_modal_loop(dlg, owner, st.running);
+
+    if (st.accepted) return st.result;
+    return std::nullopt;
+}
+
 } // namespace aoni::gui

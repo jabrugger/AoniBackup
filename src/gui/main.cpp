@@ -1,6 +1,7 @@
 #include "core/crypto.hpp"
 #include "core/importers.hpp"
 #include "core/models.hpp"
+#include "core/notify.hpp"
 #include "core/repo.hpp"
 #include "core/runner.hpp"
 #include "core/scheduler.hpp"
@@ -68,6 +69,7 @@ enum ControlIds : int {
     ID_BTN_NAV_DESTS = 1007,
     ID_BTN_RUN_IMPORT = 1011,
     ID_BTN_RUN_EXPORT = 1008,
+    ID_BTN_NOTIFICATIONS = 1013,
 
     // Dashboard action bar
     ID_BTN_TASK_NEW = 1001,
@@ -247,6 +249,7 @@ struct MainApp {
     HWND btn_nav_dests = nullptr;
     HWND btn_run_import = nullptr;
     HWND btn_run_export = nullptr;
+    HWND btn_notifications = nullptr;
 
     // Bottom status bar
     HWND status_bar = nullptr;
@@ -307,6 +310,27 @@ struct MainApp {
     void set_status(const std::string& msg) {
         std::wstring w = L"  " + aoni::utf8_to_wide(msg);
         SetWindowTextW(status_bar, w.c_str());
+    }
+
+    void show_desktop_notification(const std::string& title, const std::string& body, aoni::RunStatus status) {
+        if (!tray_added) return;
+        try {
+            aoni::Store store(aoni::Store::default_db_path());
+            auto cfg = aoni::load_notification_config(store);
+            if (!cfg.desktop_toast || !aoni::should_notify(cfg.level, status)) return;
+        } catch (...) {
+            return;
+        }
+        NOTIFYICONDATAW info = nid;
+        info.uFlags = NIF_INFO;
+        std::wstring wt = aoni::utf8_to_wide(title);
+        std::wstring wb = aoni::utf8_to_wide(body);
+        wcsncpy_s(info.szInfoTitle, wt.c_str(), _TRUNCATE);
+        wcsncpy_s(info.szInfo, wb.c_str(), _TRUNCATE);
+        if (status == aoni::RunStatus::Failed) info.dwInfoFlags = NIIF_ERROR;
+        else if (status == aoni::RunStatus::Partial) info.dwInfoFlags = NIIF_WARNING;
+        else info.dwInfoFlags = NIIF_INFO;
+        Shell_NotifyIconW(NIM_MODIFY, &info);
     }
 
     const aoni::TaskConfig* find_selected_task() const {
@@ -903,6 +927,8 @@ struct MainApp {
 
         std::thread([this, h, task_id]() {
             std::string final_msg;
+            std::string final_task = task_id;
+            aoni::RunStatus final_status = aoni::RunStatus::Failed;
             try {
                 std::lock_guard<std::mutex> serial(backup_serial_mu);
                 aoni::Store store(aoni::Store::default_db_path());
@@ -937,6 +963,8 @@ struct MainApp {
                 };
 
                 auto run = aoni::run_task(store, *creds, task_id, on_prog, &cancel_active_backup);
+                final_task = run.task_name;
+                final_status = run.status;
                 final_msg = "Tarea \"" + run.task_name + "\" finalizada: " + run.summary.value_or(aoni::run_status_str(run.status));
             } catch (const std::exception& ex) {
                 final_msg = std::string("Error en tarea: ") + ex.what();
@@ -951,13 +979,14 @@ struct MainApp {
                 std::lock_guard<std::mutex> lk(repo_cache_mu);
                 repo_cache.clear();
             }
-            post_ui(h, [this, final_msg, any_left]() {
+            post_ui(h, [this, final_msg, final_task, final_status, any_left]() {
                 reload_db();
                 if (!any_left) {
                     EnableWindow(btn_task_cancel, FALSE);
                     ShowWindow(progress_bar, SW_HIDE);
                 }
                 set_status(final_msg);
+                show_desktop_notification("AoniBackup — " + final_task, final_msg, final_status);
             });
         }).detach();
     }
@@ -1062,7 +1091,8 @@ struct MainApp {
         MoveWindow(btn_nav_explorer, 0, sy_nav, SIDEBAR_W, 34, TRUE); sy_nav += 36;
         MoveWindow(btn_nav_dests, 0, sy_nav, SIDEBAR_W, 34, TRUE); sy_nav += 50;
         MoveWindow(btn_run_import, 0, sy_nav, SIDEBAR_W, 32, TRUE); sy_nav += 34;
-        MoveWindow(btn_run_export, 0, sy_nav, SIDEBAR_W, 32, TRUE);
+        MoveWindow(btn_run_export, 0, sy_nav, SIDEBAR_W, 32, TRUE); sy_nav += 34;
+        MoveWindow(btn_notifications, 0, sy_nav, SIDEBAR_W, 32, TRUE);
 
         // 3. Bottom status bar
         int bot_y = h - STATUS_H;
@@ -1225,15 +1255,18 @@ struct MainApp {
                             last_svc_seq = snap->last_finished_seq;
                             if (!first_sync && !snap->last_finished_msg.empty()) {
                                 std::string fmsg = snap->last_finished_msg;
+                                std::string ftask = snap->last_finished_task.empty() ? "Backup" : snap->last_finished_task;
+                                auto fst = aoni::run_status_from_str(snap->last_finished_status);
                                 {
                                     std::lock_guard<std::mutex> lk(repo_cache_mu);
                                     repo_cache.clear();
                                 }
-                                post_ui(h, [this, fmsg = std::move(fmsg)]() {
+                                post_ui(h, [this, fmsg = std::move(fmsg), ftask = std::move(ftask), fst]() {
                                     reload_db();
                                     EnableWindow(btn_task_cancel, FALSE);
                                     ShowWindow(progress_bar, SW_HIDE);
                                     set_status(fmsg);
+                                    show_desktop_notification("AoniBackup — " + ftask, fmsg, fst);
                                 });
                             }
                         }
@@ -1408,7 +1441,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (id == ID_BTN_NAV_DESTS) {
                 var = FlatBtnVariant::SidebarItem;
                 active_tab = (app->view_mode == ViewMode::Destinations);
-            } else if (id == ID_BTN_RUN_IMPORT || id == ID_BTN_RUN_EXPORT) {
+            } else if (id == ID_BTN_RUN_IMPORT || id == ID_BTN_RUN_EXPORT || id == ID_BTN_NOTIFICATIONS) {
                 var = FlatBtnVariant::SidebarItem;
             } else if (id == ID_BTN_SERVICE) {
                 var = app->service_running_cached ? FlatBtnVariant::TopBarPrimary : FlatBtnVariant::TopBarGhost;
@@ -1879,6 +1912,17 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         MessageBoxW(hwnd, aoni::utf8_to_wide(ex.what()).c_str(), L"Error al exportar", MB_ICONERROR);
                     }
                 }
+            } else if (id == ID_BTN_NOTIFICATIONS) {
+                try {
+                    aoni::Store store(aoni::Store::default_db_path());
+                    auto cur = aoni::load_notification_config(store);
+                    if (auto updated = aoni::gui::show_notifications_dialog(hwnd, app->font_ui, cur)) {
+                        aoni::save_notification_config(store, *updated);
+                        app->set_status("Configuración de notificaciones guardada.");
+                    }
+                } catch (const std::exception& ex) {
+                    MessageBoxW(hwnd, aoni::utf8_to_wide(ex.what()).c_str(), L"Error", MB_ICONERROR);
+                }
             } else if (id == ID_BTN_RUN_IMPORT) {
                 if (auto src = aoni::gui::pick_import_file_dialog(hwnd)) {
                     try {
@@ -2021,6 +2065,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.btn_nav_dests = make_btn(L"Destinos", ID_BTN_NAV_DESTS, WS_VISIBLE);
     app.btn_run_import = make_btn(L"Importar tareas...", ID_BTN_RUN_IMPORT, WS_VISIBLE);
     app.btn_run_export = make_btn(L"Exportar config...", ID_BTN_RUN_EXPORT, WS_VISIBLE);
+    app.btn_notifications = make_btn(L"Notificaciones...", ID_BTN_NOTIFICATIONS, WS_VISIBLE);
 
     // 3. Bottom Status Bar
     app.status_bar = CreateWindowW(L"STATIC", L"  Planificador activo · Cerrar minimiza a la bandeja · Ctrl+D tema · Ctrl+F explorador", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 100, 24, app.hwnd, nullptr, hinst, nullptr);

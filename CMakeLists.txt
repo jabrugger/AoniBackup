@@ -78,6 +78,7 @@ add_library(aoni_core STATIC
     src/core/webdav.cpp
     src/core/importers.cpp
     src/core/service.cpp
+    src/core/notify.cpp
 )
 target_include_directories(aoni_core PUBLIC src)
 target_link_libraries(aoni_core PUBLIC
@@ -92,6 +93,7 @@ target_link_libraries(aoni_core PUBLIC
     vssapi
     ws2_32
     crypt32
+    winhttp
 )
 
 # ---- CLI + Benchmark executable (aoni.exe) ----

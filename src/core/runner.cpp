@@ -1,5 +1,6 @@
 #include "core/runner.hpp"
 #include "core/hooks.hpp"
+#include "core/notify.hpp"
 #include "core/power.hpp"
 #include "core/preflight.hpp"
 #include "core/retention.hpp"
@@ -101,6 +102,7 @@ TaskRunRecord run_task(
                     run.finished_at = now_utc_iso();
                     run.summary = msg;
                     store.update_run(run);
+                    dispatch_run_notifications(store, run);
                     return run;
                 }
                 is_partial = true;
@@ -113,6 +115,7 @@ TaskRunRecord run_task(
                 run.finished_at = now_utc_iso();
                 run.summary = msg;
                 store.update_run(run);
+                dispatch_run_notifications(store, run);
                 return run;
             }
             is_partial = true;
@@ -132,6 +135,7 @@ TaskRunRecord run_task(
         run.finished_at = now_utc_iso();
         run.summary = msg;
         store.update_run(run);
+        dispatch_run_notifications(store, run);
         return run;
     }
     if (existing_sources.size() < task.sources.size()) {
@@ -284,6 +288,7 @@ TaskRunRecord run_task(
     run.summary = std::to_string(succeeded) + "/" + std::to_string(task.repository_ids.size()) +
         " destination(s) succeeded (" + run_status_str(run.status) + ")";
     store.update_run(run);
+    dispatch_run_notifications(store, run);
     return run;
 }
 

@@ -2,6 +2,7 @@
 
 #include "core/importers.hpp"
 #include "core/models.hpp"
+#include "core/notify.hpp"
 
 #include <windows.h>
 
@@ -53,13 +54,18 @@ std::optional<TaskConfig> show_task_editor_dialog(
     std::vector<RepositoryConfig>& repos,
     const std::function<std::optional<RepositoryConfig>(HWND)>& on_create_repo_inline);
 
-/// Modal preview & selection dialog for importing backup tasks from Cobian, KLS Backup,
-/// AoniBackup JSON, or future registered ImportProviders.
+/// Modal preview & selection dialog for importing backup tasks from supported formats.
 std::optional<std::vector<TaskConfig>> show_import_tasks_dialog(
     HWND owner,
     HFONT font,
     const ImportResult& imported,
     std::vector<RepositoryConfig>& repos,
     const std::function<std::optional<RepositoryConfig>(HWND)>& on_create_repo_inline);
+
+/// Modal dialog to configure Windows desktop notifications and optional HTTP/JSON webhook alerts.
+std::optional<NotificationConfig> show_notifications_dialog(
+    HWND owner,
+    HFONT font,
+    const NotificationConfig& current);
 
 } // namespace aoni::gui

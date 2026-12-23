@@ -8,9 +8,8 @@
 
 ## 1. Notificaciones y alertas
 
-- **Notificaciones nativas de Windows:** avisos Toast / globo en bandeja ante respaldos `Failed` o `Partial`.
-- **Alertas remotas opcionales:** envío configurable por **webhook HTTP/JSON** y correo **SMTP** (especialmente útil en modo Servicio y equipos sin sesión iniciada).
-- **Resumen configurable:** elección de nivel de alerta (solo errores, errores y parciales, o todas las ejecuciones).
+- **Alertas por correo electrónico (SMTP):** envío opcional vía SMTP con TLS como complemento a las notificaciones de escritorio y webhooks HTTP/JSON ya implementados.
+- **Notificaciones por tarea:** posibilidad de sobrescribir la regla global de alertas en tareas individuales.
 
 ---
 
