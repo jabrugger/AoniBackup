@@ -139,6 +139,7 @@ Arquitectura pensada para sumar migraciones desde otros programas de backup sin 
 * **Contrato (`ImportProvider`):** cada proveedor define `id()`, `display_name()`, `file_extensions()`, `detect_confidence(utf8_content, ext_lower)` (`0..100`) y `parse(utf8_content, source_filename) -> ImportResult`.
 * **Autodetección de formato y codificación:** `ImporterRegistry::default_registry()` puntúa los proveedores registrados; `read_text_file_auto_utf8()` soporta UTF-8 (con o sin BOM), **UTF-16 LE BOM** (usado por Cobian Backup 11 Gravity), UTF-16 BE BOM y fallback ANSI (`CP_ACP`).
 * **Sin efectos secundarios sobre el origen:** nunca modifica ni borra configuraciones de las herramientas originales; evita colisiones de nombres agregando `(importada)` y permite reasignar destinos cifrados de AoniBackup (con auto-coincidencia por ruta y `+ Nuevo destino` inline).
+* **Detección automática de carpetas predeterminadas:** `discover_default_sources()` y `best_default_directory()` localizan las rutas habituales de tareas en el equipo (también accesible vía `aoni import-discover`); en la GUI, el selector de importación apunta directamente a la carpeta detectada y ofrece un menú rápido con acceso directo a los archivos encontrados.
 
 ### Proveedores implementados
 
@@ -173,6 +174,7 @@ aoni compact <repo_dir> <password> [min_dead_pct]
 aoni append-only <repo_dir> <password> <on|off>
 aoni diff <repo_dir> <password> <base_snap_id> <target_snap_id>
 aoni import-preview <file>
+aoni import-discover
 aoni service-install [account] [password]
 aoni service-uninstall
 aoni service-start | service-stop | service-status

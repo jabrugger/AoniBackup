@@ -229,6 +229,38 @@ std::string filename_stem(const std::string& filename) {
     }
 }
 
+std::optional<fs::path> get_env_path(const wchar_t* name) {
+    if (!name || !*name) return std::nullopt;
+    DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
+    if (needed == 0) return std::nullopt;
+    std::wstring buf(static_cast<size_t>(needed), L'\0');
+    DWORD written = GetEnvironmentVariableW(name, buf.data(), needed);
+    if (written == 0 || written >= needed) return std::nullopt;
+    buf.resize(written);
+    if (buf.empty()) return std::nullopt;
+    return fs::path(buf);
+}
+
+std::string to_lower_path_ext(const fs::path& p) {
+    std::string ext = wide_to_utf8(p.extension().wstring());
+    if (!ext.empty() && ext.front() == '.') ext.erase(ext.begin());
+    return to_lower(std::move(ext));
+}
+
+bool dir_has_any_extension(const fs::path& dir, const std::vector<std::string>& exts) {
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) return false;
+    fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+    if (ec) return false;
+    for (const auto& entry : it) {
+        std::error_code eec;
+        if (!entry.is_regular_file(eec) || eec) continue;
+        std::string ext = to_lower_path_ext(entry.path());
+        if (std::find(exts.begin(), exts.end(), ext) != exts.end()) return true;
+    }
+    return false;
+}
+
 void finalize_task(TaskConfig& t, const std::string& fallback_name) {
     std::string now = now_utc_iso();
     t.id = generate_uuid_v4();
@@ -782,6 +814,33 @@ public:
     std::string display_name() const override { return "Cobian Reflector / Backup 11"; }
     std::vector<std::string> file_extensions() const override { return {"lst"}; }
 
+    std::vector<DefaultImportLocation> default_locations() const override {
+        std::vector<DefaultImportLocation> out;
+        auto add = [&](const char* label, const wchar_t* env_var, const wchar_t* rel) {
+            if (auto base = get_env_path(env_var)) {
+                out.push_back({label, *base / rel});
+            }
+        };
+
+        // Cobian Reflector
+        add("Cobian Reflector", L"ProgramFiles", L"Cobian Reflector\\Lists");
+        add("Cobian Reflector", L"ProgramFiles(x86)", L"Cobian Reflector\\Lists");
+        add("Cobian Reflector", L"ProgramData", L"CobianSoft\\Cobian Reflector\\Lists");
+        add("Cobian Reflector", L"APPDATA", L"CobianSoft\\Cobian Reflector\\Lists");
+
+        // Cobian Backup 11
+        add("Cobian Backup 11", L"ProgramFiles(x86)", L"Cobian Backup 11\\DB");
+        add("Cobian Backup 11", L"ProgramFiles", L"Cobian Backup 11\\DB");
+        add("Cobian Backup 11", L"ProgramData", L"CobianSoft\\Cobian Backup 11\\DB");
+        add("Cobian Backup 11", L"APPDATA", L"CobianSoft\\Cobian Backup 11\\DB");
+
+        // Cobian Backup 10
+        add("Cobian Backup 10", L"ProgramFiles(x86)", L"Cobian Backup 10\\DB");
+        add("Cobian Backup 10", L"ProgramFiles", L"Cobian Backup 10\\DB");
+
+        return out;
+    }
+
     int detect_confidence(const std::string& utf8_content, const std::string& ext_lower) const override {
         std::string clean = trim(strip_utf8_bom(utf8_content));
         if (clean.empty()) return 0;
@@ -1020,6 +1079,55 @@ public:
     std::string id() const override { return "kls"; }
     std::string display_name() const override { return "KLS Backup"; }
     std::vector<std::string> file_extensions() const override { return {"bkp", "kls", "kbp", "xml"}; }
+
+    std::vector<DefaultImportLocation> default_locations() const override {
+        std::vector<DefaultImportLocation> out;
+        const std::vector<std::string> primary_exts = {"bkp", "kls", "kbp"};
+
+        auto scan_kls_root = [&](const wchar_t* env_var) {
+            auto base = get_env_path(env_var);
+            if (!base) return;
+            fs::path root = *base / L"KLS Soft";
+            std::error_code ec;
+            if (!fs::is_directory(root, ec)) return;
+            fs::directory_iterator it(root, fs::directory_options::skip_permission_denied, ec);
+            if (ec) return;
+            for (const auto& entry : it) {
+                std::error_code eec;
+                if (!entry.is_directory(eec) || eec) continue;
+                fs::path sub = entry.path();
+                std::string label = wide_to_utf8(sub.filename().wstring());
+                if (label.empty()) label = "KLS Backup";
+                fs::path profiles = sub / L"Profiles";
+                fs::path jobs = sub / L"Jobs";
+                if (fs::is_directory(profiles, eec) && !eec) {
+                    out.push_back({label, std::move(profiles)});
+                } else {
+                    eec.clear();
+                    if (fs::is_directory(jobs, eec) && !eec) {
+                        out.push_back({label, std::move(jobs)});
+                    } else if (dir_has_any_extension(sub, primary_exts)) {
+                        out.push_back({label, std::move(sub)});
+                    }
+                }
+            }
+        };
+
+        scan_kls_root(L"APPDATA");
+        scan_kls_root(L"ProgramData");
+        scan_kls_root(L"LOCALAPPDATA");
+        scan_kls_root(L"ProgramFiles");
+        scan_kls_root(L"ProgramFiles(x86)");
+
+        if (auto userprof = get_env_path(L"USERPROFILE")) {
+            fs::path docs_kls = *userprof / L"Documents" / L"KLS Backup";
+            std::error_code ec;
+            if (fs::is_directory(docs_kls, ec) && !ec) {
+                out.push_back({"KLS Backup", std::move(docs_kls)});
+            }
+        }
+        return out;
+    }
 
     int detect_confidence(const std::string& utf8_content, const std::string& ext_lower) const override {
         std::string clean = trim(strip_utf8_bom(utf8_content));
@@ -1367,6 +1475,82 @@ ImportResult ImporterRegistry::import_text(
     }
 
     return best->parse(utf8_content, filename_hint);
+}
+
+std::vector<DiscoveredImportSource> ImporterRegistry::discover_default_sources(
+    const std::string& provider_id) const {
+    std::vector<DiscoveredImportSource> results;
+    std::set<std::wstring> seen_dirs;
+
+    for (const auto& p : providers_) {
+        if (!provider_id.empty() && p->id() != provider_id) continue;
+        const auto exts = p->file_extensions();
+
+        for (const auto& loc : p->default_locations()) {
+            if (loc.directory.empty()) continue;
+            std::error_code ec;
+            if (!fs::is_directory(loc.directory, ec) || ec) continue;
+
+            std::wstring norm_key = loc.directory.lexically_normal().wstring();
+            std::transform(norm_key.begin(), norm_key.end(), norm_key.begin(), [](wchar_t c) {
+                return static_cast<wchar_t>(towlower(c));
+            });
+            while (!norm_key.empty() && (norm_key.back() == L'\\' || norm_key.back() == L'/')) {
+                norm_key.pop_back();
+            }
+            if (!seen_dirs.insert(norm_key).second) continue;
+
+            DiscoveredImportSource src;
+            src.provider_id = p->id();
+            src.provider_name = p->display_name();
+            src.label = loc.label.empty() ? p->display_name() : loc.label;
+            src.directory = loc.directory;
+
+            std::error_code it_ec;
+            fs::directory_iterator it(loc.directory, fs::directory_options::skip_permission_denied, it_ec);
+            if (!it_ec) {
+                for (const auto& entry : it) {
+                    std::error_code eec;
+                    if (!entry.is_regular_file(eec) || eec) continue;
+                    std::string ext = to_lower_path_ext(entry.path());
+                    if (std::find(exts.begin(), exts.end(), ext) != exts.end()) {
+                        src.files.push_back(entry.path());
+                    }
+                }
+            }
+
+            std::sort(src.files.begin(), src.files.end(), [](const fs::path& a, const fs::path& b) {
+                std::string af = to_lower(wide_to_utf8(a.filename().wstring()));
+                std::string bf = to_lower(wide_to_utf8(b.filename().wstring()));
+                bool a_main = (af == "mainlist.lst");
+                bool b_main = (bf == "mainlist.lst");
+                if (a_main != b_main) return a_main;
+
+                std::string ae = to_lower_path_ext(a);
+                std::string be = to_lower_path_ext(b);
+                bool a_prim = (ae == "lst" || ae == "bkp" || ae == "kls" || ae == "kbp");
+                bool b_prim = (be == "lst" || be == "bkp" || be == "kls" || be == "kbp");
+                if (a_prim != b_prim) return a_prim;
+
+                return af < bf;
+            });
+
+            results.push_back(std::move(src));
+        }
+    }
+
+    std::stable_sort(results.begin(), results.end(), [](const DiscoveredImportSource& a, const DiscoveredImportSource& b) {
+        return (!a.files.empty()) > (!b.files.empty());
+    });
+
+    return results;
+}
+
+std::optional<fs::path> ImporterRegistry::best_default_directory(
+    const std::string& provider_id) const {
+    auto sources = discover_default_sources(provider_id);
+    if (sources.empty()) return std::nullopt;
+    return sources.front().directory;
 }
 
 } // namespace aoni

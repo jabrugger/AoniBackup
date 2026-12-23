@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,21 @@ struct ImportResult {
     std::vector<std::string> warnings;
 };
 
+/// Candidate default folder where an external backup tool stores its task/profile files.
+struct DefaultImportLocation {
+    std::string label;
+    std::filesystem::path directory;
+};
+
+/// Existing default folder discovered on the current machine for an ImportProvider.
+struct DiscoveredImportSource {
+    std::string provider_id;
+    std::string provider_name;
+    std::string label;
+    std::filesystem::path directory;
+    std::vector<std::filesystem::path> files;
+};
+
 /// Pluggable interface for importing backup jobs from external backup tools.
 /// To add support for another backuper in the future, subclass ImportProvider and
 /// register it in ImporterRegistry::default_registry().
@@ -38,6 +54,9 @@ public:
     virtual std::string display_name() const = 0;
     /// Lowercase extensions without leading dot (e.g. {"lst"} or {"bkp", "kls", "xml"}).
     virtual std::vector<std::string> file_extensions() const = 0;
+
+    /// Known default directories on Windows where this tool usually keeps its task/profile files.
+    virtual std::vector<DefaultImportLocation> default_locations() const { return {}; }
 
     /// Returns a confidence score [0..100] indicating how likely `utf8_content` matches this provider.
     /// 0 means "cannot parse".
@@ -68,6 +87,15 @@ public:
         const std::string& utf8_content,
         const std::string& filename_hint,
         const std::string& forced_provider_id = "") const;
+
+    /// Discover existing default folders (and matching task files) for registered providers.
+    /// If `provider_id` is non-empty, only that provider is checked.
+    std::vector<DiscoveredImportSource> discover_default_sources(
+        const std::string& provider_id = "") const;
+
+    /// Returns the best existing default directory (preferring one that actually contains task files).
+    std::optional<std::filesystem::path> best_default_directory(
+        const std::string& provider_id = "") const;
 
 private:
     std::vector<std::unique_ptr<ImportProvider>> providers_;

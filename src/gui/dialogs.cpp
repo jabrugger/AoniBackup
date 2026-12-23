@@ -118,7 +118,11 @@ std::optional<std::string> pick_file_dialog(HWND owner, const wchar_t* title) {
     return result;
 }
 
-std::optional<std::string> pick_import_file_dialog(HWND owner) {
+std::optional<std::string> pick_import_file_dialog(
+    HWND owner,
+    const std::optional<std::filesystem::path>& initial_dir,
+    const std::string& provider_id_hint,
+    bool auto_discover_if_empty) {
     IFileOpenDialog* pfd = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pfd)))) {
         return std::nullopt;
@@ -134,6 +138,26 @@ std::optional<std::string> pick_import_file_dialog(HWND owner) {
         {L"Todos los archivos (*.*)", L"*.*"}
     };
     pfd->SetFileTypes(5, spec);
+    if (provider_id_hint == "cobian") pfd->SetFileTypeIndex(2);
+    else if (provider_id_hint == "kls") pfd->SetFileTypeIndex(3);
+    else if (provider_id_hint == "aoni") pfd->SetFileTypeIndex(4);
+    else pfd->SetFileTypeIndex(1);
+
+    std::optional<std::filesystem::path> target_dir;
+    std::error_code ec;
+    if (initial_dir && !initial_dir->empty() && std::filesystem::is_directory(*initial_dir, ec) && !ec) {
+        target_dir = *initial_dir;
+    } else if (auto_discover_if_empty) {
+        target_dir = ImporterRegistry::default_registry().best_default_directory(provider_id_hint);
+    }
+    if (target_dir) {
+        IShellItem* folder_item = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName(target_dir->c_str(), nullptr, IID_PPV_ARGS(&folder_item)))) {
+            pfd->SetFolder(folder_item);
+            folder_item->Release();
+        }
+    }
+
     pfd->SetTitle(L"Importar tareas de backup (Cobian, KLS, AoniBackup)");
 
     std::optional<std::string> result;

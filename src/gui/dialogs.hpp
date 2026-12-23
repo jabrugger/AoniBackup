@@ -7,6 +7,7 @@
 
 #include <windows.h>
 
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
@@ -16,7 +17,11 @@ namespace aoni::gui {
 
 std::optional<std::string> pick_folder_dialog(HWND owner, const wchar_t* title);
 std::optional<std::string> pick_file_dialog(HWND owner, const wchar_t* title);
-std::optional<std::string> pick_import_file_dialog(HWND owner);
+std::optional<std::string> pick_import_file_dialog(
+    HWND owner,
+    const std::optional<std::filesystem::path>& initial_dir = std::nullopt,
+    const std::string& provider_id_hint = "",
+    bool auto_discover_if_empty = true);
 std::optional<std::string> save_json_dialog(HWND owner, const wchar_t* default_name);
 std::optional<std::string> save_text_dialog(HWND owner, const wchar_t* default_name);
 void copy_text_to_clipboard(HWND owner, const std::string& text);

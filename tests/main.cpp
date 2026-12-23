@@ -601,6 +601,55 @@ static void test_importers() {
         REQUIRE(res.tasks[0].original_destinations[0].find("E:\\AoniRepo") != std::string::npos);
     }
 
+    // 5. Default import folder & file discovery
+    {
+        fs::path tmp = make_temp_dir("import_discover");
+        fs::path missing_dir = tmp / "missing";
+        fs::path empty_dir = tmp / "empty";
+        fs::path populated_dir = tmp / "populated";
+        fs::create_directories(empty_dir);
+        fs::create_directories(populated_dir);
+        { std::ofstream(populated_dir / "notes.txt") << "ignore"; }
+        { std::ofstream(populated_dir / "secondary.lst") << "x"; }
+        { std::ofstream(populated_dir / "MainList.lst") << "y"; }
+
+        class DiscoveryTestProvider final : public aoni::ImportProvider {
+        public:
+            std::vector<aoni::DefaultImportLocation> locs;
+            std::string id() const override { return "testdisc"; }
+            std::string display_name() const override { return "Test Discover"; }
+            std::vector<std::string> file_extensions() const override { return {"lst"}; }
+            std::vector<aoni::DefaultImportLocation> default_locations() const override { return locs; }
+            int detect_confidence(const std::string&, const std::string&) const override { return 0; }
+            aoni::ImportResult parse(const std::string&, const std::string&) const override { return {}; }
+        };
+
+        auto prov = std::make_unique<DiscoveryTestProvider>();
+        prov->locs = {
+            {"Missing", missing_dir},
+            {"Empty", empty_dir},
+            {"Populated", populated_dir},
+        };
+        aoni::ImporterRegistry test_reg;
+        test_reg.register_provider(std::move(prov));
+
+        auto found = test_reg.discover_default_sources();
+        REQUIRE(found.size() == 2);
+        REQUIRE(found[0].label == "Populated");
+        REQUIRE(found[0].files.size() == 2);
+        REQUIRE(found[0].files[0].filename() == "MainList.lst");
+        REQUIRE(found[0].files[1].filename() == "secondary.lst");
+        REQUIRE(found[1].label == "Empty");
+        REQUIRE(found[1].files.empty());
+
+        auto best = test_reg.best_default_directory();
+        REQUIRE(best.has_value());
+        REQUIRE(*best == populated_dir);
+
+        // Verify real machine discovery executes cleanly without throwing.
+        (void)reg.discover_default_sources();
+    }
+
     std::cout << "  [OK] importers\n";
 }
 

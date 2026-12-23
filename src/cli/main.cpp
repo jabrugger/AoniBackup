@@ -39,6 +39,7 @@ int main(int argc, char** argv) {
                       << "  aoni append-only <repo_dir> <password> <on|off>\n"
                       << "  aoni diff <repo_dir> <password> <base_snap_id> <target_snap_id>\n"
                       << "  aoni import-preview <file>\n"
+                      << "  aoni import-discover\n"
                       << "  aoni service-install [account] [password]\n"
                       << "  aoni service-uninstall\n"
                       << "  aoni service-start | service-stop | service-status\n"
@@ -173,6 +174,26 @@ int main(int argc, char** argv) {
             for (const auto& e : rep.entries) {
                 char sym = e.kind == aoni::DiffKind::Added ? '+' : (e.kind == aoni::DiffKind::Modified ? '~' : '-');
                 std::cout << sym << " " << e.path << "\n";
+            }
+            return 0;
+        }
+
+        if (cmd == "import-discover") {
+            auto sources = aoni::ImporterRegistry::default_registry().discover_default_sources();
+            if (sources.empty()) {
+                std::cout << "No se detectaron carpetas predeterminadas de tareas.\n";
+                return 0;
+            }
+            for (const auto& s : sources) {
+                std::cout << "[" << s.provider_name << "] " << s.label
+                          << " -> " << aoni::wide_to_utf8(s.directory.wstring()) << "\n";
+                if (s.files.empty()) {
+                    std::cout << "  (sin archivos de tareas)\n";
+                } else {
+                    for (const auto& f : s.files) {
+                        std::cout << "  - " << aoni::wide_to_utf8(f.filename().wstring()) << "\n";
+                    }
+                }
             }
             return 0;
         }

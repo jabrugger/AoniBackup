@@ -2065,15 +2065,14 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     MessageBoxW(hwnd, aoni::utf8_to_wide(ex.what()).c_str(), L"Error", MB_ICONERROR);
                 }
             } else if (id == ID_BTN_RUN_IMPORT) {
-                if (auto src = aoni::gui::pick_import_file_dialog(hwnd)) {
+                auto run_import_file = [&](const fs::path& src_path) {
                     try {
-                        auto res = aoni::ImporterRegistry::default_registry().import_file(
-                            fs::path(aoni::utf8_to_wide(*src)));
+                        auto res = aoni::ImporterRegistry::default_registry().import_file(src_path);
                         if (res.tasks.empty()) {
                             std::string empty_msg = "No se encontraron tareas para importar en el archivo seleccionado.";
                             if (!res.warnings.empty()) empty_msg += "\n\n" + res.warnings.front();
                             MessageBoxW(hwnd, aoni::utf8_to_wide(empty_msg).c_str(), L"Importar tareas", MB_ICONINFORMATION);
-                            return 0;
+                            return;
                         }
                         auto chosen = aoni::gui::show_import_tasks_dialog(
                             hwnd, app->font_ui, res, app->repos,
@@ -2105,6 +2104,63 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         }
                     } catch (const std::exception& ex) {
                         MessageBoxW(hwnd, aoni::utf8_to_wide(ex.what()).c_str(), L"Error al importar", MB_ICONERROR);
+                    }
+                };
+
+                auto discovered = aoni::ImporterRegistry::default_registry().discover_default_sources();
+                if (discovered.empty()) {
+                    if (auto src = aoni::gui::pick_import_file_dialog(hwnd)) {
+                        run_import_file(fs::path(aoni::utf8_to_wide(*src)));
+                    }
+                } else {
+                    HMENU menu = CreatePopupMenu();
+                    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"Detectado en este equipo");
+                    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+                    std::vector<fs::path> direct_files;
+                    for (const auto& d : discovered) {
+                        for (const auto& f : d.files) {
+                            if (direct_files.size() >= 8) break;
+                            UINT cmd_id = 1000u + static_cast<UINT>(direct_files.size());
+                            std::wstring item_lbl =
+                                L"Importar: " + aoni::utf8_to_wide(d.label) +
+                                L" \u2014 " + f.filename().wstring();
+                            AppendMenuW(menu, MF_STRING, cmd_id, item_lbl.c_str());
+                            direct_files.push_back(f);
+                        }
+                    }
+                    if (!direct_files.empty()) {
+                        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                    }
+                    for (size_t i = 0; i < discovered.size(); ++i) {
+                        UINT cmd_id = 2000u + static_cast<UINT>(i);
+                        std::wstring item_lbl =
+                            L"Abrir carpeta de " + aoni::utf8_to_wide(discovered[i].label) + L"...";
+                        AppendMenuW(menu, MF_STRING, cmd_id, item_lbl.c_str());
+                    }
+                    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                    AppendMenuW(menu, MF_STRING, 3000u, L"Buscar archivo en otra carpeta...");
+
+                    RECT br{};
+                    GetWindowRect(app->btn_run_import, &br);
+                    UINT cmd = static_cast<UINT>(TrackPopupMenu(
+                        menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                        br.left, br.bottom + 2, 0, hwnd, nullptr));
+                    DestroyMenu(menu);
+
+                    if (cmd >= 1000u && cmd < 1000u + static_cast<UINT>(direct_files.size())) {
+                        run_import_file(direct_files[cmd - 1000u]);
+                    } else if (cmd >= 2000u && cmd < 2000u + static_cast<UINT>(discovered.size())) {
+                        const auto& chosen_dir = discovered[cmd - 2000u];
+                        if (auto src = aoni::gui::pick_import_file_dialog(
+                                hwnd, chosen_dir.directory, chosen_dir.provider_id, false)) {
+                            run_import_file(fs::path(aoni::utf8_to_wide(*src)));
+                        }
+                    } else if (cmd == 3000u) {
+                        if (auto src = aoni::gui::pick_import_file_dialog(
+                                hwnd, std::nullopt, "", false)) {
+                            run_import_file(fs::path(aoni::utf8_to_wide(*src)));
+                        }
                     }
                 }
             }
