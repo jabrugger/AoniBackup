@@ -240,10 +240,17 @@ TaskRunRecord run_task(
                 }
                 auto plan = plan_retention(cands, task.retention, now_unix_secs(), true);
                 if (!plan.delete_ids.empty()) {
-                    dres.pruned_snapshots = repo->delete_snapshots_and_prune(plan.delete_ids);
-                    store.append_log(
-                        run.id, "INFO",
-                        "Destination '" + rcfg.name + "': pruned " + std::to_string(dres.pruned_snapshots) + " expired snapshot(s)");
+                    if (repo->is_append_only()) {
+                        store.append_log(
+                            run.id, "INFO",
+                            "Destination '" + rcfg.name + "' is append-only: skipping auto-prune of " +
+                            std::to_string(plan.delete_ids.size()) + " snapshot(s)");
+                    } else {
+                        dres.pruned_snapshots = repo->delete_snapshots_and_prune(plan.delete_ids);
+                        store.append_log(
+                            run.id, "INFO",
+                            "Destination '" + rcfg.name + "': pruned " + std::to_string(dres.pruned_snapshots) + " expired snapshot(s)");
+                    }
                 }
             }
         } catch (const BackupCancelledError&) {

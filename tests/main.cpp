@@ -830,6 +830,125 @@ static void test_notifications_and_webhook() {
     std::cout << "  [OK] notifications_and_webhook\n";
 }
 
+static void test_repo_locks_compact_and_sample_check() {
+    fs::path tmp = make_temp_dir("repo_health");
+    fs::path src = tmp / "src";
+    fs::path repo_dir = tmp / "repo";
+    fs::create_directories(src);
+
+    std::string key = aoni::generate_recovery_key();
+    std::string repo_u8 = aoni::wide_to_utf8(repo_dir.wstring());
+    aoni::AoniRepo::init(repo_u8, key, 1);
+    auto repo = aoni::AoniRepo::open(repo_u8, key);
+
+    // 1. Cooperative repository locks
+    {
+        auto s1 = repo->acquire_lock(false);
+        auto s2 = repo->acquire_lock(false);
+        REQUIRE(repo->list_active_locks().size() == 2);
+
+        bool ex_blocked = false;
+        try { auto ex = repo->acquire_lock(true); (void)ex; } catch (...) { ex_blocked = true; }
+        REQUIRE(ex_blocked);
+
+        s1.release();
+        s2.release();
+        REQUIRE(repo->list_active_locks().empty());
+
+        auto ex = repo->acquire_lock(true);
+        REQUIRE(repo->list_active_locks().size() == 1);
+        bool sh_blocked = false;
+        try { auto s3 = repo->acquire_lock(false); (void)s3; } catch (...) { sh_blocked = true; }
+        REQUIRE(sh_blocked);
+        ex.release();
+        REQUIRE(repo->list_active_locks().empty());
+
+        // Stale lock cleanup (2h old under 1800s TTL)
+        fs::path stale_lock = repo_dir / L"locks" / L"stale-test.alock";
+        nlohmann::json sj = {
+            {"id", "stale-test"},
+            {"exclusive", true},
+            {"hostname", "OLD-PC"},
+            {"pid", 1234},
+            {"created_unix", aoni::now_unix_secs() - 7200},
+        };
+        { std::ofstream(stale_lock, std::ios::binary) << sj.dump(); }
+        REQUIRE(repo->list_active_locks(1800).empty());
+        REQUIRE(!fs::exists(stale_lock));
+    }
+
+    // 2. Pack compaction (incompressible random files -> ~50% dead after deleting snap 1)
+    auto bytes_a = aoni::random_bytes(120 * 1024);
+    auto bytes_b = aoni::random_bytes(120 * 1024);
+    {
+        std::ofstream(src / "a.bin", std::ios::binary).write(reinterpret_cast<const char*>(bytes_a.data()), static_cast<std::streamsize>(bytes_a.size()));
+        std::ofstream(src / "b.bin", std::ios::binary).write(reinterpret_cast<const char*>(bytes_b.data()), static_cast<std::streamsize>(bytes_b.size()));
+    }
+
+    auto b1 = repo->backup({aoni::wide_to_utf8(src.wstring())}, {}, {}, "T", "HealthTask");
+    std::error_code ec;
+    fs::remove(src / "a.bin", ec);
+    auto b2 = repo->backup({aoni::wide_to_utf8(src.wstring())}, {}, {}, "T", "HealthTask");
+
+    REQUIRE(repo->delete_snapshots_and_prune({b1.snapshot_id}) == 1);
+    auto crep = repo->compact(0.30);
+    REQUIRE(crep.packs_repacked >= 1);
+    REQUIRE(crep.bytes_reclaimed > 80 * 1024);
+
+    // Verify b.bin is intact after compaction
+    auto snap2 = repo->load_snapshot(b2.snapshot_id);
+    std::string b_path;
+    for (const auto& e : snap2.entries) {
+        if (e.path.ends_with("b.bin")) b_path = e.path;
+    }
+    REQUIRE(!b_path.empty());
+    auto [got_b, total_b, ms_b] = repo->read_file_bytes(b2.snapshot_id, b_path, 0, bytes_b.size() + 10);
+    (void)ms_b;
+    REQUIRE(total_b == bytes_b.size());
+    REQUIRE(got_b == bytes_b);
+
+    // 3. Partial sample check & bit-rot detection
+    auto chk_sample = repo->check(true, 25);
+    REQUIRE(chk_sample.ok && chk_sample.chunks_checked >= 1);
+    auto chk_full = repo->check(true, 100);
+    REQUIRE(chk_full.ok && chk_full.chunks_checked >= 1);
+
+    // 4. Append-only mode blocks destructive prune & compact (persisted across reopen)
+    repo->set_append_only(true);
+    auto repo_ao = aoni::AoniRepo::open(repo_u8, key);
+    REQUIRE(repo_ao->is_append_only());
+    bool del_blocked = false;
+    try { repo_ao->delete_snapshots_and_prune({b2.snapshot_id}); } catch (...) { del_blocked = true; }
+    REQUIRE(del_blocked);
+    bool cmp_blocked = false;
+    try { repo_ao->compact(0.01); } catch (...) { cmp_blocked = true; }
+    REQUIRE(cmp_blocked);
+
+    // Corrupt 1 byte in the remaining .apack file and verify check(true, 100) catches it
+    fs::path any_pack;
+    for (const auto& e : fs::recursive_directory_iterator(repo_dir / L"packs")) {
+        if (e.is_regular_file() && e.path().extension() == L".apack") {
+            any_pack = e.path();
+            break;
+        }
+    }
+    REQUIRE(!any_pack.empty());
+    {
+        std::fstream fs_corrupt(any_pack, std::ios::binary | std::ios::in | std::ios::out);
+        fs_corrupt.seekp(20, std::ios::beg);
+        char c = 0;
+        fs_corrupt.read(&c, 1);
+        c ^= 0x5A;
+        fs_corrupt.seekp(20, std::ios::beg);
+        fs_corrupt.write(&c, 1);
+    }
+    auto chk_bad = repo_ao->check(true, 100);
+    REQUIRE(!chk_bad.ok);
+
+    fs::remove_all(tmp, ec);
+    std::cout << "  [OK] repo_locks_compact_and_sample_check\n";
+}
+
 int main() {
     try {
         std::cout << "Running AoniBackup C++20 x64 test suite...\n";
@@ -845,7 +964,8 @@ int main() {
         test_importers();
         test_service_vault_and_ipc();
         test_notifications_and_webhook();
-        std::cout << "ALL 12 TEST SUITES PASSED!\n";
+        test_repo_locks_compact_and_sample_check();
+        std::cout << "ALL 13 TEST SUITES PASSED!\n";
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "TEST FAILED: " << ex.what() << "\n";

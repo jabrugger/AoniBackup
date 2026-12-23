@@ -102,6 +102,8 @@ enum ControlIds : int {
     // Destinations view
     ID_BTN_DEST_NEW = 1401,
     ID_BTN_DEST_CHECK = 1402,
+    ID_BTN_DEST_CHECK_SAMPLE = 1405,
+    ID_BTN_DEST_COMPACT = 1406,
     ID_BTN_DEST_DEL = 1403,
     ID_LV_DESTS = 1404,
 
@@ -273,7 +275,7 @@ struct MainApp {
     std::unique_ptr<aoni::WebDavMount> webdav_mount;
 
     // Destinations view
-    HWND btn_dest_new = nullptr, btn_dest_check = nullptr, btn_dest_del = nullptr;
+    HWND btn_dest_new = nullptr, btn_dest_check = nullptr, btn_dest_check_sample = nullptr, btn_dest_compact = nullptr, btn_dest_del = nullptr;
     HWND lv_dests = nullptr;
 
     ViewMode view_mode = ViewMode::Dashboard;
@@ -1059,7 +1061,8 @@ struct MainApp {
         show(btn_exp_mount, m_exp); show(btn_exp_open, m_exp); show(btn_exp_restore_sel, m_exp); show(btn_exp_restore_all, m_exp);
         show(lv_exp_snaps, m_exp); show(edit_exp_search, m_exp); show(lv_exp_files, m_exp); show(edit_exp_preview, m_exp);
 
-        show(btn_dest_new, m_dst); show(btn_dest_check, m_dst); show(btn_dest_del, m_dst); show(lv_dests, m_dst);
+        show(btn_dest_new, m_dst); show(btn_dest_check, m_dst); show(btn_dest_check_sample, m_dst);
+        show(btn_dest_compact, m_dst); show(btn_dest_del, m_dst); show(lv_dests, m_dst);
 
         if (m_exp) {
             if (const auto* t = find_selected_task(); t && !t->repository_ids.empty()) {
@@ -1181,7 +1184,9 @@ struct MainApp {
         // ViewMode::Destinations
         MoveWindow(btn_dest_new, rx, ry, 134, 30, TRUE);
         MoveWindow(btn_dest_check, rx + 142, ry, 148, 30, TRUE);
-        MoveWindow(btn_dest_del, rx + 298, ry, 84, 30, TRUE);
+        MoveWindow(btn_dest_check_sample, rx + 298, ry, 152, 30, TRUE);
+        MoveWindow(btn_dest_compact, rx + 458, ry, 108, 30, TRUE);
+        MoveWindow(btn_dest_del, rx + 574, ry, 84, 30, TRUE);
         MoveWindow(lv_dests, rx, ry + 38, rw, rh - 38, TRUE);
 
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1775,24 +1780,62 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (auto r = app->create_repo_flow(hwnd)) {
                     if (app->view_mode == ViewMode::Explorer) app->load_explorer_snapshots_async(r->id, true);
                 }
-            } else if (id == ID_BTN_DEST_CHECK) {
+            } else if (id == ID_BTN_DEST_CHECK || id == ID_BTN_DEST_CHECK_SAMPLE) {
                 int sel = ListView_GetNextItem(app->lv_dests, -1, LVNI_SELECTED);
                 if (sel >= 0 && static_cast<size_t>(sel) < app->repos.size()) {
+                    bool sample_data = (id == ID_BTN_DEST_CHECK_SAMPLE);
                     std::string rid = app->repos[static_cast<size_t>(sel)].id;
                     std::string rname = app->repos[static_cast<size_t>(sel)].name;
-                    app->set_status("Verificando integridad de \"" + rname + "\"...");
-                    std::thread([app, hwnd, rid, rname]() {
+                    app->set_status(sample_data
+                        ? "Verificando integridad y 10% de bloques de \"" + rname + "\"..."
+                        : "Verificando integridad de \"" + rname + "\"...");
+                    std::thread([app, hwnd, rid, rname, sample_data]() {
                         try {
                             auto repo = app->get_or_open_repo_cached(rid, true);
-                            auto rep = repo->check(false);
-                            post_ui(hwnd, [app, rname, rep]() {
-                                app->set_status(rep.ok
-                                    ? "Integridad OK en \"" + rname + "\" (" + std::to_string(rep.snapshots_checked) + " snapshots en " + fmt_ms(static_cast<double>(rep.duration_ms)) + ")"
-                                    : "Error de integridad en \"" + rname + "\"");
+                            auto rep = repo->check(sample_data, sample_data ? 10 : 100);
+                            post_ui(hwnd, [app, rname, rep, sample_data]() {
+                                if (rep.ok) {
+                                    std::string msg = "Integridad OK en \"" + rname + "\" (" +
+                                        std::to_string(rep.snapshots_checked) + " snapshots";
+                                    if (sample_data) msg += ", " + std::to_string(rep.chunks_checked) + " bloques";
+                                    msg += " en " + fmt_ms(static_cast<double>(rep.duration_ms)) + ")";
+                                    app->set_status(msg);
+                                } else {
+                                    app->set_status("Error de integridad en \"" + rname + "\"");
+                                    MessageBoxW(app->hwnd, aoni::utf8_to_wide(rep.details).c_str(), L"Error de integridad", MB_ICONERROR);
+                                }
                             });
                         } catch (const std::exception& ex) {
                             std::string err = ex.what();
                             post_ui(hwnd, [app, err]() { app->set_status("Error al verificar: " + err); });
+                        }
+                    }).detach();
+                }
+            } else if (id == ID_BTN_DEST_COMPACT) {
+                int sel = ListView_GetNextItem(app->lv_dests, -1, LVNI_SELECTED);
+                if (sel >= 0 && static_cast<size_t>(sel) < app->repos.size()) {
+                    std::string rid = app->repos[static_cast<size_t>(sel)].id;
+                    std::string rname = app->repos[static_cast<size_t>(sel)].name;
+                    app->set_status("Compactando packs fragmentados en \"" + rname + "\"...");
+                    std::thread([app, hwnd, rid, rname]() {
+                        try {
+                            auto repo = app->get_or_open_repo_cached(rid, true);
+                            auto rep = repo->compact(0.35);
+                            {
+                                std::lock_guard<std::mutex> lk(app->repo_cache_mu);
+                                app->repo_cache.erase(rid);
+                            }
+                            post_ui(hwnd, [app, rname, rep]() {
+                                app->set_status(
+                                    "Compactación OK en \"" + rname + "\": " +
+                                    std::to_string(rep.packs_repacked) + " pack(s) reempaquetados, " +
+                                    std::to_string(rep.packs_removed_empty) + " vacíos eliminados, " +
+                                    fmt_bytes(rep.bytes_reclaimed) + " liberados en " +
+                                    fmt_ms(static_cast<double>(rep.duration_ms)));
+                            });
+                        } catch (const std::exception& ex) {
+                            std::string err = ex.what();
+                            post_ui(hwnd, [app, err]() { app->set_status("Error al compactar: " + err); });
                         }
                     }).detach();
                 }
@@ -2131,6 +2174,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     // 8. Destinations View
     app.btn_dest_new = make_btn(L"+ Nuevo destino", ID_BTN_DEST_NEW);
     app.btn_dest_check = make_btn(L"Verificar integridad", ID_BTN_DEST_CHECK);
+    app.btn_dest_check_sample = make_btn(L"Verificar 10% (datos)", ID_BTN_DEST_CHECK_SAMPLE);
+    app.btn_dest_compact = make_btn(L"Compactar", ID_BTN_DEST_COMPACT);
     app.btn_dest_del = make_btn(L"Quitar", ID_BTN_DEST_DEL);
     app.lv_dests = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_DESTS), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_dests, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);

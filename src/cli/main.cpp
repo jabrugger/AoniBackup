@@ -34,7 +34,9 @@ int main(int argc, char** argv) {
             std::cout << "AoniBackup CLI (C++20 x64)\n"
                       << "Usage:\n"
                       << "  aoni bench <repo_dir> <source_dir> [zstd_level]\n"
-                      << "  aoni check <repo_dir> <password> [--read-data]\n"
+                      << "  aoni check <repo_dir> <password> [--read-data] [--sample <1..100>]\n"
+                      << "  aoni compact <repo_dir> <password> [min_dead_pct]\n"
+                      << "  aoni append-only <repo_dir> <password> <on|off>\n"
                       << "  aoni import-preview <file>\n"
                       << "  aoni service-install [account] [password]\n"
                       << "  aoni service-uninstall\n"
@@ -108,15 +110,56 @@ int main(int argc, char** argv) {
         }
 
         if (cmd == "check" && argc >= 4) {
-            bool read_data = argc >= 5 && std::string(argv[4]) == "--read-data";
+            bool read_data = false;
+            int sample_pct = 100;
+            for (int i = 4; i < argc; ++i) {
+                std::string arg = argv[i];
+                if (arg == "--read-data") {
+                    read_data = true;
+                } else if (arg == "--sample" && i + 1 < argc) {
+                    read_data = true;
+                    sample_pct = std::clamp(std::stoi(argv[++i]), 1, 100);
+                }
+            }
             auto repo = aoni::AoniRepo::open(argv[2], argv[3]);
-            auto rep = repo->check(read_data);
+            auto rep = repo->check(read_data, sample_pct);
             std::cout << "ok=" << (rep.ok ? "true" : "false")
                       << " snapshots=" << rep.snapshots_checked
                       << " chunks=" << rep.chunks_checked
+                      << " sample_pct=" << sample_pct
                       << " duration_ms=" << rep.duration_ms << "\n"
                       << rep.details << "\n";
             return rep.ok ? 0 : 2;
+        }
+
+        if (cmd == "compact" && argc >= 4) {
+            double min_dead_ratio = 0.35;
+            if (argc >= 5) {
+                int pct = std::clamp(std::stoi(argv[4]), 1, 99);
+                min_dead_ratio = static_cast<double>(pct) / 100.0;
+            }
+            auto repo = aoni::AoniRepo::open(argv[2], argv[3]);
+            auto rep = repo->compact(min_dead_ratio);
+            std::cout << "packs_scanned=" << rep.packs_scanned
+                      << " packs_removed_empty=" << rep.packs_removed_empty
+                      << " packs_repacked=" << rep.packs_repacked
+                      << " packs_created=" << rep.packs_created
+                      << " live_chunks_moved=" << rep.live_chunks_moved
+                      << " bytes_reclaimed=" << rep.bytes_reclaimed
+                      << " duration_ms=" << rep.duration_ms << "\n";
+            return 0;
+        }
+
+        if (cmd == "append-only" && argc >= 5) {
+            std::string mode = argv[4];
+            bool enable = (mode == "on" || mode == "true" || mode == "1");
+            if (!enable && mode != "off" && mode != "false" && mode != "0") {
+                throw std::runtime_error("Expected 'on' or 'off' for append-only");
+            }
+            auto repo = aoni::AoniRepo::open(argv[2], argv[3]);
+            repo->set_append_only(enable);
+            std::cout << "append_only=" << (repo->is_append_only() ? "on" : "off") << "\n";
+            return 0;
         }
 
         if (cmd == "import-preview" && argc >= 3) {

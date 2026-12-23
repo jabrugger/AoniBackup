@@ -48,8 +48,64 @@ struct SnapshotFull {
     std::vector<FileEntry> entries;
 };
 
+struct RepoLockInfo {
+    std::string id;
+    bool exclusive = false;
+    std::string hostname;
+    uint32_t pid = 0;
+    int64_t created_unix = 0;
+};
+
+struct CompactReport {
+    uint64_t duration_ms = 0;
+    size_t packs_scanned = 0;
+    size_t packs_removed_empty = 0;
+    size_t packs_repacked = 0;
+    size_t packs_created = 0;
+    size_t live_chunks_moved = 0;
+    uint64_t bytes_before = 0;
+    uint64_t bytes_after = 0;
+    uint64_t bytes_reclaimed = 0;
+};
+
+/// Movable RAII guard representing an active lock file in `<repo>/locks/`.
+class RepoLockGuard {
+public:
+    RepoLockGuard() = default;
+    explicit RepoLockGuard(std::filesystem::path lock_file) : lock_file_(std::move(lock_file)) {}
+    ~RepoLockGuard() { release(); }
+
+    RepoLockGuard(const RepoLockGuard&) = delete;
+    RepoLockGuard& operator=(const RepoLockGuard&) = delete;
+    RepoLockGuard(RepoLockGuard&& other) noexcept : lock_file_(std::move(other.lock_file_)) {
+        other.lock_file_.clear();
+    }
+    RepoLockGuard& operator=(RepoLockGuard&& other) noexcept {
+        if (this != &other) {
+            release();
+            lock_file_ = std::move(other.lock_file_);
+            other.lock_file_.clear();
+        }
+        return *this;
+    }
+
+    void release() noexcept {
+        if (!lock_file_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(lock_file_, ec);
+            lock_file_.clear();
+        }
+    }
+
+    bool active() const { return !lock_file_.empty(); }
+    const std::filesystem::path& path() const { return lock_file_; }
+
+private:
+    std::filesystem::path lock_file_;
+};
+
 /// Open, indexed AoniRepo v1 handle kept in memory for instant browsing, previews,
-/// deduplicated backups, restore, prune, and integrity verification.
+/// deduplicated backups, restore, prune, compaction, and integrity verification.
 class AoniRepo {
 public:
     static void init(const std::string& repo_path, const std::string& password, int zstd_level = 3);
@@ -57,6 +113,12 @@ public:
 
     const std::string& path() const { return repo_path_; }
     int zstd_level() const { return zstd_level_; }
+    bool is_append_only() const { return append_only_; }
+    void set_append_only(bool enabled);
+
+    /// Cooperative lock files in `<repo>/locks/` to coordinate multi-machine access.
+    std::vector<RepoLockInfo> list_active_locks(int64_t stale_ttl_secs = 1800) const;
+    RepoLockGuard acquire_lock(bool exclusive, int64_t stale_ttl_secs = 1800) const;
 
     /// Reload all index files from disk into memory.
     void reload_index();
@@ -96,7 +158,10 @@ public:
         const std::filesystem::path& destination) const;
 
     size_t delete_snapshots_and_prune(const std::vector<std::string>& snapshot_ids);
-    CheckReport check(bool read_data) const;
+    /// Repack fragmented packs whose dead byte ratio is >= `min_dead_ratio` (zero re-encryption).
+    CompactReport compact(double min_dead_ratio = 0.35);
+    /// Verify snapshot metadata and optionally verify `sample_percent` (1..100) of unique chunks.
+    CheckReport check(bool read_data, int sample_percent = 100) const;
 
     static uint64_t dir_size_bytes(const std::filesystem::path& dir);
 
@@ -104,6 +169,7 @@ private:
     std::string repo_path_;
     std::string repo_id_;
     int zstd_level_ = 3;
+    bool append_only_ = false;
     Key256 key_{};
     std::unordered_map<std::string, ChunkLoc> index_;
 
