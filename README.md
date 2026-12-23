@@ -1,26 +1,40 @@
 # AoniBackup
 
-Aplicación de respaldo nativa para Windows (x64), **muy rápida**, **liviana (~2 MB)**, **simple de usar**, **confiable** y **segura**, escrita en **C++20 + Win32** bajo licencia **MIT**.
+Aplicación de respaldo nativa para Windows (x64), **muy rápida**, **liviana (~2,6 MB)**, **simple de usar**, **confiable** y **segura**, escrita en **C++20 + Win32** bajo licencia **MIT**.
 
 ## Características principales
 
-- **Motor nativo C++20 x64:** deduplicación por bloques (**FastCDC** + **BLAKE3** SIMD), compresión **Zstandard (`zstd`)** con salto automático de datos incompresibles, y cifrado autenticado **AES-256-GCM** acelerado por hardware vía **Windows CNG (`bcrypt.dll`)**.
+- **Motor nativo C++20 x64:** pipeline multihilo con progreso en vivo y cancelación, deduplicación por bloques (**FastCDC** + **BLAKE3** SIMD), compresión **Zstandard (`zstd`)** con salto automático de datos incompresibles, y cifrado autenticado **AES-256-GCM** acelerado por hardware vía **Windows CNG (`bcrypt.dll`)**.
 - **Credenciales transparentes:** claves guardadas en **Windows Credential Manager** + generación de **Recovery Key** exportable.
+- **Archivos en uso (VSS nativo):** soporte de **Volume Shadow Copy Service** (`vssapi.lib`) con limpieza RAII y fallback automático con aviso si no se ejecuta como Administrador.
 - **Multidestino con aislamiento de fallos:** discos locales/USB, carpetas de red (SMB/UNC) y unidades/carpetas sincronizadas en la nube, con verificación previa de accesibilidad y espacio libre.
 - **Retención inteligente:** cobertura diaria mínima + *N* versiones mensuales **distintas por cambios reales** (`tree_id` BLAKE3), protegiendo siempre ante ejecuciones parciales o fallidas.
-- **Hooks Pre/Post-Backup:** soporte nativo para scripts externos con códigos de salida (`0` OK, `2` Parcial, error).
-- **UI nativa Win32 (Common Controls v6):** arranque instantáneo (< 20 ms), `ListView` virtual para cientos de miles de archivos, vista previa en memoria (*0 escrituras en disco*), doble clic para abrir archivos sin extraer el backup, planificador automático, `KeepAwake`, bandeja del sistema e inicio con Windows.
+- **Hooks Pre/Post-Backup:** editor visual y soporte nativo para scripts externos con códigos de salida (`0` OK, `2` Parcial, error).
+- **Exploración sin extraer + Montaje virtual WebDAV:** `ListView` virtual para cientos de miles de archivos, vista previa en memoria (*0 escrituras en disco*), doble clic para abrir archivos efímeros en solo lectura y botón **Montar** (`\\localhost@<puerto>\aoni`, solo lectura, RFC 4918, sin drivers de kernel) para explorar snapshots de esta u otra PC directo en el Explorador de Windows.
+- **Importación extensible de tareas:** autodetección e importación con vista previa desde **Cobian Reflector / Backup 11 Gravity** (`.lst`), **KLS Backup** (`.bkp`/`.kls`/`.kbp`/`.xml`) y **AoniBackup** (`.json`), preparada para sumar otros backupers mediante `ImportProvider`.
+- **UI nativa Win32 (Common Controls v6):** barra superior + lista de tareas (estilo Cobian) + panel de detalles/historial/logs, tema **Claro/Oscuro** (`Ctrl+D`), arranque instantáneo (< 20 ms), planificador automático, `KeepAwake`, bandeja del sistema e inicio con Windows.
 
-## Compilación (Windows x64 + Visual Studio)
+## Compilación y tests (Windows x64 + Visual Studio)
 
 ```powershell
-# Desde una consola x64 Native Tools Command Prompt for VS (o usando build.ps1):
+# Compilar en Release:
 .\build.ps1
+
+# Compilar y ejecutar las 10 suites de tests:
+.\build.ps1 -Config Release -RunTests
+```
+
+## CLI (`aoni.exe`)
+
+```text
+aoni bench <repo_dir> <source_dir> [zstd_level]
+aoni check <repo_dir> <password> [--read-data]
+aoni import-preview <file>
 ```
 
 ## Documentación
 
-- [Arquitectura y Plan de MVP](docs/ARCHITECTURE.md)
+- [Especificación Técnica y Arquitectura](docs/ARCHITECTURE.md)
 
 ## Licencia
 
