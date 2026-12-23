@@ -224,7 +224,7 @@ struct MainApp {
     std::atomic<bool> stop_scheduler{false};
     std::thread scheduler_thread;
 
-    // Layout constants (SolarWinds / Cove enterprise shell)
+    // Layout constants (main shell)
     static constexpr int TOPBAR_H = 46;
     static constexpr int SIDEBAR_W = 204;
     static constexpr int STATUS_H = 30;
@@ -2037,7 +2037,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     SendMessageW(app.edit_task_search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Buscar tarea u origen..."));
     app.btn_reset_filter = make_btn(L"Limpiar filtros", ID_BTN_RESET_FILTER, WS_VISIBLE);
 
-    // 5. Modern Task Table (SolarWinds-style columns with status strip & 14-run sparkline)
+    // 5. Task Table (status strip + 14-run sparkline)
     app.lv_tasks = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_TASKS), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_tasks, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
     lv_add_col(app.lv_tasks, 0, L"Tarea", 185);

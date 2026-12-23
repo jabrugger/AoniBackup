@@ -13,7 +13,7 @@ Aplicación de respaldo nativa para Windows (x64), **muy rápida**, **liviana (~
 - **Exploración sin extraer + Montaje virtual WebDAV:** `ListView` virtual para cientos de miles de archivos, vista previa en memoria (*0 escrituras en disco*), doble clic para abrir archivos efímeros en solo lectura y botón **Montar** (`\\localhost@<puerto>\aoni`, solo lectura, RFC 4918, sin drivers de kernel) para explorar snapshots de esta u otra PC directo en el Explorador de Windows.
 - **Importación extensible de tareas:** autodetección e importación con vista previa desde **Cobian Reflector / Backup 11 Gravity** (`.lst`), **KLS Backup** (`.bkp`/`.kls`/`.kbp`/`.xml`) y **AoniBackup** (`.json`), preparada para sumar otros backupers mediante `ImportProvider`.
 - **Modo dual (App en bandeja o Servicio de Windows):** instalá `AoniBackupService` para correr respaldos sin sesión iniciada y con **VSS automático sin UAC**, compartiendo base de datos (`%ProgramData%\AoniBackup`) y bóveda DPAPI máquina con la GUI vía Named Pipe en vivo.
-- **UI nativa Win32 (Common Controls v6):** barra superior + lista de tareas (estilo Cobian) + panel de detalles/historial/logs, tema **Claro/Oscuro** (`Ctrl+D`), arranque instantáneo (< 20 ms), planificador automático, `KeepAwake`, bandeja del sistema e inicio con Windows.
+- **UI nativa Win32 + GDI+ (Common Controls v6):** barra lateral oscura, 3 tarjetas KPI con gráficos Donut, tabla de tareas con barra de estado e historial visual, panel inferior de detalles/logs, tema **Claro/Oscuro** (`Ctrl+D`), arranque instantáneo (< 20 ms), planificador automático, `KeepAwake`, bandeja del sistema e inicio con Windows.
 
 ## Compilación y tests (Windows x64 + Visual Studio)
 
@@ -39,6 +39,7 @@ aoni service-start | service-stop | service-status
 ## Documentación
 
 - [Especificación Técnica y Arquitectura](docs/ARCHITECTURE.md)
+- [Hoja de Ruta (Roadmap)](docs/ROADMAP.md)
 
 ## Licencia
 

@@ -20,7 +20,7 @@ struct UiPalette {
     COLORREF ink;           // Primary text
     COLORREF muted;         // Secondary / muted text
 
-    // Corporate primary accent (SolarWinds / Cove blue)
+    // Primary UI accent color
     COLORREF accent;
     COLORREF accent_hover;
     COLORREF accent_text;
@@ -94,7 +94,7 @@ inline UiPalette make_palette(bool dark) {
         };
     }
 
-    // Light mode: SolarWinds / Cove aesthetic (dark shell + soft gray canvas + crisp white cards)
+    // Light mode: dark shell + soft gray canvas + crisp white cards
     return UiPalette{
         RGB(242, 244, 247), // bg (#F2F4F7)
         RGB(255, 255, 255), // bar (#FFFFFF)

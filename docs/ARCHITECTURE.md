@@ -60,9 +60,10 @@
 
 | Archivo | Responsabilidad |
 |---|---|
-| `src/gui/main.cpp` | Ventana principal (estilo Cobian + Chucao), barra de herramientas, lista de tareas a la izquierda, panel derecho con modos `TaskDetail` / `Explorer` / `Destinations`, bandeja del sistema, planificador en segundo plano, atajos y caché en memoria de repositorios abiertos. |
+| `src/gui/main.cpp` | Ventana principal (barra superior oscura, barra lateral izquierda, panel de control con tabla de tareas + detalles/historial/logs, vistas `Explorer` y `Destinations`), bandeja del sistema, planificador en segundo plano, atajos y caché en memoria de repositorios abiertos. |
+| `src/gui/dashboard.hpp` | Tarjetas KPI con gráficos Donut en GDI+ (antialiasing), barra lateral de estado por fila y sparkline de últimas 14 ejecuciones. |
 | `src/gui/dialogs.hpp/.cpp` | Diálogos modales nativos: alta de repositorio (tipos genéricos de almacenamiento), Recovery Key, editor visual de Hooks Pre/Post, editor de tareas (con `+ Nuevo destino` inline y checkbox VSS), asistente de importación con vista previa y asignación de destinos, selectores `IFileOpenDialog` y registro de inicio automático / tema oscuro. |
-| `src/gui/theme.hpp` | Paletas Claro/Oscuro (`UiPalette`), integración DWM para barra de título Windows 11 y botones planos `BS_OWNERDRAW` (`Primary`, `Secondary`, `Danger`, `NavTab`, `Ghost`). |
+| `src/gui/theme.hpp` | Paletas Claro/Oscuro (`UiPalette`), integración DWM para barra de título Windows 11 y botones planos `BS_OWNERDRAW` (`Primary`, `Secondary`, `Danger`, `NavTab`, `Ghost`, `SidebarItem`, `SidebarSub`, `TopBarGhost`, `TopBarPrimary`). |
 | `src/gui/aoni.rc`, `resource.h`, `AoniBackup.manifest` | Icono multiresolución (`16/32/48/64` DIB + `256` PNG) y manifiesto Common Controls v6 / DPI. |
 | `src/cli/main.cpp` | Subcomandos: `bench`, `check [--read-data]`, `import-preview <archivo>`, `service-install`, `service-uninstall`, `service-start`, `service-stop`, `service-status`, `--service` y `--service-console`. |
 | `tests/main.cpp` | Suite de 11 pruebas unitarias y de integración (`aoni_tests.exe`). |
@@ -113,7 +114,7 @@ Formato abierto, simple, atómico y verificable:
 
 ## 7. Interfaz Gráfica (`AoniBackup.exe`)
 
-* **Dashboard nativo estilo SolarWinds / Cove (Win32 + GDI+, doble buffer sin parpadeo):**
+* **Panel de control nativo (Win32 + GDI+, doble buffer sin parpadeo):**
   * **Barra superior oscura (46 px):** marca `AoniBackup` con acento ámbar, botón **`Servicio`** (`● Servicio activo` en verde cuando corre), toggle **`Inicio automático`** y selector de tema **`Claro / Oscuro`**. La barra de título Windows 11 se fusiona con DWM.
   * **Sidebar izquierda oscura (204 px):** navegación vertical con filtros rápidos (`Panel de tareas` → *Todas*, *Con errores / avisos*, *Sin backup > 48h*, `Explorador`, `Destinos`, `Importar tareas...`, `Exportar config...`).
   * **3 tarjetas KPI con gráficos Donut GDI+ (antialiasing):**
@@ -145,15 +146,11 @@ Arquitectura pensada para sumar migraciones desde otros programas de backup sin 
 | **KLS Backup** | `.bkp`, `.kls`, `.kbp`, `.xml` | Perfiles simples o múltiples: `<General>`, `<BackupItems>` (advierte plugins/Registry/SQL/nube), `<Target>`, `<Filters>`, `<Schedule>` y `<BeforeBackup>`/`<AfterBackup>`. |
 | **AoniBackup** | `.json` | Reimportación de bundles exportados desde otra PC, resolviendo etiquetas de destino originales. |
 
-### Roadmap de proveedores futuros
-
-Agregar un nuevo backuper requiere únicamente implementar una subclase de `ImportProvider` y registrarla en `ImporterRegistry::default_registry()` (candidatos previstos: Duplicati, FreeFileSync, SyncBack, UrBackup, Veeam Agent, Restic/Borg).
-
 ---
 
 ## 9. Modo Dual: Aplicación vs. Servicio de Windows (`AoniBackupService`)
 
-Igual que Cobian Reflector, AoniBackup puede correr como **aplicación en bandeja** o como **Servicio de Windows nativo**:
+AoniBackup puede correr como **aplicación en bandeja** o como **Servicio de Windows nativo**:
 
 * **Base de datos y claves compartidas:** en modo servicio usa `%ProgramData%\AoniBackup\aoni.db` (SQLite WAL con ACLs explícitas `SY/BA/AU`) y **`MachineDpapiCredentialStore`** (`CRYPTPROTECT_LOCAL_MACHINE` en `%ProgramData%\AoniBackup\keys`), con respaldo de lectura hacia Windows Credential Manager (`HybridCredentialStore`).
 * **Ejecución sin sesión + VSS automático:** `aoni.exe --service` corre en Session 0 bajo `LocalSystem` (o con cuenta de usuario opcional para unidades mapeadas de red), eliminando carteles UAC al usar VSS.
@@ -189,14 +186,3 @@ aoni --service | --service-console
 9. `webdav_readonly_mount` — `OPTIONS`, `PROPFIND`, `GET`, `Range` (`206`), `PUT` (`403`) y `404` sobre un repositorio cifrado real.
 10. `importers` — Cobian Reflector XML, Cobian Gravity 11 UTF-16 LE BOM en disco, KLS Backup XML y round-trip de AoniBackup JSON.
 11. `service_vault_and_ipc` — `MachineDpapiCredentialStore` (sin texto plano en disco) y ejecución end-to-end de `ServiceEngine` + `ServiceIpcClient` sobre Named Pipe real.
-
----
-
-## 11. Roadmap — Próxima Fase (Mejoras de Motor)
-
-Ideas seleccionadas de Kopia, Restic, Duplicati y FreeFileSync para la siguiente iteración (manteniendo el binario liviano y nativo):
-
-1. **Notificaciones:** aviso nativo de Windows (Toast / globo en bandeja) y alerta opcional por **Webhook** (Telegram / Discord / ntfy / Teams) o SMTP ante ejecuciones `Failed` o `Partial`.
-2. **Salud de repositorio a largo plazo:** locks de repositorio (`locks/`) para acceso concurrente desde varias PCs, compactación de packs con alta fragmentación y verificación parcial aleatoria anti-*bit-rot*.
-3. **Diff y exclusiones inteligentes:** comparador visual entre dos snapshots en el Explorador, presets de exclusiones típicas de Windows y soporte de `.aoniignore`.
-4. **Respaldo pendiente (Catch-up) e importadores extra:** ejecución automática apenas reaparece un destino USB/red desconectado, límite opcional de velocidad/hilos e importadores de Duplicati y FreeFileSync.

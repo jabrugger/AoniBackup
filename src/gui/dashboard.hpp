@@ -124,7 +124,7 @@ inline void draw_kpi_card(
     g.DrawString(kpi_num.c_str(), -1, &f_big, Gdiplus::PointF(x + 14.0f, y + 11.0f), &sf, &ink_br);
     g.DrawString(kpi_title.c_str(), -1, &f_title, Gdiplus::PointF(x + 16.0f + measure_rc.Width, y + 13.0f), &sf, &muted_br);
 
-    // Thin segmented progress bar under title (matching SolarWinds / Cove reference)
+    // Thin segmented progress bar under title
     Gdiplus::REAL bar_x = x + 14.0f;
     Gdiplus::REAL bar_y = y + 36.0f;
     Gdiplus::REAL bar_w = w - 28.0f;
