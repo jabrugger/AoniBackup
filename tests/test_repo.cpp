@@ -10,12 +10,27 @@
 #include "core/store.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
+
+static size_t count_regular_files(const fs::path& dir) {
+    size_t count = 0;
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) return 0;
+    for (fs::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code fec;
+        if (it->is_regular_file(fec)) ++count;
+    }
+    return count;
+}
 
 TEST_CASE("service_security_acls_and_integrity") {
     const std::wstring dir_sddl = aoni::Store::service_data_dir_sddl();
@@ -415,9 +430,12 @@ TEST_CASE("cancelled backup unlocks stale lock before prune") {
 
     {
         std::ofstream(src_base / L"base.txt", std::ios::binary) << "baseline";
-        auto big_data = aoni::random_bytes(24 * 1024 * 1024);
-        std::ofstream(src_big / L"big.bin", std::ios::binary)
-            .write(reinterpret_cast<const char*>(big_data.data()), static_cast<std::streamsize>(big_data.size()));
+        for (int i = 0; i < 4; ++i) {
+            auto big_data = aoni::random_bytes(16 * 1024 * 1024);
+            fs::path big_file = src_big / (L"big_" + std::to_wstring(i) + L".bin");
+            std::ofstream(big_file, std::ios::binary)
+                .write(reinterpret_cast<const char*>(big_data.data()), static_cast<std::streamsize>(big_data.size()));
+        }
     }
 
     std::string key = aoni::generate_recovery_key();
@@ -427,7 +445,20 @@ TEST_CASE("cancelled backup unlocks stale lock before prune") {
 
     auto b1 = repo->backup({aoni::wide_to_utf8(src_base.wstring())}, {}, {}, "T2", "BaseTask");
 
+    const size_t before_data = count_regular_files(repo_dir / L"data");
     std::atomic<bool> cancel{false};
+    std::atomic<bool> stop_watcher{false};
+    std::thread watcher([&]() {
+        while (!stop_watcher.load() && !cancel.load()) {
+            if (count_regular_files(repo_dir / L"locks") > 0 &&
+                count_regular_files(repo_dir / L"data") > before_data) {
+                cancel.store(true);
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+
     bool was_cancelled = false;
     try {
         (void)repo->backup(
@@ -437,6 +468,8 @@ TEST_CASE("cancelled backup unlocks stale lock before prune") {
     } catch (const aoni::BackupCancelledError&) {
         was_cancelled = true;
     }
+    stop_watcher.store(true);
+    watcher.join();
     REQUIRE(was_cancelled);
 
     // Must succeed immediately without failing on the leftover lock from the cancelled backup
@@ -596,29 +629,47 @@ TEST_CASE("backup succeeds when auto_prune fails without double counting") {
     auto snap_old = first_repo->backup({aoni::wide_to_utf8(p_src.wstring())}, {}, {"task:" + pt.id}, pt.id, pt.name);
     (void)snap_old;
 
-    // Add new incompressible data so run #2 emits status progress after loading parent snapshots.
+    // Add new incompressible data so run #2 writes pack files after loading parent snapshots.
     {
-        auto extra = aoni::random_bytes(24 * 1024 * 1024);
-        std::ofstream(p_src / L"extra.bin", std::ios::binary)
-            .write(reinterpret_cast<const char*>(extra.data()), static_cast<std::streamsize>(extra.size()));
+        for (int i = 0; i < 4; ++i) {
+            auto extra = aoni::random_bytes(16 * 1024 * 1024);
+            fs::path extra_file = p_src / (L"extra_" + std::to_wstring(i) + L".bin");
+            std::ofstream(extra_file, std::ios::binary)
+                .write(reinterpret_cast<const char*>(extra.data()), static_cast<std::streamsize>(extra.size()));
+        }
     }
 
-    // Write a corrupt snapshot file during backup progress so backup succeeds immediately
-    // and auto-prune fails fast (<1s) instead of waiting on Windows share-lock backoff retries.
-    bool injected = false;
+    // Write a corrupt snapshot file once pack writes begin (or on first progress tick) so
+    // backup succeeds immediately and auto-prune fails fast (<1s) instead of waiting on
+    // Windows share-lock backoff retries.
+    const size_t before_data = count_regular_files(p_repo / L"data");
+    std::atomic<bool> injected{false};
+    std::atomic<bool> stop_watcher{false};
+    auto trigger_corrupt_snap = [&]() {
+        if (injected.exchange(true)) return;
+        fs::path bad_snap = p_repo / L"snapshots" / L"1111111111111111111111111111111111111111111111111111111111111111";
+        std::ofstream(bad_snap, std::ios::binary) << "BAD-BYTES";
+    };
+
+    std::thread watcher([&]() {
+        while (!stop_watcher.load() && !injected.load()) {
+            if (count_regular_files(p_repo / L"data") > before_data) {
+                trigger_corrupt_snap();
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+
     auto run_prune_err = aoni::run_task(
         pstore, pcreds, "PruneIso",
-        [&](const aoni::BackupProgress&) {
-            if (!injected) {
-                injected = true;
-                fs::path bad_snap = p_repo / L"snapshots" / L"1111111111111111111111111111111111111111111111111111111111111111";
-                std::ofstream(bad_snap, std::ios::binary) << "BAD-BYTES";
-            }
-        });
-    REQUIRE(injected);
+        [&](const aoni::BackupProgress&) { trigger_corrupt_snap(); });
+    stop_watcher.store(true);
+    watcher.join();
+    REQUIRE(injected.load());
 
     REQUIRE(run_prune_err.destination_results.size() == 1);
-    INFO("injected=" << injected << " err=" << run_prune_err.destination_results[0].error_message.value_or(""));
+    INFO("injected=" << injected.load() << " err=" << run_prune_err.destination_results[0].error_message.value_or(""));
     CHECK(run_prune_err.destination_results[0].snapshot_id.has_value());
     CHECK(run_prune_err.destination_results[0].status == aoni::RunStatus::Partial);
     CHECK(run_prune_err.status == aoni::RunStatus::Partial);
@@ -829,7 +880,7 @@ TEST_CASE("round-trip byte-for-byte unicode, brackets, long path >260, empty, an
     }
     write_file_raw(f_large, d_large);
 
-    // 5. Long path > 260 characters using Windows extended-length prefix \\?\ 
+    // 5. Long path > 260 characters using Windows extended-length prefix (\\?\)
     std::wstring long_rel;
     for (int i = 0; i < 6; ++i) {
         long_rel += L"carpeta_larga_de_prueba_segmento_" + std::to_wstring(i) + L"\\";
@@ -936,15 +987,16 @@ TEST_CASE("error matrix: full disk, wrong password, missing engine, missing dest
     CHECK(!fs::exists(gone_dir));
 
     // 5. Destination becomes unavailable mid-backup (local NTFS blocks deleting an open
-    //    pack file in data/, so replace snapshots/ with a regular file to fail the commit
-    //    phase deterministically when restic tries to finalize the snapshot).
+    //    pack file in data/, so replace snapshots/ with a regular file once pack writes
+    //    begin or on the first progress tick, failing the commit phase deterministically).
     {
         fs::path big_src = tmp / L"big_src";
         fs::create_directories(big_src);
-        fs::path big_file = big_src / L"payload.bin";
-        {
-            auto buf = aoni::random_bytes(32 * 1024 * 1024);
+        for (int i = 0; i < 4; ++i) {
+            auto buf = aoni::random_bytes(16 * 1024 * 1024);
+            fs::path big_file = big_src / (L"payload_" + std::to_wstring(i) + L".bin");
             std::ofstream os(big_file, std::ios::binary | std::ios::trunc);
+            REQUIRE(static_cast<bool>(os));
             os.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
         }
 
@@ -953,29 +1005,60 @@ TEST_CASE("error matrix: full disk, wrong password, missing engine, missing dest
         aoni::AoniRepo::init(mid_u8, key, 1);
         auto repo = aoni::AoniRepo::open(mid_u8, key, 1);
 
-        bool removed_mid = false;
+        std::atomic<bool> removed_mid{false};
+        std::atomic<bool> stop_watcher{false};
+        std::mutex rm_mu;
         std::error_code rm_ec;
+
+        auto trigger_unavailable = [&]() {
+            if (removed_mid.exchange(true)) return;
+            std::lock_guard<std::mutex> lk(rm_mu);
+            fs::remove_all(mid_repo / L"snapshots", rm_ec);
+            if (!rm_ec) {
+                std::ofstream(mid_repo / L"snapshots", std::ios::binary) << "unavailable";
+            }
+        };
+
+        std::thread watcher([&]() {
+            while (!stop_watcher.load() && !removed_mid.load()) {
+                std::error_code it_ec;
+                fs::path data_dir = mid_repo / L"data";
+                if (fs::is_directory(data_dir, it_ec)) {
+                    for (fs::recursive_directory_iterator it(data_dir, it_ec), end;
+                         !it_ec && it != end;
+                         it.increment(it_ec)) {
+                        std::error_code f_ec;
+                        if (it->is_regular_file(f_ec)) {
+                            trigger_unavailable();
+                            return;
+                        }
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        });
+
         bool threw = false;
         std::string err_msg;
         try {
             (void)repo->backup(
                 {aoni::wide_to_utf8(big_src.wstring())}, {}, {}, "T-MID", "MidDisappear",
-                [&](const aoni::BackupProgress&) {
-                    if (!removed_mid) {
-                        removed_mid = true;
-                        fs::remove_all(mid_repo / L"snapshots", rm_ec);
-                        if (!rm_ec) {
-                            std::ofstream(mid_repo / L"snapshots", std::ios::binary) << "unavailable";
-                        }
-                    }
-                });
+                [&](const aoni::BackupProgress&) { trigger_unavailable(); });
         } catch (const std::exception& ex) {
             threw = true;
             err_msg = ex.what();
         }
-        INFO("removed_mid=" << removed_mid << " rm_ec=" << rm_ec.message() << " err_msg=" << err_msg);
-        REQUIRE(removed_mid);
-        REQUIRE(!rm_ec);
+        stop_watcher.store(true);
+        watcher.join();
+
+        std::error_code ec_copy;
+        {
+            std::lock_guard<std::mutex> lk(rm_mu);
+            ec_copy = rm_ec;
+        }
+        INFO("removed_mid=" << removed_mid.load() << " rm_ec=" << ec_copy.message() << " err_msg=" << err_msg);
+        REQUIRE(removed_mid.load());
+        REQUIRE(!ec_copy);
         CHECK(threw);
     }
 
