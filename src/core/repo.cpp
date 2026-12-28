@@ -789,6 +789,13 @@ BackupReport AoniRepo::backup(
     BackupReport report;
     uint64_t error_events = 0;
 
+    auto record_error_item = [&](const std::string& item) {
+        if (item.empty() || report.failed_files.size() >= 10) return;
+        if (std::find(report.failed_files.begin(), report.failed_files.end(), item) == report.failed_files.end()) {
+            report.failed_files.push_back(item);
+        }
+    };
+
     auto handle_line = [&](const std::string& line) {
         auto j = nlohmann::json::parse(line, nullptr, false);
         if (j.is_discarded() || !j.is_object()) return;
@@ -809,10 +816,7 @@ BackupReport AoniRepo::backup(
             on_progress(p);
         } else if (mtype == "error") {
             ++error_events;
-            std::string item = j.value("item", "");
-            if (!item.empty() && report.failed_files.size() < 10) {
-                report.failed_files.push_back(std::move(item));
-            }
+            record_error_item(j.value("item", ""));
         } else if (mtype == "summary") {
             report.snapshot_id = j.value("snapshot_id", "");
             report.files_new = j.value("files_new", uint64_t{0});
@@ -833,6 +837,18 @@ BackupReport AoniRepo::backup(
         // Release stale locks left by TerminateProcess (uses `unlock`, never `--remove-all`).
         try { unlock_stale_locks(); } catch (...) {}
         throw;
+    }
+
+    // restic emits JSON error events on stderr during backup.
+    if (!res.stderr_data.empty()) {
+        std::istringstream err_iss(res.stderr_data);
+        std::string eline;
+        while (std::getline(err_iss, eline)) {
+            std::string trimmed = trim_ws(eline);
+            if (!trimmed.empty() && trimmed.front() == '{') {
+                handle_line(trimmed);
+            }
+        }
     }
 
     // Exit code 3 = partial backup (some source files/folders could not be read).

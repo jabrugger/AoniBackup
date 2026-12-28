@@ -640,3 +640,45 @@ TEST_CASE("backup succeeds when auto_prune fails without double counting") {
     std::error_code ec;
     fs::remove_all(tmp, ec);
 }
+
+TEST_CASE("partial backup captures failed file names from stderr JSON") {
+    fs::path tmp = make_temp_dir("stderr_failed");
+    fs::path src = tmp / L"src";
+    fs::path repo_dir = tmp / L"repo";
+    fs::create_directories(src);
+
+    fs::path ok_file = src / L"ok.txt";
+    fs::path locked_range = src / L"locked_range.bin";
+    {
+        std::ofstream(ok_file, std::ios::binary) << "readable";
+        std::vector<char> big(3 * 1024 * 1024, 'E');
+        std::ofstream(locked_range, std::ios::binary).write(big.data(), static_cast<std::streamsize>(big.size()));
+    }
+
+    std::string key = aoni::generate_recovery_key();
+    std::string repo_u8 = aoni::wide_to_utf8(repo_dir.wstring());
+    aoni::AoniRepo::init(repo_u8, key, 1);
+    auto repo = aoni::AoniRepo::open(repo_u8, key, 1);
+
+    HANDLE h_rng = CreateFileW(locked_range.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(h_rng != INVALID_HANDLE_VALUE);
+    OVERLAPPED ov{};
+    ov.Offset = 1 * 1024 * 1024;
+    REQUIRE(LockFileEx(h_rng, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1 * 1024 * 1024, 0, &ov));
+
+    auto brep = repo->backup({aoni::wide_to_utf8(src.wstring())}, {}, {}, "T6", "StderrTask");
+
+    UnlockFileEx(h_rng, 0, 1 * 1024 * 1024, 0, &ov);
+    CloseHandle(h_rng);
+
+    CHECK(brep.files_failed >= 1);
+    CHECK(!brep.failed_files.empty());
+    bool found_name = false;
+    for (const auto& f : brep.failed_files) {
+        if (f.find("locked_range.bin") != std::string::npos) found_name = true;
+    }
+    CHECK(found_name);
+
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+}
