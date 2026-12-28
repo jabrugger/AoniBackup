@@ -29,10 +29,15 @@ PreflightReport check_destination(
         }
     }
 
-    bool repo_init = fs::is_regular_file(p / L"config.json", ec);
+    bool repo_init = fs::is_regular_file(p / L"config", ec);
     if (require_initialized && !repo_init) {
+        if (fs::is_regular_file(p / L"config.json", ec)) {
+            throw std::runtime_error(
+                "Destination '" + path_str + "' uses the previous experimental format (config.json). "
+                "Create a new destination folder to use the current storage engine.");
+        }
         throw std::runtime_error(
-            "Destination '" + path_str + "' does not contain an initialized repository (missing config.json). Refusing to auto-initialize.");
+            "Destination '" + path_str + "' does not contain an initialized repository (missing config). Refusing to auto-initialize.");
     }
 
     // Write probe

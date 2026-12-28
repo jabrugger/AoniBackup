@@ -1,6 +1,5 @@
 #pragma once
 
-#include "core/crypto.hpp"
 #include "core/models.hpp"
 
 #include <atomic>
@@ -10,13 +9,10 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <utility>
+#include <tuple>
 #include <vector>
 
 namespace aoni {
-
-class VssSnapshotSet;
 
 struct BackupCancelledError : public std::runtime_error {
     BackupCancelledError() : std::runtime_error("Backup cancelled by user") {}
@@ -34,14 +30,6 @@ struct BackupProgress {
 };
 
 using ProgressCallback = std::function<void(const BackupProgress&)>;
-
-struct ChunkLoc {
-    std::string pack_id;
-    uint64_t offset = 0;
-    uint32_t packed_len = 0;
-    uint32_t raw_len = 0;
-    bool compressed = false;
-};
 
 struct SnapshotFull {
     SnapshotSummary summary;
@@ -67,6 +55,12 @@ struct SnapshotDiffReport {
     std::vector<SnapshotDiffEntry> entries;
 };
 
+enum class RestoreOverwrite {
+    Always,
+    IfChanged,
+    Never,
+};
+
 /// Default exclusion patterns for common Windows temporary/system files and caches.
 std::vector<std::string> default_windows_exclude_presets();
 
@@ -90,62 +84,28 @@ struct CompactReport {
     uint64_t bytes_reclaimed = 0;
 };
 
-/// Movable RAII guard representing an active lock file in `<repo>/locks/`.
-class RepoLockGuard {
-public:
-    RepoLockGuard() = default;
-    explicit RepoLockGuard(std::filesystem::path lock_file) : lock_file_(std::move(lock_file)) {}
-    ~RepoLockGuard() { release(); }
-
-    RepoLockGuard(const RepoLockGuard&) = delete;
-    RepoLockGuard& operator=(const RepoLockGuard&) = delete;
-    RepoLockGuard(RepoLockGuard&& other) noexcept : lock_file_(std::move(other.lock_file_)) {
-        other.lock_file_.clear();
-    }
-    RepoLockGuard& operator=(RepoLockGuard&& other) noexcept {
-        if (this != &other) {
-            release();
-            lock_file_ = std::move(other.lock_file_);
-            other.lock_file_.clear();
-        }
-        return *this;
-    }
-
-    void release() noexcept {
-        if (!lock_file_.empty()) {
-            std::error_code ec;
-            std::filesystem::remove(lock_file_, ec);
-            lock_file_.clear();
-        }
-    }
-
-    bool active() const { return !lock_file_.empty(); }
-    const std::filesystem::path& path() const { return lock_file_; }
-
-private:
-    std::filesystem::path lock_file_;
-};
-
-/// Open, indexed AoniRepo v1 handle kept in memory for instant browsing, previews,
-/// deduplicated backups, restore, prune, compaction, and integrity verification.
+/// Repository handle backed by the official BSD-2-Clause storage engine binary.
+/// Preserves the existing AoniBackup API for GUI, Service, CLI, Explorer, and WebDAV.
 class AoniRepo {
 public:
+    static std::filesystem::path engine_exe_path();
+
     static void init(const std::string& repo_path, const std::string& password, int zstd_level = 3);
-    static std::unique_ptr<AoniRepo> open(const std::string& repo_path, const std::string& password);
+    static std::unique_ptr<AoniRepo> open(const std::string& repo_path, const std::string& password, int zstd_level = 3);
 
     const std::string& path() const { return repo_path_; }
+    const std::string& repo_id() const { return repo_id_; }
     int zstd_level() const { return zstd_level_; }
+    /// Client-side guard persisted in `.aoni-policy.json` to prevent accidental prune/compact from AoniBackup.
+    /// NOTE: This does NOT protect against ransomware or attackers with direct disk access.
     bool is_append_only() const { return append_only_; }
     void set_append_only(bool enabled);
 
-    /// Cooperative lock files in `<repo>/locks/` to coordinate multi-machine access.
-    std::vector<RepoLockInfo> list_active_locks(int64_t stale_ttl_secs = 1800) const;
-    RepoLockGuard acquire_lock(bool exclusive, int64_t stale_ttl_secs = 1800) const;
+    std::vector<RepoLockInfo> list_active_locks() const;
+    void unlock_stale_locks() const;
 
-    /// Reload all index files from disk into memory.
-    void reload_index();
-
-    /// Run a multithreaded deduplicated, zstd-compressed, AES-256-GCM-encrypted backup.
+    /// Run a deduplicated, zstd-compressed, encrypted backup.
+    /// Always tags snapshots created with unread/locked files as `partial`.
     BackupReport backup(
         const std::vector<std::string>& sources,
         const std::vector<std::string>& excludes,
@@ -156,18 +116,27 @@ public:
         const ProgressCallback& on_progress = nullptr,
         std::atomic<bool>* cancel_flag = nullptr,
         const std::string& destination_name = "",
-        const VssSnapshotSet* vss = nullptr);
+        bool use_vss = false);
 
     std::vector<SnapshotSummary> list_snapshots(const std::string& filter_task_id = "") const;
     SnapshotFull load_snapshot(const std::string& snapshot_id) const;
 
-    /// Stream bytes from a file inside a snapshot directly into memory (0 disk writes).
+    /// Read a slice of a file inside a snapshot directly into memory (0 disk writes).
     /// Returns (bytes, total_file_size, duration_ms).
     std::tuple<std::vector<uint8_t>, uint64_t, double> read_file_bytes(
         const std::string& snapshot_id,
         const std::string& file_path,
         uint64_t offset,
         size_t max_bytes) const;
+
+    /// Stream a byte range of a file inside a snapshot through a single engine dump process.
+    /// Returns true on full delivery, false if `sink` returned false or an error occurred.
+    bool stream_file_bytes(
+        const std::string& snapshot_id,
+        const std::string& file_path,
+        uint64_t offset,
+        uint64_t length,
+        const std::function<bool(const uint8_t*, size_t)>& sink) const;
 
     /// Extract a single file into `%TEMP%\AoniBackup-Open\<uuid>\<name>` marked read-only.
     std::tuple<std::filesystem::path, uint64_t, double> extract_file_ephemeral(
@@ -177,7 +146,8 @@ public:
     RestoreReport restore(
         const std::string& snapshot_id,
         const std::string& subpath,
-        const std::filesystem::path& destination) const;
+        const std::filesystem::path& destination,
+        RestoreOverwrite overwrite = RestoreOverwrite::Always) const;
 
     /// Compare two snapshots and return added, modified, and removed files.
     SnapshotDiffReport diff_snapshots(
@@ -185,9 +155,9 @@ public:
         const std::string& target_snapshot_id) const;
 
     size_t delete_snapshots_and_prune(const std::vector<std::string>& snapshot_ids);
-    /// Repack fragmented packs whose dead byte ratio is >= `min_dead_ratio` (zero re-encryption).
+    /// Repack fragmented packs whose unused ratio exceeds `min_dead_ratio`.
     CompactReport compact(double min_dead_ratio = 0.35);
-    /// Verify snapshot metadata and optionally verify `sample_percent` (1..100) of unique chunks.
+    /// Verify snapshot metadata and optionally verify `sample_percent` (1..100) of pack data.
     CheckReport check(bool read_data, int sample_percent = 100) const;
 
     static uint64_t dir_size_bytes(const std::filesystem::path& dir);
@@ -195,19 +165,9 @@ public:
 private:
     std::string repo_path_;
     std::string repo_id_;
+    std::string password_;
     int zstd_level_ = 3;
     bool append_only_ = false;
-    Key256 key_{};
-    std::unordered_map<std::string, ChunkLoc> index_;
-
-    std::filesystem::path pack_file_path(const std::string& pack_id) const;
-    std::vector<uint8_t> read_chunk_raw(const std::string& chunk_hash) const;
-    std::vector<uint8_t> read_encrypted_file(const std::filesystem::path& p, const std::string& aad) const;
-    void write_encrypted_file_atomic(
-        const std::filesystem::path& p,
-        const uint8_t* data,
-        size_t len,
-        const std::string& aad) const;
 };
 
 } // namespace aoni

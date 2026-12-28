@@ -50,7 +50,9 @@ Name: "autostart"; Description: "Iniciar la bandeja de AoniBackup automáticamen
 [Files]
 Source: "..\build\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\{#MyCliExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build\restic.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\THIRD_PARTY_LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
@@ -64,7 +66,8 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [Run]
 Filename: "{app}\{#MyCliExeName}"; Parameters: "service-install"; StatusMsg: "Instalando e iniciando el servicio AoniBackupService..."; Flags: runhidden waituntilterminated; Check: IsServiceMode
 Filename: "{app}\{#MyCliExeName}"; Parameters: "service-uninstall"; StatusMsg: "Configurando modo aplicación..."; Flags: runhidden waituntilterminated; Check: not IsServiceMode
-Filename: "{app}\{#MyAppExeName}"; Description: "Iniciar {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\{#MyAppExeName}"; Description: "Iniciar {#MyAppName}"; Flags: nowait postinstall skipifsilent; Check: IsServiceMode
+Filename: "{app}\{#MyAppExeName}"; Description: "Iniciar {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: not IsServiceMode
 
 [UninstallRun]
 Filename: "{app}\{#MyCliExeName}"; Parameters: "service-uninstall"; RunOnceId: "UninstallAoniService"; Flags: runhidden waituntilterminated

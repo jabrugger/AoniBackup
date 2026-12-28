@@ -94,13 +94,17 @@ fs::path Store::default_db_path() {
     return user_db_path();
 }
 
+const wchar_t* Store::service_data_dir_sddl() {
+    // Strictly SYSTEM + Administrators ONLY: prevents non-admin local users from
+    // tampering with scheduled hooks in aoni.db (LPE to SYSTEM) or reading machine-DPAPI keys.
+    return L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+}
+
 void Store::ensure_service_data_dir_acls() {
     fs::path root = service_db_path().parent_path();
     fs::path keys = root / L"keys";
 
-    // Explicit DACL: SYSTEM full, Administrators full, Authenticated Users modify/rw
-    // so both Session 0 service and interactive non-elevated GUI share SQLite WAL + DPAPI keys.
-    const wchar_t* sddl = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;AU)";
+    const wchar_t* sddl = service_data_dir_sddl();
     PSECURITY_DESCRIPTOR psd = nullptr;
     SECURITY_ATTRIBUTES sa{};
     SECURITY_ATTRIBUTES* psa = nullptr;
@@ -118,14 +122,24 @@ void Store::ensure_service_data_dir_acls() {
         BOOL dacl_present = FALSE, dacl_defaulted = FALSE;
         PACL dacl = nullptr;
         if (GetSecurityDescriptorDacl(psd, &dacl_present, &dacl, &dacl_defaulted) && dacl_present) {
-            SetNamedSecurityInfoW(
-                const_cast<LPWSTR>(root.c_str()), SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                nullptr, nullptr, dacl, nullptr);
-            SetNamedSecurityInfoW(
-                const_cast<LPWSTR>(keys.c_str()), SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                nullptr, nullptr, dacl, nullptr);
+            auto apply_acl = [&](const fs::path& target) {
+                SetNamedSecurityInfoW(
+                    const_cast<LPWSTR>(target.c_str()), SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    nullptr, nullptr, dacl, nullptr);
+            };
+            apply_acl(root);
+            apply_acl(keys);
+
+            // Also lock down pre-existing DB/WAL/SHM and key files on upgrades.
+            std::error_code ec;
+            for (const auto& entry : fs::directory_iterator(root, fs::directory_options::skip_permission_denied, ec)) {
+                if (entry.is_regular_file(ec)) apply_acl(entry.path());
+            }
+            ec.clear();
+            for (const auto& entry : fs::directory_iterator(keys, fs::directory_options::skip_permission_denied, ec)) {
+                if (entry.is_regular_file(ec)) apply_acl(entry.path());
+            }
         }
         LocalFree(psd);
     }

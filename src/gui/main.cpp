@@ -7,6 +7,7 @@
 #include "core/scheduler.hpp"
 #include "core/service.hpp"
 #include "core/store.hpp"
+#include "core/vss.hpp"
 #include "core/webdav.hpp"
 #include "gui/dashboard.hpp"
 #include "gui/dialogs.hpp"
@@ -679,7 +680,7 @@ struct MainApp {
             lv_set_row(lv_dests, static_cast<int>(i), {
                 aoni::utf8_to_wide(r.name),
                 aoni::utf8_to_wide(r.path),
-                aoni::utf8_to_wide("AES-256-GCM + zstd:" + std::to_string(r.zstd_level)),
+                aoni::utf8_to_wide("AES-256 + zstd (" + std::string(r.zstd_level <= 0 ? "off" : (r.zstd_level >= 10 ? "max" : "auto")) + ")"),
                 aoni::utf8_to_wide(minf),
                 aoni::utf8_to_wide(r.created_at),
             });
@@ -2194,6 +2195,28 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
+    // In Service Mode, %ProgramData%\AoniBackup and the service Named Pipe are restricted
+    // to SYSTEM + Administrators to prevent local privilege escalation via hooks/keys.
+    if (aoni::is_service_installed() && !aoni::is_process_elevated()) {
+        std::wstring cl_check = cmdline ? cmdline : L"";
+        if (cl_check.find(L"--minimized") != std::wstring::npos) {
+            return 0; // Service already handles scheduled backups in Session 0.
+        }
+        int ans = MessageBoxW(
+            nullptr,
+            L"AoniBackup está instalado en modo Servicio de Windows.\n\n"
+            L"Por seguridad, la configuración y el control del servicio requieren permisos de Administrador.\n\n"
+            L"¿Querés abrir AoniBackup como Administrador?",
+            L"AoniBackup — Permisos requeridos",
+            MB_YESNO | MB_ICONWARNING);
+        if (ans == IDYES) {
+            wchar_t self_path[MAX_PATH]{};
+            GetModuleFileNameW(nullptr, self_path, MAX_PATH);
+            ShellExecuteW(nullptr, L"runas", self_path, cmdline, nullptr, SW_SHOWNORMAL);
+        }
+        return 0;
+    }
+
     HANDLE single_mutex = CreateMutexW(nullptr, TRUE, L"Local\\AoniBackupSingleInstanceMutex");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         if (HWND prev = FindWindowW(L"AoniBackupMainWin", nullptr)) {

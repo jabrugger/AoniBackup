@@ -12,38 +12,14 @@ endif()
 
 include(FetchContent)
 
-# 1. Zstandard (BSD-3) — fast modern compression
-set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
-set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
-set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
-set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(ZSTD_BUILD_CONTRIB OFF CACHE BOOL "" FORCE)
-set(ZSTD_MULTITHREAD_SUPPORT ON CACHE BOOL "" FORCE)
-FetchContent_Declare(
-    zstd
-    GIT_REPOSITORY https://github.com/facebook/zstd.git
-    GIT_TAG v1.5.7
-    GIT_SHALLOW TRUE
-    SOURCE_SUBDIR build/cmake
-)
-
-# 2. BLAKE3 (CC0 / Apache-2.0) — SIMD cryptographic hashing
-FetchContent_Declare(
-    blake3
-    GIT_REPOSITORY https://github.com/BLAKE3-team/BLAKE3.git
-    GIT_TAG 1.8.2
-    GIT_SHALLOW TRUE
-    SOURCE_SUBDIR c
-)
-
-# 3. SQLite3 amalgamation (Public Domain)
+# 1. SQLite3 amalgamation (Public Domain)
 FetchContent_Declare(
     sqlite3_amalg
     URL https://www.sqlite.org/2025/sqlite-amalgamation-3480000.zip
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 
-# 4. nlohmann/json (MIT) — header-only JSON
+# 2. nlohmann/json (MIT) — header-only JSON
 FetchContent_Declare(
     nlohmann_json
     GIT_REPOSITORY https://github.com/nlohmann/json.git
@@ -52,7 +28,7 @@ FetchContent_Declare(
 )
 set(JSON_BuildTests OFF CACHE INTERNAL "")
 
-FetchContent_MakeAvailable(zstd blake3 sqlite3_amalg nlohmann_json)
+FetchContent_MakeAvailable(sqlite3_amalg nlohmann_json)
 
 # Build sqlite3 as a compact static C library with WAL + threadsafe enabled
 add_library(sqlite3_static STATIC "${sqlite3_amalg_SOURCE_DIR}/sqlite3.c")
@@ -65,7 +41,6 @@ endif()
 # ---- Core library (aoni_core) ----
 add_library(aoni_core STATIC
     src/core/crypto.cpp
-    src/core/chunker.cpp
     src/core/vss.cpp
     src/core/repo.cpp
     src/core/store.cpp
@@ -82,8 +57,6 @@ add_library(aoni_core STATIC
 )
 target_include_directories(aoni_core PUBLIC src)
 target_link_libraries(aoni_core PUBLIC
-    libzstd_static
-    blake3
     sqlite3_static
     nlohmann_json::nlohmann_json
     bcrypt
@@ -123,3 +96,9 @@ target_link_libraries(AoniBackup PRIVATE
 # ---- Unit & Integration Tests (aoni_tests.exe) ----
 add_executable(aoni_tests tests/main.cpp)
 target_link_libraries(aoni_tests PRIVATE aoni_core)
+
+# ---- Copy bundled BSD-2-Clause storage engine binary into build dir ----
+set(AONI_VENDOR_ENGINE "${CMAKE_SOURCE_DIR}/vendor/bin/restic.exe")
+if(EXISTS "${AONI_VENDOR_ENGINE}")
+    configure_file("${AONI_VENDOR_ENGINE}" "${CMAKE_BINARY_DIR}/restic.exe" COPYONLY)
+endif()

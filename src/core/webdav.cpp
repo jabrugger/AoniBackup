@@ -560,25 +560,16 @@ void WebDavMount::handle_client(uintptr_t client_sock_raw) {
                 if (!send_str(sock, hdr.str())) break;
 
                 if (req.method == "GET" && send_len > 0) {
-                    uint64_t pos = start;
-                    uint64_t remaining = send_len;
                     bool ok = true;
-                    while (remaining > 0 && running_.load(std::memory_order_relaxed)) {
-                        size_t slice = static_cast<size_t>(std::min<uint64_t>(remaining, 2 * 1024 * 1024));
-                        try {
-                            auto [bytes, tot, ms] = repo_->read_file_bytes(snapshot_id_, node->snapshot_path, pos, slice);
-                            (void)tot; (void)ms;
-                            if (bytes.empty()) { ok = false; break; }
-                            if (!send_all(sock, reinterpret_cast<const char*>(bytes.data()), bytes.size())) {
-                                ok = false;
-                                break;
-                            }
-                            pos += bytes.size();
-                            remaining -= bytes.size();
-                        } catch (...) {
-                            ok = false;
-                            break;
-                        }
+                    try {
+                        ok = repo_->stream_file_bytes(
+                            snapshot_id_, node->snapshot_path, start, send_len,
+                            [&](const uint8_t* ptr, size_t len) -> bool {
+                                if (!running_.load(std::memory_order_relaxed)) return false;
+                                return send_all(sock, reinterpret_cast<const char*>(ptr), len);
+                            });
+                    } catch (...) {
+                        ok = false;
                     }
                     if (!ok) break;
                 }

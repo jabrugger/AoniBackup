@@ -19,6 +19,7 @@ public:
     static std::filesystem::path user_db_path();
     static std::filesystem::path service_db_path();
     static std::filesystem::path default_db_path();
+    static const wchar_t* service_data_dir_sddl();
     static void ensure_service_data_dir_acls();
 
     ~Store();

@@ -1,20 +1,19 @@
 #include "core/repo.hpp"
-#include "core/chunker.hpp"
-#include "core/vss.hpp"
+#include "core/crypto.hpp"
 
 #include <windows.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <ctime>
 #include <fstream>
-#include <functional>
 #include <mutex>
-#include <random>
-#include <set>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
-#include <unordered_set>
 
 namespace aoni {
 
@@ -22,127 +21,556 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr uint32_t PBKDF2_ITERATIONS = 100000;
-constexpr size_t MAX_PACK_BYTES = 32 * 1024 * 1024; // 32 MiB packs
-constexpr const char* VERIFIER_PLAINTEXT = "AoniRepo-v1-KeyCheck";
+constexpr const wchar_t* POLICY_FILE_NAME = L".aoni-policy.json";
 
-void write_bytes_atomic(const fs::path& target, const uint8_t* data, size_t len) {
-    fs::create_directories(target.parent_path());
-    fs::path tmp = target;
-    tmp += L".tmp-" + utf8_to_wide(generate_uuid_v4().substr(0, 8));
-
-    {
-        std::ofstream os(tmp, std::ios::binary | std::ios::trunc);
-        if (!os) throw std::runtime_error("Failed to create temp file: " + wide_to_utf8(tmp.wstring()));
-        if (len > 0) {
-            os.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
-            if (!os) throw std::runtime_error("Failed to write temp file: " + wide_to_utf8(tmp.wstring()));
-        }
-        os.flush();
-    }
-
-    if (!MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DWORD err = GetLastError();
-        std::error_code ec;
-        fs::remove(tmp, ec);
-        throw std::runtime_error("Atomic rename failed (Win32 error " + std::to_string(err) + ")");
-    }
-}
-
-std::vector<uint8_t> read_all_bytes(const fs::path& p) {
-    std::ifstream is(p, std::ios::binary | std::ios::ate);
-    if (!is) throw std::runtime_error("Failed to open file: " + wide_to_utf8(p.wstring()));
-    auto sz = is.tellg();
-    if (sz < 0) return {};
-    std::vector<uint8_t> buf(static_cast<size_t>(sz));
-    is.seekg(0, std::ios::beg);
-    if (!buf.empty()) {
-        is.read(reinterpret_cast<char*>(buf.data()), sz);
-    }
-    return buf;
-}
-
-std::string get_hostname_utf8() {
-    wchar_t buf[256]{};
-    DWORD len = 256;
-    if (GetComputerNameW(buf, &len)) {
-        return wide_to_utf8(std::wstring(buf, len));
-    }
-    return "windows";
-}
-
-// Convert a Windows path like `C:\Clarion11\bin\a.exe` or `\\srv\share\f` into a clean
-// portable snapshot path like `C/Clarion11/bin/a.exe` or `UNC/srv/share/f`.
-std::string normalize_snapshot_path(const fs::path& p) {
-    std::string s = wide_to_utf8(p.wstring());
-    std::replace(s.begin(), s.end(), '\\', '/');
-    if (s.rfind("//", 0) == 0) {
-        s = "UNC/" + s.substr(2);
-    } else if (s.size() >= 2 && s[1] == ':') {
-        s = std::string(1, s[0]) + s.substr(2);
-    }
-    while (!s.empty() && s.front() == '/') s.erase(s.begin());
+std::string trim_cr_nl(std::string s) {
+    while (!s.empty() && (s.back() == '\r' || s.back() == '\n')) s.pop_back();
     return s;
 }
 
-int64_t file_mtime_ns(const fs::directory_entry& entry) {
-    std::error_code ec;
-    auto ft = entry.last_write_time(ec);
-    if (ec) return 0;
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(ft.time_since_epoch()).count();
+std::string trim_ws(std::string s) {
+    size_t a = 0;
+    while (a < s.size() && static_cast<unsigned char>(s[a]) <= ' ') ++a;
+    size_t b = s.size();
+    while (b > a && static_cast<unsigned char>(s[b - 1]) <= ' ') --b;
+    return s.substr(a, b - a);
 }
 
-bool wildcard_match_ci(const std::string& pattern, const std::string& text) {
-    size_t pi = 0, ti = 0, star = std::string::npos, match = 0;
-    auto lower = [](char c) {
-        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-    };
-    while (ti < text.size()) {
-        if (pi < pattern.size() && (pattern[pi] == '?' || lower(pattern[pi]) == lower(text[ti]))) {
-            ++pi;
-            ++ti;
-        } else if (pi < pattern.size() && pattern[pi] == '*') {
-            star = pi++;
-            match = ti;
-        } else if (star != std::string::npos) {
-            pi = star + 1;
-            ti = ++match;
-        } else {
-            return false;
+std::wstring quote_win_arg(const std::wstring& arg) {
+    if (arg.empty()) return L"\"\"";
+    bool need = false;
+    for (wchar_t c : arg) {
+        if (c == L' ' || c == L'\t' || c == L'\n' || c == L'\v' || c == L'"') {
+            need = true;
+            break;
         }
     }
-    while (pi < pattern.size() && pattern[pi] == '*') ++pi;
-    return pi == pattern.size();
+    if (!need) return arg;
+
+    std::wstring out;
+    out.push_back(L'"');
+    size_t bs = 0;
+    for (wchar_t c : arg) {
+        if (c == L'\\') {
+            ++bs;
+        } else if (c == L'"') {
+            out.append(bs * 2 + 1, L'\\');
+            out.push_back(L'"');
+            bs = 0;
+        } else {
+            out.append(bs, L'\\');
+            bs = 0;
+            out.push_back(c);
+        }
+    }
+    out.append(bs * 2, L'\\');
+    out.push_back(L'"');
+    return out;
 }
 
-bool is_excluded(const std::string& full_path_norm, const std::string& filename, const std::vector<std::string>& excludes) {
-    for (const auto& raw : excludes) {
-        if (raw.empty()) continue;
-        std::string pat = raw;
-        std::replace(pat.begin(), pat.end(), '\\', '/');
-        if (pat.find('/') == std::string::npos) {
-            if (wildcard_match_ci(pat, filename)) return true;
+std::wstring get_env_var(const wchar_t* name) {
+    DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
+    if (needed == 0) return {};
+    std::wstring out(needed, L'\0');
+    DWORD got = GetEnvironmentVariableW(name, out.data(), needed);
+    if (got == 0) return {};
+    out.resize(got);
+    return out;
+}
+
+std::wstring to_lower_w(std::wstring s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) {
+        return static_cast<wchar_t>(towlower(c));
+    });
+    return s;
+}
+
+std::vector<wchar_t> build_engine_env(
+    const std::string& repo_path,
+    const std::string& password) {
+    std::vector<std::pair<std::wstring, std::wstring>> vars;
+
+    auto set_or_replace = [&](const std::wstring& k, const std::wstring& v) {
+        std::wstring kl = to_lower_w(k);
+        for (auto& [ek, ev] : vars) {
+            if (to_lower_w(ek) == kl) {
+                ev = v;
+                return;
+            }
+        }
+        vars.emplace_back(k, v);
+    };
+
+    bool has_cache_dir = false;
+    if (LPWCH raw = GetEnvironmentStringsW()) {
+        const wchar_t* p = raw;
+        while (*p) {
+            std::wstring entry(p);
+            p += entry.size() + 1;
+            size_t eq = entry.find(L'=');
+            if (eq == std::wstring::npos || eq == 0) {
+                // Keep special drive-letter entries like "=C:=C:\..."
+                if (!entry.empty()) vars.emplace_back(entry, L"");
+                continue;
+            }
+            std::wstring k = entry.substr(0, eq);
+            std::wstring v = entry.substr(eq + 1);
+            if (to_lower_w(k) == L"restic_cache_dir" && !v.empty()) {
+                has_cache_dir = true;
+            }
+            vars.emplace_back(std::move(k), std::move(v));
+        }
+        FreeEnvironmentStringsW(raw);
+    }
+
+    set_or_replace(L"RESTIC_REPOSITORY", utf8_to_wide(repo_path));
+    set_or_replace(L"RESTIC_PASSWORD", utf8_to_wide(password));
+    set_or_replace(L"RESTIC_PROGRESS_FPS", L"4");
+    if (!has_cache_dir) {
+        std::error_code ec;
+        fs::path cache_dir = fs::temp_directory_path(ec) / L"AoniBackup-Cache";
+        if (!ec) {
+            fs::create_directories(cache_dir, ec);
+            set_or_replace(L"RESTIC_CACHE_DIR", cache_dir.wstring());
+        }
+    }
+
+    std::vector<wchar_t> block;
+    for (const auto& [k, v] : vars) {
+        if (!k.empty() && k.front() == L'=') {
+            block.insert(block.end(), k.begin(), k.end());
+            block.push_back(L'\0');
+            continue;
+        }
+        block.insert(block.end(), k.begin(), k.end());
+        block.push_back(L'=');
+        block.insert(block.end(), v.begin(), v.end());
+        block.push_back(L'\0');
+    }
+    block.push_back(L'\0');
+    return block;
+}
+
+struct EngineExecResult {
+    DWORD exit_code = 1;
+    std::string stdout_data;
+    std::string stderr_data;
+    bool aborted_by_callback = false;
+};
+
+EngineExecResult run_engine_raw(
+    const std::string& repo_path,
+    const std::string& password,
+    const std::vector<std::string>& args,
+    const std::function<bool(const char*, size_t)>& on_stdout_chunk = nullptr,
+    std::atomic<bool>* cancel_flag = nullptr) {
+    fs::path exe = AoniRepo::engine_exe_path();
+    std::wstring cmdline = quote_win_arg(exe.wstring());
+    for (const auto& a : args) {
+        cmdline.push_back(L' ');
+        cmdline.append(quote_win_arg(utf8_to_wide(a)));
+    }
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE out_r = nullptr, out_w = nullptr;
+    HANDLE err_r = nullptr, err_w = nullptr;
+    if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
+        throw std::runtime_error("Failed to create stdout pipe");
+    }
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+
+    if (!CreatePipe(&err_r, &err_w, &sa, 0)) {
+        CloseHandle(out_r);
+        CloseHandle(out_w);
+        throw std::runtime_error("Failed to create stderr pipe");
+    }
+    SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE nul_in = CreateFileW(
+        L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = (nul_in != INVALID_HANDLE_VALUE) ? nul_in : nullptr;
+    si.hStdOutput = out_w;
+    si.hStdError = err_w;
+
+    auto env_block = build_engine_env(repo_path, password);
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(
+        exe.c_str(),
+        cmdline.data(),
+        nullptr,
+        nullptr,
+        TRUE,
+        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+        env_block.data(),
+        nullptr,
+        &si,
+        &pi);
+
+    CloseHandle(out_w);
+    CloseHandle(err_w);
+    if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
+
+    if (!ok) {
+        DWORD err = GetLastError();
+        CloseHandle(out_r);
+        CloseHandle(err_r);
+        throw std::runtime_error(
+            "No se pudo ejecutar el motor de backup (" + wide_to_utf8(exe.wstring()) +
+            ", error Win32 " + std::to_string(err) + ")");
+    }
+
+    CloseHandle(pi.hThread);
+
+    EngineExecResult res;
+    std::string err_buf;
+    std::thread err_thread([err_r, &err_buf]() {
+        char buf[4096];
+        DWORD n = 0;
+        while (ReadFile(err_r, buf, sizeof(buf), &n, nullptr) && n > 0) {
+            err_buf.append(buf, buf + n);
+        }
+        CloseHandle(err_r);
+    });
+
+    bool cancelled = false;
+    bool aborted = false;
+    std::vector<char> buf(65536);
+
+    for (;;) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+            cancelled = true;
+            TerminateProcess(pi.hProcess, 130);
+            break;
+        }
+
+        DWORD avail = 0;
+        if (PeekNamedPipe(out_r, nullptr, 0, nullptr, &avail, nullptr)) {
+            if (avail > 0) {
+                DWORD want = static_cast<DWORD>(std::min<size_t>(buf.size(), avail));
+                DWORD n = 0;
+                if (ReadFile(out_r, buf.data(), want, &n, nullptr) && n > 0) {
+                    if (on_stdout_chunk) {
+                        if (!on_stdout_chunk(buf.data(), static_cast<size_t>(n))) {
+                            aborted = true;
+                            TerminateProcess(pi.hProcess, 0);
+                            break;
+                        }
+                    } else {
+                        res.stdout_data.append(buf.data(), n);
+                    }
+                    continue;
+                }
+            }
         } else {
-            if (wildcard_match_ci(pat, full_path_norm) || wildcard_match_ci("*" + pat + "*", full_path_norm)) {
-                return true;
+            DWORD perr = GetLastError();
+            if (perr == ERROR_BROKEN_PIPE || perr == ERROR_PIPE_NOT_CONNECTED) {
+                break;
+            }
+        }
+
+        DWORD wait_res = WaitForSingleObject(pi.hProcess, 35);
+        if (wait_res == WAIT_OBJECT_0) {
+            // Drain any remaining buffered stdout bytes after process exit.
+            for (;;) {
+                DWORD rem = 0;
+                if (!PeekNamedPipe(out_r, nullptr, 0, nullptr, &rem, nullptr) || rem == 0) break;
+                DWORD want = static_cast<DWORD>(std::min<size_t>(buf.size(), rem));
+                DWORD n = 0;
+                if (!ReadFile(out_r, buf.data(), want, &n, nullptr) || n == 0) break;
+                if (on_stdout_chunk) {
+                    if (!on_stdout_chunk(buf.data(), static_cast<size_t>(n))) {
+                        aborted = true;
+                        break;
+                    }
+                } else {
+                    res.stdout_data.append(buf.data(), n);
+                }
+            }
+            break;
+        }
+    }
+
+    CloseHandle(out_r);
+    WaitForSingleObject(pi.hProcess, 5000);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hProcess);
+    if (err_thread.joinable()) err_thread.join();
+
+    if (cancelled) {
+        throw BackupCancelledError();
+    }
+
+    res.exit_code = exit_code;
+    res.stderr_data = trim_ws(std::move(err_buf));
+    res.aborted_by_callback = aborted;
+    return res;
+}
+
+EngineExecResult run_engine_lines(
+    const std::string& repo_path,
+    const std::string& password,
+    const std::vector<std::string>& args,
+    const std::function<void(const std::string&)>& on_line,
+    std::atomic<bool>* cancel_flag = nullptr) {
+    std::string pending;
+    auto res = run_engine_raw(
+        repo_path, password, args,
+        [&](const char* data, size_t len) -> bool {
+            pending.append(data, len);
+            size_t start = 0;
+            for (;;) {
+                size_t nl = pending.find('\n', start);
+                if (nl == std::string::npos) break;
+                std::string line = trim_cr_nl(pending.substr(start, nl - start));
+                if (!line.empty() && on_line) on_line(line);
+                start = nl + 1;
+            }
+            if (start > 0) pending.erase(0, start);
+            return true;
+        },
+        cancel_flag);
+    std::string tail = trim_cr_nl(pending);
+    if (!tail.empty() && on_line) on_line(tail);
+    return res;
+}
+
+// Parse RFC3339 timestamp (`2026-12-28T09:15:30.123456789-03:00` or `...Z`) to UTC Unix seconds + nanos.
+std::pair<int64_t, int64_t> parse_rfc3339(const std::string& s) {
+    if (s.size() < 19) return {0, 0};
+    auto dig = [&](size_t pos, size_t len) -> int {
+        int v = 0;
+        for (size_t i = 0; i < len && pos + i < s.size(); ++i) {
+            char c = s[pos + i];
+            if (c < '0' || c > '9') return -1;
+            v = v * 10 + (c - '0');
+        }
+        return v;
+    };
+
+    int year = dig(0, 4);
+    int mon = dig(5, 2);
+    int day = dig(8, 2);
+    int hour = dig(11, 2);
+    int min = dig(14, 2);
+    int sec = dig(17, 2);
+    if (year < 1970 || mon < 1 || mon > 12 || day < 1 || day > 31 || hour < 0 || min < 0 || sec < 0) {
+        return {0, 0};
+    }
+
+    size_t idx = 19;
+    int64_t frac_ns = 0;
+    if (idx < s.size() && s[idx] == '.') {
+        ++idx;
+        int64_t mult = 100000000LL;
+        while (idx < s.size() && s[idx] >= '0' && s[idx] <= '9') {
+            if (mult > 0) {
+                frac_ns += (s[idx] - '0') * mult;
+                mult /= 10;
+            }
+            ++idx;
+        }
+    }
+
+    int tz_offset_secs = 0;
+    if (idx < s.size() && (s[idx] == '+' || s[idx] == '-')) {
+        int sign = (s[idx] == '+') ? 1 : -1;
+        ++idx;
+        int tzh = dig(idx, 2);
+        int tzm = 0;
+        if (idx + 3 < s.size() && s[idx + 2] == ':') tzm = dig(idx + 3, 2);
+        else if (idx + 2 < s.size()) tzm = dig(idx + 2, 2);
+        if (tzh >= 0 && tzm >= 0) {
+            tz_offset_secs = sign * (tzh * 3600 + tzm * 60);
+        }
+    }
+
+    std::tm tm_utc{};
+    tm_utc.tm_year = year - 1900;
+    tm_utc.tm_mon = mon - 1;
+    tm_utc.tm_mday = day;
+    tm_utc.tm_hour = hour;
+    tm_utc.tm_min = min;
+    tm_utc.tm_sec = sec;
+    int64_t unix_sec = static_cast<int64_t>(_mkgmtime(&tm_utc)) - tz_offset_secs;
+    if (unix_sec < 0) unix_sec = 0;
+    return {unix_sec, frac_ns};
+}
+
+int64_t parse_rfc3339_to_unix(const std::string& s) {
+    return parse_rfc3339(s).first;
+}
+
+int64_t parse_rfc3339_to_ns(const std::string& s) {
+    auto [sec, ns] = parse_rfc3339(s);
+    if (sec <= 0) return 0;
+    return sec * 1000000000LL + ns;
+}
+
+std::string to_restic_path(const std::string& file_path) {
+    std::string p = file_path;
+    std::replace(p.begin(), p.end(), '\\', '/');
+    if (p.empty()) return "/";
+    if (p.front() != '/') p.insert(p.begin(), '/');
+    return p;
+}
+
+std::string strip_leading_slash(std::string p) {
+    std::replace(p.begin(), p.end(), '\\', '/');
+    while (!p.empty() && p.front() == '/') p.erase(p.begin());
+    return p;
+}
+
+std::string sanitize_tag_value(std::string v) {
+    std::replace(v.begin(), v.end(), ',', ';');
+    std::replace(v.begin(), v.end(), '\r', ' ');
+    std::replace(v.begin(), v.end(), '\n', ' ');
+    return v;
+}
+
+std::string compression_mode_for_level(int zstd_level) {
+    if (zstd_level <= 0) return "off";
+    if (zstd_level >= 10) return "max";
+    return "auto";
+}
+
+void write_policy_file(const std::string& repo_path, bool append_only) {
+    fs::path p = fs::path(utf8_to_wide(repo_path)) / POLICY_FILE_NAME;
+    nlohmann::json doc = {{"append_only", append_only}};
+    std::string dump = doc.dump(2);
+    fs::path tmp = p;
+    tmp += L".tmp";
+    {
+        std::ofstream os(tmp, std::ios::binary | std::ios::trunc);
+        if (!os) throw std::runtime_error("No se pudo escribir política local del repositorio.");
+        os.write(dump.data(), static_cast<std::streamsize>(dump.size()));
+    }
+    if (!MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::error_code ec;
+        fs::remove(tmp, ec);
+        throw std::runtime_error("No se pudo actualizar política local del repositorio.");
+    }
+}
+
+bool read_policy_append_only(const std::string& repo_path) {
+    fs::path p = fs::path(utf8_to_wide(repo_path)) / POLICY_FILE_NAME;
+    std::error_code ec;
+    if (!fs::is_regular_file(p, ec)) return false;
+    std::ifstream is(p, std::ios::binary);
+    if (!is) return false;
+    auto j = nlohmann::json::parse(is, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) return false;
+    return j.value("append_only", false);
+}
+
+struct TempFileGuard {
+    fs::path path;
+    ~TempFileGuard() {
+        if (!path.empty()) {
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    }
+};
+
+// Collect scoped patterns from any `.aoniignore` files inside `sources` into a temp exclude file.
+TempFileGuard build_aoniignore_exclude_file(const std::vector<std::string>& sources) {
+    std::vector<std::string> patterns;
+    std::error_code ec;
+
+    auto scan_dir = [&](auto&& self, const fs::path& dir) -> void {
+        fs::path ig = dir / L".aoniignore";
+        std::error_code iec;
+        if (fs::is_regular_file(ig, iec)) {
+            std::ifstream is(ig, std::ios::binary);
+            std::string dir_str = wide_to_utf8(dir.wstring());
+            while (!dir_str.empty() && (dir_str.back() == '\\' || dir_str.back() == '/')) {
+                dir_str.pop_back();
+            }
+            std::string line;
+            while (std::getline(is, line)) {
+                std::string t = trim_ws(line);
+                if (t.empty() || t.front() == '#') continue;
+                std::replace(t.begin(), t.end(), '/', '\\');
+                if (t.find('\\') != std::string::npos) {
+                    while (!t.empty() && t.front() == '\\') t.erase(t.begin());
+                    patterns.push_back(dir_str + "\\" + t);
+                } else {
+                    patterns.push_back(dir_str + "\\" + t);
+                    patterns.push_back(dir_str + "\\**\\" + t);
+                }
+            }
+        }
+
+        std::error_code dec;
+        fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, dec);
+        if (dec) return;
+        for (const auto& entry : it) {
+            std::error_code tec;
+            if (entry.is_symlink(tec)) continue;
+            if (entry.is_directory(tec) && !tec) {
+                self(self, entry.path());
+            }
+        }
+    };
+
+    for (const auto& s : sources) {
+        fs::path p(utf8_to_wide(s));
+        if (fs::is_directory(p, ec) && !ec) {
+            scan_dir(scan_dir, p);
+        }
+    }
+
+    TempFileGuard guard;
+    if (patterns.empty()) return guard;
+    fs::path tmp = fs::temp_directory_path(ec) / utf8_to_wide("aoni-ignore-" + generate_uuid_v4() + ".txt");
+    if (ec) return guard;
+    std::ofstream os(tmp, std::ios::binary | std::ios::trunc);
+    if (!os) return guard;
+    for (const auto& pat : patterns) {
+        os << pat << "\n";
+    }
+    os.flush();
+    guard.path = std::move(tmp);
+    return guard;
+}
+
+SnapshotSummary parse_snapshot_summary_json(const nlohmann::json& j) {
+    SnapshotSummary s;
+    s.id = j.value("id", "");
+    s.short_id = j.value("short_id", s.id.substr(0, std::min<size_t>(8, s.id.size())));
+    s.tree_id = j.value("tree", "");
+    s.time_utc = j.value("time", "");
+    s.time_unix = parse_rfc3339_to_unix(s.time_utc);
+    s.hostname = j.value("hostname", "");
+    if (j.contains("paths") && j["paths"].is_array()) {
+        s.sources = j["paths"].get<std::vector<std::string>>();
+    }
+    if (j.contains("tags") && j["tags"].is_array()) {
+        s.tags = j["tags"].get<std::vector<std::string>>();
+        for (const auto& t : s.tags) {
+            if (t.rfind("task:", 0) == 0 && s.task_id.empty()) {
+                s.task_id = t.substr(5);
+            } else if (t.rfind("taskname:", 0) == 0 && s.task_name.empty()) {
+                s.task_name = t.substr(9);
             }
         }
     }
-    return false;
-}
-
-struct PackBuilder {
-    std::string pack_id;
-    std::vector<uint8_t> data;
-    std::vector<std::pair<std::string, ChunkLoc>> entries;
-    std::unordered_set<std::string> pending_hashes;
-
-    PackBuilder() : pack_id(generate_uuid_v4()) {
-        data.reserve(MAX_PACK_BYTES);
+    if (j.contains("summary") && j["summary"].is_object()) {
+        const auto& sm = j["summary"];
+        s.total_files = sm.value("total_files_processed", uint64_t{0});
+        s.total_bytes = sm.value("total_bytes_processed", uint64_t{0});
     }
-
-    bool empty() const { return entries.empty(); }
-};
+    return s;
+}
 
 } // namespace
 
@@ -162,249 +590,129 @@ std::vector<std::string> default_windows_exclude_presets() {
     };
 }
 
-static std::vector<std::string> load_aoniignore_file(const fs::path& dir_path) {
-    std::vector<std::string> out;
-    fs::path p = dir_path / L".aoniignore";
-    std::error_code ec;
-    if (!fs::is_regular_file(p, ec)) return out;
-    std::ifstream is(p, std::ios::binary);
-    if (!is) return out;
-    std::string line;
-    while (std::getline(is, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        size_t a = 0;
-        while (a < line.size() && static_cast<unsigned char>(line[a]) <= ' ') ++a;
-        size_t b = line.size();
-        while (b > a && static_cast<unsigned char>(line[b - 1]) <= ' ') --b;
-        if (b <= a) continue;
-        std::string trimmed = line.substr(a, b - a);
-        if (trimmed.front() == '#') continue;
-        out.push_back(std::move(trimmed));
+fs::path AoniRepo::engine_exe_path() {
+    // 1. Explicit env override
+    std::wstring env_path = get_env_var(L"AONI_ENGINE_PATH");
+    if (!env_path.empty()) {
+        std::error_code ec;
+        fs::path p(env_path);
+        if (fs::is_regular_file(p, ec)) return p;
     }
-    return out;
-}
 
-fs::path AoniRepo::pack_file_path(const std::string& pack_id) const {
-    std::string sub = pack_id.size() >= 2 ? pack_id.substr(0, 2) : "00";
-    return fs::path(utf8_to_wide(repo_path_)) / L"packs" / utf8_to_wide(sub) / utf8_to_wide(pack_id + ".apack");
-}
+    // 2. Relative to current executable directory
+    wchar_t mod_buf[MAX_PATH]{};
+    DWORD n = GetModuleFileNameW(nullptr, mod_buf, MAX_PATH);
+    if (n > 0) {
+        fs::path exe_dir = fs::path(std::wstring(mod_buf, n)).parent_path();
+        std::error_code ec;
+        const fs::path candidates[] = {
+            exe_dir / L"restic.exe",
+            exe_dir / L"bin" / L"restic.exe",
+            exe_dir / L".." / L"vendor" / L"bin" / L"restic.exe",
+        };
+        for (const auto& c : candidates) {
+            if (fs::is_regular_file(c, ec)) return c;
+        }
+    }
 
-std::vector<uint8_t> AoniRepo::read_encrypted_file(const fs::path& p, const std::string& aad) const {
-    auto blob = read_all_bytes(p);
-    return aes_gcm_decrypt(key_, blob.data(), blob.size(), aad);
-}
+    // 3. System PATH fallback
+    wchar_t found[MAX_PATH]{};
+    DWORD len = SearchPathW(nullptr, L"restic.exe", nullptr, MAX_PATH, found, nullptr);
+    if (len > 0 && len < MAX_PATH) {
+        return fs::path(std::wstring(found, len));
+    }
 
-void AoniRepo::write_encrypted_file_atomic(
-    const fs::path& p,
-    const uint8_t* data,
-    size_t len,
-    const std::string& aad) const {
-    auto enc = aes_gcm_encrypt(key_, data, len, aad);
-    write_bytes_atomic(p, enc.data(), enc.size());
+    throw std::runtime_error(
+        "No se encontró el motor de backup (restic.exe) junto a la aplicación ni en PATH.");
 }
 
 void AoniRepo::init(const std::string& repo_path, const std::string& password, int zstd_level) {
+    (void)zstd_level;
     fs::path root(utf8_to_wide(repo_path));
-    if (fs::exists(root / L"config.json")) {
+    std::error_code ec;
+    if (fs::is_regular_file(root / L"config", ec)) {
         throw std::runtime_error("Repository already initialized at: " + repo_path);
     }
+    fs::create_directories(root, ec);
 
-    fs::create_directories(root / L"packs");
-    fs::create_directories(root / L"index");
-    fs::create_directories(root / L"snapshots");
-    fs::create_directories(root / L"locks");
-
-    std::string repo_id = generate_uuid_v4();
-    auto salt = random_bytes(32);
-    Key256 key = pbkdf2_sha256(password, salt, PBKDF2_ITERATIONS);
-
-    auto verifier = aes_gcm_encrypt(
-        key,
-        reinterpret_cast<const uint8_t*>(VERIFIER_PLAINTEXT),
-        std::strlen(VERIFIER_PLAINTEXT),
-        "config:" + repo_id);
-
-    nlohmann::json cfg = {
-        {"format_version", 1},
-        {"repo_id", repo_id},
-        {"kdf", "pbkdf2-sha256"},
-        {"iterations", PBKDF2_ITERATIONS},
-        {"salt_hex", bytes_to_hex(salt.data(), salt.size())},
-        {"zstd_level", std::clamp(zstd_level, 1, 22)},
-        {"append_only", false},
-        {"verifier_hex", bytes_to_hex(verifier.data(), verifier.size())},
-        {"created_at", now_utc_iso()},
-    };
-
-    std::string dump = cfg.dump(2);
-    write_bytes_atomic(root / L"config.json", reinterpret_cast<const uint8_t*>(dump.data()), dump.size());
+    auto res = run_engine_raw(repo_path, password, {"init", "--repository-version", "2"});
+    if (res.exit_code != 0) {
+        throw std::runtime_error(
+            "No se pudo inicializar el repositorio: " +
+            (res.stderr_data.empty() ? ("exit " + std::to_string(res.exit_code)) : res.stderr_data));
+    }
 }
 
-std::unique_ptr<AoniRepo> AoniRepo::open(const std::string& repo_path, const std::string& password) {
+std::unique_ptr<AoniRepo> AoniRepo::open(const std::string& repo_path, const std::string& password, int zstd_level) {
     fs::path root(utf8_to_wide(repo_path));
-    fs::path cfg_path = root / L"config.json";
-    if (!fs::is_regular_file(cfg_path)) {
-        throw std::runtime_error("Not a valid AoniRepo (missing config.json): " + repo_path);
+    std::error_code ec;
+    if (!fs::is_regular_file(root / L"config", ec)) {
+        if (fs::is_regular_file(root / L"config.json", ec)) {
+            throw std::runtime_error(
+                "Este destino usa el formato experimental anterior (config.json) y no es compatible con el motor actual.");
+        }
+        throw std::runtime_error("Repositorio no válido (falta archivo config): " + repo_path);
     }
 
-    auto raw = read_all_bytes(cfg_path);
-    auto cfg = nlohmann::json::parse(raw.begin(), raw.end());
+    auto res = run_engine_raw(repo_path, password, {"cat", "config"});
+    if (res.exit_code != 0) {
+        throw std::runtime_error(
+            "Clave de recuperación inválida o repositorio inaccesible: " +
+            (res.stderr_data.empty() ? ("exit " + std::to_string(res.exit_code)) : res.stderr_data));
+    }
 
-    int version = cfg.value("format_version", 0);
-    if (version != 1) {
-        throw std::runtime_error("Unsupported repository format_version: " + std::to_string(version));
+    auto cfg = nlohmann::json::parse(res.stdout_data, nullptr, false);
+    if (cfg.is_discarded() || !cfg.is_object()) {
+        throw std::runtime_error("Configuración de repositorio corrupta o ilegible.");
     }
 
     auto repo = std::make_unique<AoniRepo>();
     repo->repo_path_ = repo_path;
-    repo->repo_id_ = cfg.at("repo_id").get<std::string>();
-    repo->zstd_level_ = cfg.value("zstd_level", 3);
-    repo->append_only_ = cfg.value("append_only", false);
-
-    auto salt = hex_to_bytes(cfg.at("salt_hex").get<std::string>());
-    uint32_t iters = cfg.value("iterations", PBKDF2_ITERATIONS);
-    repo->key_ = pbkdf2_sha256(password, salt, iters);
-
-    auto verifier_blob = hex_to_bytes(cfg.at("verifier_hex").get<std::string>());
-    auto plain = aes_gcm_decrypt(repo->key_, verifier_blob.data(), verifier_blob.size(), "config:" + repo->repo_id_);
-    if (std::string(plain.begin(), plain.end()) != VERIFIER_PLAINTEXT) {
-        throw std::runtime_error("Invalid repository password / Recovery Key");
-    }
-
-    repo->reload_index();
+    repo->repo_id_ = cfg.value("id", "");
+    repo->password_ = password;
+    repo->zstd_level_ = std::clamp(zstd_level, 0, 22);
+    repo->append_only_ = read_policy_append_only(repo_path);
     return repo;
 }
 
 void AoniRepo::set_append_only(bool enabled) {
-    fs::path cfg_path = fs::path(utf8_to_wide(repo_path_)) / L"config.json";
-    auto raw = read_all_bytes(cfg_path);
-    auto cfg = nlohmann::json::parse(raw.begin(), raw.end());
-    cfg["append_only"] = enabled;
-    std::string dump = cfg.dump(2);
-    write_bytes_atomic(cfg_path, reinterpret_cast<const uint8_t*>(dump.data()), dump.size());
+    write_policy_file(repo_path_, enabled);
     append_only_ = enabled;
 }
 
-std::vector<RepoLockInfo> AoniRepo::list_active_locks(int64_t stale_ttl_secs) const {
+std::vector<RepoLockInfo> AoniRepo::list_active_locks() const {
+    auto res = run_engine_raw(repo_path_, password_, {"list", "locks"});
+    if (res.exit_code != 0) {
+        throw std::runtime_error("Error listando locks: " + res.stderr_data);
+    }
     std::vector<RepoLockInfo> out;
-    fs::path lock_dir = fs::path(utf8_to_wide(repo_path_)) / L"locks";
-    std::error_code ec;
-    if (!fs::exists(lock_dir, ec)) return out;
-
-    const int64_t now = now_unix_secs();
-    for (const auto& entry : fs::directory_iterator(lock_dir, ec)) {
-        if (!entry.is_regular_file(ec)) continue;
-        if (entry.path().extension() != L".alock") continue;
-        try {
-            auto raw = read_all_bytes(entry.path());
-            auto j = nlohmann::json::parse(raw.begin(), raw.end());
-            RepoLockInfo li;
-            li.id = j.value("id", wide_to_utf8(entry.path().stem().wstring()));
-            li.exclusive = j.value("exclusive", false);
-            li.hostname = j.value("hostname", "");
-            li.pid = j.value("pid", uint32_t{0});
-            li.created_unix = j.value("created_unix", int64_t{0});
-            if (stale_ttl_secs > 0 && li.created_unix > 0 && (now - li.created_unix) > stale_ttl_secs) {
-                std::error_code rm_ec;
-                fs::remove(entry.path(), rm_ec);
-                continue;
+    std::istringstream iss(res.stdout_data);
+    std::string line;
+    while (std::getline(iss, line)) {
+        std::string lid = trim_ws(line);
+        if (lid.empty()) continue;
+        RepoLockInfo li;
+        li.id = lid;
+        auto cat = run_engine_raw(repo_path_, password_, {"cat", "lock", lid});
+        if (cat.exit_code == 0) {
+            auto j = nlohmann::json::parse(cat.stdout_data, nullptr, false);
+            if (!j.is_discarded() && j.is_object()) {
+                li.exclusive = j.value("exclusive", false);
+                li.hostname = j.value("hostname", "");
+                li.pid = j.value("pid", uint32_t{0});
+                li.created_unix = parse_rfc3339_to_unix(j.value("time", ""));
             }
-            out.push_back(std::move(li));
-        } catch (...) {
-            // Ignore unreadable/half-written lock files cleanly.
         }
+        out.push_back(std::move(li));
     }
     return out;
 }
 
-RepoLockGuard AoniRepo::acquire_lock(bool exclusive, int64_t stale_ttl_secs) const {
-    fs::path lock_dir = fs::path(utf8_to_wide(repo_path_)) / L"locks";
-    fs::create_directories(lock_dir);
-
-    auto existing = list_active_locks(stale_ttl_secs);
-    for (const auto& li : existing) {
-        if (exclusive) {
-            throw std::runtime_error(
-                "Repository is locked by another operation (" +
-                std::string(li.exclusive ? "exclusive" : "shared") +
-                " lock on " + li.hostname + ")");
-        }
-        if (li.exclusive) {
-            throw std::runtime_error(
-                "Repository is exclusively locked for maintenance on " + li.hostname);
-        }
+void AoniRepo::unlock_stale_locks() const {
+    auto res = run_engine_raw(repo_path_, password_, {"unlock"});
+    if (res.exit_code != 0) {
+        throw std::runtime_error("Error liberando locks obsoletos: " + res.stderr_data);
     }
-
-    std::string lid = generate_uuid_v4();
-    fs::path lock_file = lock_dir / utf8_to_wide(lid + ".alock");
-    nlohmann::json doc = {
-        {"id", lid},
-        {"exclusive", exclusive},
-        {"hostname", get_hostname_utf8()},
-        {"pid", static_cast<uint32_t>(GetCurrentProcessId())},
-        {"created_unix", now_unix_secs()},
-    };
-    std::string dump = doc.dump();
-    write_bytes_atomic(lock_file, reinterpret_cast<const uint8_t*>(dump.data()), dump.size());
-
-    // Double-check after write to resolve concurrent exclusive-lock races.
-    auto check_locks = list_active_locks(stale_ttl_secs);
-    for (const auto& li : check_locks) {
-        if (li.id == lid) continue;
-        if (exclusive || li.exclusive) {
-            std::error_code ec;
-            fs::remove(lock_file, ec);
-            throw std::runtime_error(
-                "Repository lock contention detected with " + li.hostname);
-        }
-    }
-
-    return RepoLockGuard(lock_file);
-}
-
-void AoniRepo::reload_index() {
-    index_.clear();
-    fs::path idx_dir = fs::path(utf8_to_wide(repo_path_)) / L"index";
-    if (!fs::exists(idx_dir)) return;
-
-    for (const auto& entry : fs::directory_iterator(idx_dir)) {
-        if (!entry.is_regular_file()) continue;
-        if (entry.path().extension() != L".aidx") continue;
-        std::string pack_id = wide_to_utf8(entry.path().stem().wstring());
-        auto plain = read_encrypted_file(entry.path(), "index:" + pack_id);
-        auto j = nlohmann::json::parse(plain.begin(), plain.end());
-        for (const auto& item : j.at("chunks")) {
-            ChunkLoc loc;
-            loc.pack_id = pack_id;
-            loc.offset = item.at("o").get<uint64_t>();
-            loc.packed_len = item.at("p").get<uint32_t>();
-            loc.raw_len = item.at("r").get<uint32_t>();
-            loc.compressed = item.at("c").get<bool>();
-            index_.emplace(item.at("h").get<std::string>(), std::move(loc));
-        }
-    }
-}
-
-std::vector<uint8_t> AoniRepo::read_chunk_raw(const std::string& chunk_hash) const {
-    auto it = index_.find(chunk_hash);
-    if (it == index_.end()) {
-        throw std::runtime_error("Missing chunk in index: " + chunk_hash);
-    }
-    const ChunkLoc& loc = it->second;
-    fs::path ppath = pack_file_path(loc.pack_id);
-
-    std::ifstream is(ppath, std::ios::binary);
-    if (!is) throw std::runtime_error("Missing pack file: " + loc.pack_id);
-    is.seekg(static_cast<std::streamoff>(loc.offset), std::ios::beg);
-    std::vector<uint8_t> enc(loc.packed_len);
-    is.read(reinterpret_cast<char*>(enc.data()), static_cast<std::streamsize>(loc.packed_len));
-    if (!is) throw std::runtime_error("Truncated read in pack: " + loc.pack_id);
-
-    auto payload = aes_gcm_decrypt(key_, enc.data(), enc.size(), "chunk:" + chunk_hash);
-    if (loc.compressed) {
-        return zstd_decompress_exact(payload.data(), payload.size(), loc.raw_len);
-    }
-    return payload;
 }
 
 BackupReport AoniRepo::backup(
@@ -417,478 +725,242 @@ BackupReport AoniRepo::backup(
     const ProgressCallback& on_progress,
     std::atomic<bool>* cancel_flag,
     const std::string& destination_name,
-    const VssSnapshotSet* vss) {
-    auto start_tp = std::chrono::steady_clock::now();
-    auto repo_lock = acquire_lock(false);
-    auto is_cancelled = [&]() { return cancel_flag && cancel_flag->load(std::memory_order_relaxed); };
-    const bool use_vss_map = (vss != nullptr && vss->active());
-
-    // Load parent snapshot for fast metadata-based incremental skip (same path + size + mtime_ns)
-    std::unordered_map<std::string, FileEntry> parent_map;
-    if (!task_id.empty()) {
-        auto existing = list_snapshots(task_id);
-        if (!existing.empty()) {
-            try {
-                auto parent = load_snapshot(existing.front().id);
-                parent_map.reserve(parent.entries.size());
-                for (auto& e : parent.entries) {
-                    if (!e.is_dir) {
-                        parent_map.emplace(e.path, std::move(e));
-                    }
-                }
-            } catch (...) {
-                // Fall back to full scan safely.
-            }
-        }
+    bool use_vss) {
+    (void)follow_symlinks;
+    if (sources.empty()) {
+        throw std::runtime_error("No source paths provided for backup");
     }
 
-    struct WorkItem {
-        fs::path full_path;
-        std::string norm_path;
-        uint64_t size = 0;
-        int64_t mtime_ns = 0;
-        bool is_changed = false;
+    auto start_tp = std::chrono::steady_clock::now();
+    std::vector<std::string> args = {
+        "backup",
+        "--json",
+        "--compression", compression_mode_for_level(zstd_level_),
     };
+
+    if (use_vss) {
+        args.push_back("--use-fs-snapshot");
+    }
+
+    // Tagging
+    auto add_tag = [&](const std::string& t) {
+        if (t.empty()) return;
+        args.push_back("--tag");
+        args.push_back(sanitize_tag_value(t));
+    };
+    if (!task_id.empty()) add_tag("task:" + task_id);
+    if (!task_name.empty()) add_tag("taskname:" + task_name);
+    for (const auto& t : tags) {
+        if (!task_id.empty() && t == ("task:" + task_id)) continue;
+        add_tag(t);
+    }
+
+    // Exclusions + scoped `.aoniignore`
+    for (const auto& ex : excludes) {
+        if (ex.empty()) continue;
+        args.push_back("--iexclude");
+        args.push_back(ex);
+    }
+    TempFileGuard ignore_file = build_aoniignore_exclude_file(sources);
+    if (!ignore_file.path.empty()) {
+        args.push_back("--iexclude-file");
+        args.push_back(wide_to_utf8(ignore_file.path.wstring()));
+    }
+
+    // Sources
+    for (const auto& s : sources) {
+        args.push_back(s);
+    }
 
     BackupReport report;
-    std::vector<FileEntry> entries;
-    std::vector<WorkItem> work_queue;
+    uint64_t error_events = 0;
 
-    // ---- Stage 1: Fast directory scan + metadata skip (0 disk reads for unmodified files) ----
-    auto dir_opts = fs::directory_options::skip_permission_denied;
-    if (follow_symlinks) dir_opts |= fs::directory_options::follow_directory_symlink;
+    auto handle_line = [&](const std::string& line) {
+        auto j = nlohmann::json::parse(line, nullptr, false);
+        if (j.is_discarded() || !j.is_object()) return;
+        std::string mtype = j.value("message_type", "");
 
-    auto classify_file = [&](const fs::path& read_path, const fs::path& logical_path, const fs::directory_entry& dentry,
-                             const std::vector<std::string>& extra_excludes) {
-        std::string norm = normalize_snapshot_path(logical_path);
-        std::string fname = wide_to_utf8(logical_path.filename().wstring());
-        if (is_excluded(norm, fname, excludes) || is_excluded(norm, fname, extra_excludes)) return;
-
-        std::error_code ec;
-        uint64_t fsize = dentry.file_size(ec);
-        if (ec) return;
-        int64_t mtime = file_mtime_ns(dentry);
-
-        report.total_files_processed++;
-        report.total_bytes_processed += fsize;
-
-        auto pit = parent_map.find(norm);
-        if (pit != parent_map.end() && pit->second.size == fsize && pit->second.mtime_ns == mtime) {
-            bool all_present = true;
-            for (const auto& ch : pit->second.chunks) {
-                if (index_.find(ch) == index_.end()) {
-                    all_present = false;
-                    break;
-                }
+        if (mtype == "status") {
+            if (!on_progress) return;
+            BackupProgress p;
+            p.destination_name = destination_name;
+            p.files_done = j.value("files_done", uint64_t{0});
+            p.files_total = j.value("total_files", uint64_t{0});
+            p.bytes_done = j.value("bytes_done", uint64_t{0});
+            p.bytes_total = j.value("total_bytes", uint64_t{0});
+            p.elapsed_ms = static_cast<uint64_t>(j.value("seconds_elapsed", 0.0) * 1000.0);
+            if (j.contains("current_files") && j["current_files"].is_array() && !j["current_files"].empty()) {
+                p.current_file = j["current_files"][0].get<std::string>();
             }
-            if (all_present) {
-                report.files_unmodified++;
-                entries.push_back(pit->second);
-                return;
+            on_progress(p);
+        } else if (mtype == "error") {
+            ++error_events;
+            std::string item = j.value("item", "");
+            if (!item.empty() && report.failed_files.size() < 10) {
+                report.failed_files.push_back(std::move(item));
             }
-        }
-
-        WorkItem wi;
-        wi.full_path = read_path;
-        wi.norm_path = std::move(norm);
-        wi.size = fsize;
-        wi.mtime_ns = mtime;
-        wi.is_changed = (pit != parent_map.end());
-        if (wi.is_changed) report.files_changed++;
-        else report.files_new++;
-        work_queue.push_back(std::move(wi));
-    };
-
-    std::function<void(const fs::path&, const std::vector<std::string>&)> scan_dir =
-        [&](const fs::path& read_dir, const std::vector<std::string>& inherited_ignores) {
-            std::vector<std::string> active_ignores = inherited_ignores;
-            auto local_ignores = load_aoniignore_file(read_dir);
-            if (!local_ignores.empty()) {
-                active_ignores.insert(active_ignores.end(), local_ignores.begin(), local_ignores.end());
-            }
-
-            std::error_code ec;
-            for (fs::directory_iterator it(read_dir, dir_opts, ec), end; !ec && it != end; it.increment(ec)) {
-                if (is_cancelled()) throw BackupCancelledError();
-                const auto& dentry = *it;
-                std::error_code tec;
-                bool is_sym = dentry.is_symlink(tec);
-                if (is_sym && !follow_symlinks) continue;
-
-                fs::path logical_path = use_vss_map ? vss->untranslate_path(dentry.path()) : dentry.path();
-                std::string norm = normalize_snapshot_path(logical_path);
-                std::string fname = wide_to_utf8(logical_path.filename().wstring());
-                if (is_excluded(norm, fname, excludes) || is_excluded(norm, fname, active_ignores)) continue;
-
-                if (dentry.is_directory(tec)) {
-                    FileEntry de;
-                    de.path = std::move(norm);
-                    de.is_dir = true;
-                    de.mtime_ns = file_mtime_ns(dentry);
-                    entries.push_back(std::move(de));
-                    scan_dir(dentry.path(), active_ignores);
-                } else if (dentry.is_regular_file(tec)) {
-                    classify_file(dentry.path(), logical_path, dentry, active_ignores);
-                }
-            }
-        };
-
-    for (const auto& src_str : sources) {
-        if (is_cancelled()) throw BackupCancelledError();
-        fs::path logical_src(utf8_to_wide(src_str));
-        fs::path read_src = use_vss_map ? vss->translate_path(logical_src) : logical_src;
-        std::error_code ec;
-        if (!fs::exists(read_src, ec)) continue;
-
-        if (fs::is_regular_file(read_src, ec)) {
-            classify_file(read_src, logical_src, fs::directory_entry(read_src), {});
-            continue;
-        }
-
-        scan_dir(read_src, {});
-    }
-
-    // ---- Stage 2: Multithreaded chunking, BLAKE3, zstd, and AES-256-GCM ----
-    uint64_t bytes_unmodified = report.total_bytes_processed;
-    for (const auto& wi : work_queue) bytes_unmodified -= wi.size;
-
-    std::atomic<uint64_t> files_done{report.files_unmodified};
-    std::atomic<uint64_t> files_failed{0};
-    std::atomic<uint64_t> bytes_done{bytes_unmodified};
-    std::atomic<uint64_t> bytes_packed{0};
-    std::atomic<uint64_t> data_added{0};
-    std::atomic<size_t> next_work{0};
-
-    std::mutex pack_mu;
-    std::mutex progress_mu;
-    std::mutex failed_mu;
-    auto last_progress_tp = start_tp;
-
-    PackBuilder active_pack;
-    std::unordered_set<std::string> known_hashes;
-    known_hashes.reserve(index_.size() + work_queue.size());
-    for (const auto& [h, _] : index_) known_hashes.insert(h);
-
-    auto flush_pack_locked = [&]() {
-        if (active_pack.empty()) return;
-        write_bytes_atomic(pack_file_path(active_pack.pack_id), active_pack.data.data(), active_pack.data.size());
-        bytes_packed.fetch_add(active_pack.data.size(), std::memory_order_relaxed);
-
-        nlohmann::json idx_chunks = nlohmann::json::array();
-        for (const auto& [hash, loc] : active_pack.entries) {
-            idx_chunks.push_back({
-                {"h", hash},
-                {"o", loc.offset},
-                {"p", loc.packed_len},
-                {"r", loc.raw_len},
-                {"c", loc.compressed},
-            });
-            index_[hash] = loc;
-        }
-        nlohmann::json idx_doc = {{"pack_id", active_pack.pack_id}, {"chunks", std::move(idx_chunks)}};
-        std::string idx_str = idx_doc.dump();
-        fs::path idx_path = fs::path(utf8_to_wide(repo_path_)) / L"index" / utf8_to_wide(active_pack.pack_id + ".aidx");
-        write_encrypted_file_atomic(
-            idx_path,
-            reinterpret_cast<const uint8_t*>(idx_str.data()),
-            idx_str.size(),
-            "index:" + active_pack.pack_id);
-
-        active_pack = PackBuilder();
-    };
-
-    auto emit_progress = [&](const std::string& cur_file, bool force) {
-        if (!on_progress) return;
-        auto now = std::chrono::steady_clock::now();
-        std::lock_guard<std::mutex> lk(progress_mu);
-        if (!force && std::chrono::duration_cast<std::chrono::milliseconds>(now - last_progress_tp).count() < 80) {
-            return;
-        }
-        last_progress_tp = now;
-        BackupProgress prog;
-        prog.destination_name = destination_name;
-        prog.files_done = files_done.load(std::memory_order_relaxed);
-        prog.files_total = report.total_files_processed;
-        prog.bytes_done = bytes_done.load(std::memory_order_relaxed);
-        prog.bytes_total = report.total_bytes_processed;
-        prog.bytes_packed = bytes_packed.load(std::memory_order_relaxed);
-        prog.elapsed_ms = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(now - start_tp).count());
-        prog.current_file = cur_file;
-        on_progress(prog);
-    };
-
-    emit_progress("", true);
-
-    std::vector<FileEntry> processed_entries(work_queue.size());
-    std::vector<uint8_t> processed_ok(work_queue.size(), 0);
-    std::exception_ptr worker_exc;
-    std::mutex exc_mu;
-
-    unsigned int hw = std::thread::hardware_concurrency();
-    size_t num_threads = work_queue.empty()
-        ? 0
-        : std::min<size_t>(work_queue.size(), std::clamp<size_t>(hw == 0 ? 4 : hw, 2, 12));
-
-    auto worker_fn = [&]() {
-        try {
-            ZstdCompressor compressor(zstd_level_);
-            AesGcmKey aes_key(key_);
-            std::vector<uint8_t> read_buf(4 * 1024 * 1024);
-
-            struct PreparedChunk {
-                std::string hash;
-                std::vector<uint8_t> enc;
-                uint32_t raw_len = 0;
-                bool compressed = false;
-            };
-
-            while (!is_cancelled()) {
-                size_t idx = next_work.fetch_add(1, std::memory_order_relaxed);
-                if (idx >= work_queue.size()) break;
-
-                const auto& wi = work_queue[idx];
-                FileEntry fe;
-                fe.path = wi.norm_path;
-                fe.is_dir = false;
-                fe.size = wi.size;
-                fe.mtime_ns = wi.mtime_ns;
-
-                if (wi.size > 0) {
-                    std::ifstream is(wi.full_path, std::ios::binary);
-                    if (!is) {
-                        files_failed.fetch_add(1, std::memory_order_relaxed);
-                        {
-                            std::lock_guard<std::mutex> lk(failed_mu);
-                            if (report.failed_files.size() < 10) report.failed_files.push_back(wi.norm_path);
-                        }
-                        files_done.fetch_add(1, std::memory_order_relaxed);
-                        continue;
-                    }
-
-                    std::vector<PreparedChunk> pending_chunks;
-                    while (is && !is_cancelled()) {
-                        is.read(reinterpret_cast<char*>(read_buf.data()), static_cast<std::streamsize>(read_buf.size()));
-                        auto got = static_cast<size_t>(is.gcount());
-                        if (got == 0) break;
-
-                        auto spans = fastcdc_split(read_buf.data(), got);
-                        for (const auto& sp : spans) {
-                            const uint8_t* ptr = read_buf.data() + sp.offset;
-                            std::string hash = blake3_hex(ptr, sp.length);
-                            fe.chunks.push_back(hash);
-
-                            bool already_known = false;
-                            {
-                                std::lock_guard<std::mutex> lk(pack_mu);
-                                already_known = (known_hashes.find(hash) != known_hashes.end());
-                            }
-                            if (!already_known) {
-                                bool comp = false;
-                                auto payload = compressor.compress_smart(ptr, sp.length, comp);
-                                auto enc = aes_key.encrypt(payload.data(), payload.size(), "chunk:" + hash);
-                                pending_chunks.push_back({std::move(hash), std::move(enc), static_cast<uint32_t>(sp.length), comp});
-                            }
-                        }
-
-                        // Flush prepared chunks into active_pack in batches to keep memory bounded
-                        if (!pending_chunks.empty()) {
-                            std::lock_guard<std::mutex> lk(pack_mu);
-                            for (auto& pc : pending_chunks) {
-                                if (!known_hashes.insert(pc.hash).second) continue; // another thread just added it
-                                if (!active_pack.empty() && active_pack.data.size() + pc.enc.size() > MAX_PACK_BYTES) {
-                                    flush_pack_locked();
-                                }
-                                ChunkLoc loc;
-                                loc.pack_id = active_pack.pack_id;
-                                loc.offset = active_pack.data.size();
-                                loc.packed_len = static_cast<uint32_t>(pc.enc.size());
-                                loc.raw_len = pc.raw_len;
-                                loc.compressed = pc.compressed;
-                                active_pack.data.insert(active_pack.data.end(), pc.enc.begin(), pc.enc.end());
-                                active_pack.entries.emplace_back(pc.hash, std::move(loc));
-                                data_added.fetch_add(pc.raw_len, std::memory_order_relaxed);
-                            }
-                            pending_chunks.clear();
-                        }
-                    }
-                }
-
-                if (is_cancelled()) break;
-                processed_entries[idx] = std::move(fe);
-                processed_ok[idx] = 1;
-                files_done.fetch_add(1, std::memory_order_relaxed);
-                bytes_done.fetch_add(wi.size, std::memory_order_relaxed);
-                emit_progress(wi.norm_path, false);
-            }
-        } catch (...) {
-            std::lock_guard<std::mutex> lk(exc_mu);
-            if (!worker_exc) worker_exc = std::current_exception();
+        } else if (mtype == "summary") {
+            report.snapshot_id = j.value("snapshot_id", "");
+            report.files_new = j.value("files_new", uint64_t{0});
+            report.files_changed = j.value("files_changed", uint64_t{0});
+            report.files_unmodified = j.value("files_unmodified", uint64_t{0});
+            report.total_files_processed = j.value("total_files_processed", uint64_t{0});
+            report.total_bytes_processed = j.value("total_bytes_processed", uint64_t{0});
+            report.data_added_bytes = j.value("data_added", uint64_t{0});
+            report.data_added_packed_bytes = j.value("data_added_packed", uint64_t{0});
+            report.duration_ms = static_cast<uint64_t>(j.value("total_duration", 0.0) * 1000.0);
         }
     };
 
-    std::vector<std::thread> threads;
-    threads.reserve(num_threads);
-    for (size_t t = 0; t < num_threads; ++t) {
-        threads.emplace_back(worker_fn);
-    }
-    for (auto& th : threads) th.join();
+    auto res = run_engine_lines(repo_path_, password_, args, handle_line, cancel_flag);
 
-    if (worker_exc) std::rethrow_exception(worker_exc);
-    if (is_cancelled()) throw BackupCancelledError();
-
-    {
-        std::lock_guard<std::mutex> lk(pack_mu);
-        flush_pack_locked();
+    // Exit code 3 = partial backup (some source files/folders could not be read).
+    const bool is_partial_backup = (res.exit_code == 3) || (error_events > 0);
+    if (res.exit_code != 0 && res.exit_code != 3) {
+        throw std::runtime_error(
+            "Error en backup: " +
+            (res.stderr_data.empty() ? ("exit " + std::to_string(res.exit_code)) : res.stderr_data));
     }
 
-    entries.reserve(entries.size() + work_queue.size());
-    for (size_t i = 0; i < work_queue.size(); ++i) {
-        if (processed_ok[i]) entries.push_back(std::move(processed_entries[i]));
+    if (report.snapshot_id.empty()) {
+        throw std::runtime_error(
+            "El motor finalizó sin devolver snapshot_id. " + res.stderr_data);
     }
 
-    report.files_failed = files_failed.load(std::memory_order_relaxed);
-    report.data_added_bytes = data_added.load(std::memory_order_relaxed);
-    uint64_t total_packed_written = bytes_packed.load(std::memory_order_relaxed);
-    emit_progress("", true);
-
-    // Sort entries canonically and compute deterministic Merkle tree_id (BLAKE3)
-    std::sort(entries.begin(), entries.end(), [](const FileEntry& a, const FileEntry& b) {
-        return a.path < b.path;
-    });
-
-    std::string tree_material;
-    tree_material.reserve(entries.size() * 64);
-    for (const auto& e : entries) {
-        tree_material.append(e.is_dir ? "D:" : "F:");
-        tree_material.append(e.path);
-        tree_material.push_back(':');
-        tree_material.append(std::to_string(e.size));
-        for (const auto& ch : e.chunks) {
-            tree_material.push_back(',');
-            tree_material.append(ch);
-        }
-        tree_material.push_back('\n');
-    }
-    std::string tree_id = blake3_hex(tree_material);
-    std::string snap_id = generate_uuid_v4();
-    int64_t now_u = now_unix_secs();
-    std::string now_iso = now_utc_iso();
-
-    nlohmann::json jentries = nlohmann::json::array();
-    for (const auto& e : entries) {
-        if (e.is_dir) {
-            jentries.push_back({{"p", e.path}, {"d", true}, {"m", e.mtime_ns}});
-        } else {
-            jentries.push_back({{"p", e.path}, {"d", false}, {"s", e.size}, {"m", e.mtime_ns}, {"c", e.chunks}});
+    if (is_partial_backup) {
+        report.files_failed = std::max<uint64_t>(1, error_events);
+        // CRITICAL: Always tag partial snapshots on disk so retention never treats them as clean!
+        auto tag_res = run_engine_raw(
+            repo_path_, password_,
+            {"tag", "--add", "partial", report.snapshot_id});
+        if (tag_res.exit_code != 0) {
+            throw std::runtime_error(
+                "No se pudo etiquetar snapshot parcial " + report.snapshot_id + ": " + tag_res.stderr_data);
         }
     }
 
-    nlohmann::json snap_doc = {
-        {"id", snap_id},
-        {"tree_id", tree_id},
-        {"time_utc", now_iso},
-        {"time_unix", now_u},
-        {"hostname", get_hostname_utf8()},
-        {"task_id", task_id},
-        {"task_name", task_name},
-        {"sources", sources},
-        {"tags", tags},
-        {"total_files", report.total_files_processed},
-        {"total_bytes", report.total_bytes_processed},
-        {"entries", std::move(jentries)},
-    };
+    // Fetch exact Merkle tree ID from snapshot metadata.
+    auto snap_res = run_engine_raw(repo_path_, password_, {"snapshots", report.snapshot_id, "--json"});
+    if (snap_res.exit_code == 0) {
+        auto arr = nlohmann::json::parse(snap_res.stdout_data, nullptr, false);
+        if (!arr.is_discarded() && arr.is_array() && !arr.empty()) {
+            report.tree_id = arr[0].value("tree", "");
+        }
+    }
 
-    std::string snap_json = snap_doc.dump();
-    bool snap_comp = false;
-    auto snap_payload = zstd_compress_smart(
-        reinterpret_cast<const uint8_t*>(snap_json.data()), snap_json.size(), zstd_level_, snap_comp);
-
-    // Prepend 1-byte compression flag + 8-byte raw_len header before AES-GCM encryption
-    std::vector<uint8_t> framed(9 + snap_payload.size());
-    framed[0] = snap_comp ? 1 : 0;
-    uint64_t raw_len = snap_json.size();
-    std::memcpy(framed.data() + 1, &raw_len, 8);
-    std::memcpy(framed.data() + 9, snap_payload.data(), snap_payload.size());
-
-    fs::path snap_path = fs::path(utf8_to_wide(repo_path_)) / L"snapshots" / utf8_to_wide(snap_id + ".asnap");
-    write_encrypted_file_atomic(snap_path, framed.data(), framed.size(), "snap:" + snap_id);
-
-    auto end_tp = std::chrono::steady_clock::now();
-    report.snapshot_id = snap_id;
-    report.tree_id = tree_id;
-    report.duration_ms = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(end_tp - start_tp).count());
-    report.data_added_packed_bytes = total_packed_written;
+    if (report.duration_ms == 0) {
+        report.duration_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_tp).count());
+    }
     report.repo_size_bytes = dir_size_bytes(fs::path(utf8_to_wide(repo_path_)));
     return report;
 }
 
-SnapshotFull AoniRepo::load_snapshot(const std::string& snapshot_id) const {
-    fs::path snap_path = fs::path(utf8_to_wide(repo_path_)) / L"snapshots" / utf8_to_wide(snapshot_id + ".asnap");
-    auto framed = read_encrypted_file(snap_path, "snap:" + snapshot_id);
-    if (framed.size() < 9) throw std::runtime_error("Corrupted snapshot frame: " + snapshot_id);
-
-    bool comp = framed[0] != 0;
-    uint64_t raw_len = 0;
-    std::memcpy(&raw_len, framed.data() + 1, 8);
-    std::vector<uint8_t> json_bytes;
-    if (comp) {
-        json_bytes = zstd_decompress_exact(framed.data() + 9, framed.size() - 9, static_cast<size_t>(raw_len));
-    } else {
-        json_bytes.assign(framed.begin() + 9, framed.end());
-    }
-
-    auto j = nlohmann::json::parse(json_bytes.begin(), json_bytes.end());
-    SnapshotFull out;
-    out.summary.id = j.value("id", snapshot_id);
-    out.summary.short_id = out.summary.id.substr(0, std::min<size_t>(8, out.summary.id.size()));
-    out.summary.tree_id = j.value("tree_id", "");
-    out.summary.time_utc = j.value("time_utc", "");
-    out.summary.time_unix = j.value("time_unix", int64_t{0});
-    out.summary.hostname = j.value("hostname", "");
-    out.summary.task_id = j.value("task_id", "");
-    out.summary.task_name = j.value("task_name", "");
-    if (j.contains("sources")) out.summary.sources = j["sources"].get<std::vector<std::string>>();
-    if (j.contains("tags")) out.summary.tags = j["tags"].get<std::vector<std::string>>();
-    out.summary.total_files = j.value("total_files", uint64_t{0});
-    out.summary.total_bytes = j.value("total_bytes", uint64_t{0});
-
-    if (j.contains("entries")) {
-        out.entries.reserve(j["entries"].size());
-        for (const auto& item : j["entries"]) {
-            FileEntry fe;
-            fe.path = item.at("p").get<std::string>();
-            fe.is_dir = item.value("d", false);
-            fe.size = item.value("s", uint64_t{0});
-            fe.mtime_ns = item.value("m", int64_t{0});
-            if (item.contains("c")) fe.chunks = item["c"].get<std::vector<std::string>>();
-            out.entries.push_back(std::move(fe));
-        }
-    }
-    return out;
-}
-
 std::vector<SnapshotSummary> AoniRepo::list_snapshots(const std::string& filter_task_id) const {
-    std::vector<SnapshotSummary> out;
-    fs::path snap_dir = fs::path(utf8_to_wide(repo_path_)) / L"snapshots";
-    if (!fs::exists(snap_dir)) return out;
+    std::vector<std::string> args = {"snapshots", "--json"};
+    if (!filter_task_id.empty()) {
+        args.push_back("--tag");
+        args.push_back("task:" + filter_task_id);
+    }
+    auto res = run_engine_raw(repo_path_, password_, args);
+    if (res.exit_code != 0) {
+        throw std::runtime_error("Error listando snapshots: " + res.stderr_data);
+    }
+    std::string body = trim_ws(res.stdout_data);
+    if (body.empty() || body == "null") return {};
 
-    for (const auto& entry : fs::directory_iterator(snap_dir)) {
-        if (!entry.is_regular_file() || entry.path().extension() != L".asnap") continue;
-        std::string sid = wide_to_utf8(entry.path().stem().wstring());
-        try {
-            auto full = load_snapshot(sid);
-            if (!filter_task_id.empty() && full.summary.task_id != filter_task_id) continue;
-            out.push_back(std::move(full.summary));
-        } catch (...) {
-            // Skip unreadable snapshot file
-        }
+    auto arr = nlohmann::json::parse(body, nullptr, false);
+    if (arr.is_discarded() || !arr.is_array()) {
+        throw std::runtime_error("Respuesta inválida al listar snapshots.");
+    }
+
+    std::vector<SnapshotSummary> out;
+    out.reserve(arr.size());
+    for (const auto& item : arr) {
+        if (!item.is_object()) continue;
+        out.push_back(parse_snapshot_summary_json(item));
     }
     std::sort(out.begin(), out.end(), [](const SnapshotSummary& a, const SnapshotSummary& b) {
         return a.time_unix > b.time_unix;
     });
     return out;
+}
+
+SnapshotFull AoniRepo::load_snapshot(const std::string& snapshot_id) const {
+    SnapshotFull out;
+    auto sres = run_engine_raw(repo_path_, password_, {"snapshots", snapshot_id, "--json"});
+    if (sres.exit_code != 0) {
+        throw std::runtime_error("Error leyendo snapshot " + snapshot_id + ": " + sres.stderr_data);
+    }
+    auto sarr = nlohmann::json::parse(sres.stdout_data, nullptr, false);
+    if (sarr.is_discarded() || !sarr.is_array() || sarr.empty()) {
+        throw std::runtime_error("Snapshot no encontrado: " + snapshot_id);
+    }
+    out.summary = parse_snapshot_summary_json(sarr[0]);
+
+    auto ls_res = run_engine_lines(
+        repo_path_, password_, {"ls", out.summary.id, "--json"},
+        [&](const std::string& line) {
+            auto j = nlohmann::json::parse(line, nullptr, false);
+            if (j.is_discarded() || !j.is_object()) return;
+            if (j.value("message_type", "") != "node") return;
+            FileEntry fe;
+            fe.path = strip_leading_slash(j.value("path", ""));
+            if (fe.path.empty()) return;
+            std::string ntype = j.value("type", "file");
+            fe.is_dir = (ntype == "dir");
+            fe.size = fe.is_dir ? uint64_t{0} : j.value("size", uint64_t{0});
+            fe.mtime_ns = parse_rfc3339_to_ns(j.value("mtime", ""));
+            out.entries.push_back(std::move(fe));
+        });
+    if (ls_res.exit_code != 0) {
+        throw std::runtime_error("Error listando archivos del snapshot " + snapshot_id + ": " + ls_res.stderr_data);
+    }
+    return out;
+}
+
+bool AoniRepo::stream_file_bytes(
+    const std::string& snapshot_id,
+    const std::string& file_path,
+    uint64_t offset,
+    uint64_t length,
+    const std::function<bool(const uint8_t*, size_t)>& sink) const {
+    if (length == 0) return true;
+    uint64_t skipped = 0;
+    uint64_t sent = 0;
+    bool sink_ok = true;
+
+    auto res = run_engine_raw(
+        repo_path_, password_,
+        {"dump", snapshot_id, to_restic_path(file_path)},
+        [&](const char* data, size_t len) -> bool {
+            size_t pos = 0;
+            if (skipped < offset) {
+                uint64_t need_skip = offset - skipped;
+                if (len <= need_skip) {
+                    skipped += len;
+                    return true;
+                }
+                pos = static_cast<size_t>(need_skip);
+                skipped = offset;
+            }
+            size_t avail = len - pos;
+            uint64_t remaining = length - sent;
+            size_t take = static_cast<size_t>(std::min<uint64_t>(avail, remaining));
+            if (take > 0) {
+                if (!sink(reinterpret_cast<const uint8_t*>(data + pos), take)) {
+                    sink_ok = false;
+                    return false;
+                }
+                sent += take;
+            }
+            return sent < length;
+        });
+
+    if (!sink_ok) return false;
+    if (sent == length) return true;
+    if (res.aborted_by_callback) return true;
+    return res.exit_code == 0;
 }
 
 std::tuple<std::vector<uint8_t>, uint64_t, double> AoniRepo::read_file_bytes(
@@ -897,49 +969,41 @@ std::tuple<std::vector<uint8_t>, uint64_t, double> AoniRepo::read_file_bytes(
     uint64_t offset,
     size_t max_bytes) const {
     auto start_tp = std::chrono::steady_clock::now();
-    auto snap = load_snapshot(snapshot_id);
 
-    const FileEntry* target = nullptr;
-    for (const auto& e : snap.entries) {
-        if (!e.is_dir && e.path == file_path) {
-            target = &e;
-            break;
-        }
-    }
-    if (!target) throw std::runtime_error("File not found in snapshot: " + file_path);
+    uint64_t total_size = 0;
+    std::string target_norm = strip_leading_slash(file_path);
+    auto ls_res = run_engine_lines(
+        repo_path_, password_, {"ls", snapshot_id, "--json", to_restic_path(file_path)},
+        [&](const std::string& line) {
+            auto j = nlohmann::json::parse(line, nullptr, false);
+            if (j.is_discarded() || !j.is_object()) return;
+            if (j.value("message_type", "") == "node" && strip_leading_slash(j.value("path", "")) == target_norm) {
+                total_size = j.value("size", uint64_t{0});
+            }
+        });
+    (void)ls_res;
 
     std::vector<uint8_t> out;
-    uint64_t cursor = 0;
-    for (const auto& ch : target->chunks) {
-        if (out.size() >= max_bytes) break;
-        auto raw = read_chunk_raw(ch);
-        uint64_t chunk_end = cursor + raw.size();
-        if (chunk_end > offset) {
-            size_t start_in_chunk = offset > cursor ? static_cast<size_t>(offset - cursor) : 0;
-            size_t take = std::min(raw.size() - start_in_chunk, max_bytes - out.size());
-            out.insert(out.end(), raw.begin() + start_in_chunk, raw.begin() + start_in_chunk + take);
-        }
-        cursor = chunk_end;
+    out.reserve(std::min<size_t>(max_bytes, 128 * 1024));
+    bool ok = stream_file_bytes(
+        snapshot_id, file_path, offset, static_cast<uint64_t>(max_bytes),
+        [&](const uint8_t* ptr, size_t len) -> bool {
+            out.insert(out.end(), ptr, ptr + len);
+            return true;
+        });
+    if (!ok) {
+        throw std::runtime_error("Error leyendo archivo desde snapshot: " + file_path);
     }
+    if (total_size == 0 && offset == 0) total_size = out.size();
 
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start_tp).count();
-    return {std::move(out), target->size, ms};
+    return {std::move(out), total_size, ms};
 }
 
 std::tuple<fs::path, uint64_t, double> AoniRepo::extract_file_ephemeral(
     const std::string& snapshot_id,
     const std::string& file_path) const {
     auto start_tp = std::chrono::steady_clock::now();
-    auto snap = load_snapshot(snapshot_id);
-
-    const FileEntry* target = nullptr;
-    for (const auto& e : snap.entries) {
-        if (!e.is_dir && e.path == file_path) {
-            target = &e;
-            break;
-        }
-    }
-    if (!target) throw std::runtime_error("File not found in snapshot: " + file_path);
 
     fs::path temp_dir = fs::temp_directory_path() / L"AoniBackup-Open" / utf8_to_wide(generate_uuid_v4());
     fs::create_directories(temp_dir);
@@ -947,59 +1011,72 @@ std::tuple<fs::path, uint64_t, double> AoniRepo::extract_file_ephemeral(
     if (fname.empty()) fname = L"aoni-preview.bin";
     fs::path out_path = temp_dir / fname;
 
+    uint64_t written = 0;
     {
         std::ofstream os(out_path, std::ios::binary | std::ios::trunc);
         if (!os) throw std::runtime_error("Failed to create temp preview file");
-        for (const auto& ch : target->chunks) {
-            auto raw = read_chunk_raw(ch);
-            if (!raw.empty()) {
-                os.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
-            }
+        auto res = run_engine_raw(
+            repo_path_, password_,
+            {"dump", snapshot_id, to_restic_path(file_path)},
+            [&](const char* data, size_t len) -> bool {
+                os.write(data, static_cast<std::streamsize>(len));
+                written += len;
+                return static_cast<bool>(os);
+            });
+        if (res.exit_code != 0) {
+            std::error_code ec;
+            fs::remove_all(temp_dir, ec);
+            throw std::runtime_error("Error extrayendo archivo: " + res.stderr_data);
         }
     }
 
     SetFileAttributesW(out_path.c_str(), FILE_ATTRIBUTE_READONLY);
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start_tp).count();
-    return {out_path, target->size, ms};
+    return {out_path, written, ms};
 }
 
 RestoreReport AoniRepo::restore(
     const std::string& snapshot_id,
     const std::string& subpath,
-    const fs::path& destination) const {
+    const fs::path& destination,
+    RestoreOverwrite overwrite) const {
     auto start_tp = std::chrono::steady_clock::now();
-    auto snap = load_snapshot(snapshot_id);
     fs::create_directories(destination);
+
+    std::string ow_flag = "always";
+    if (overwrite == RestoreOverwrite::IfChanged) ow_flag = "if-changed";
+    else if (overwrite == RestoreOverwrite::Never) ow_flag = "never";
+
+    std::vector<std::string> args = {
+        "restore",
+        snapshot_id,
+        "--target", wide_to_utf8(destination.wstring()),
+        "--overwrite", ow_flag,
+        "--json",
+    };
+    if (!subpath.empty()) {
+        args.push_back("--include");
+        args.push_back(to_restic_path(subpath));
+    }
 
     RestoreReport rep;
     rep.destination = wide_to_utf8(destination.wstring());
 
-    std::string prefix = subpath;
-    if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
-
-    for (const auto& e : snap.entries) {
-        if (!subpath.empty() && e.path != subpath && e.path.rfind(prefix, 0) != 0) {
-            continue;
-        }
-        fs::path rel(utf8_to_wide(e.path));
-        fs::path out_p = destination / rel;
-
-        if (e.is_dir) {
-            fs::create_directories(out_p);
-            continue;
-        }
-
-        fs::create_directories(out_p.parent_path());
-        std::ofstream os(out_p, std::ios::binary | std::ios::trunc);
-        if (!os) throw std::runtime_error("Failed to create restored file: " + wide_to_utf8(out_p.wstring()));
-        for (const auto& ch : e.chunks) {
-            auto raw = read_chunk_raw(ch);
-            if (!raw.empty()) {
-                os.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    auto res = run_engine_lines(
+        repo_path_, password_, args,
+        [&](const std::string& line) {
+            auto j = nlohmann::json::parse(line, nullptr, false);
+            if (j.is_discarded() || !j.is_object()) return;
+            if (j.value("message_type", "") == "summary") {
+                rep.files_restored = j.value("files_restored", uint64_t{0});
+                rep.bytes_restored = j.value("bytes_restored", uint64_t{0});
             }
-        }
-        rep.files_restored++;
-        rep.bytes_restored += e.size;
+        });
+
+    if (res.exit_code != 0) {
+        throw std::runtime_error(
+            "Error al restaurar snapshot: " +
+            (res.stderr_data.empty() ? ("exit " + std::to_string(res.exit_code)) : res.stderr_data));
     }
 
     rep.duration_ms = static_cast<uint64_t>(
@@ -1011,37 +1088,39 @@ SnapshotDiffReport AoniRepo::diff_snapshots(
     const std::string& base_snapshot_id,
     const std::string& target_snapshot_id) const {
     auto start_tp = std::chrono::steady_clock::now();
-    auto base = load_snapshot(base_snapshot_id);
-    auto target = load_snapshot(target_snapshot_id);
-
-    std::unordered_map<std::string, const FileEntry*> base_map;
-    for (const auto& e : base.entries) {
-        if (!e.is_dir) base_map.emplace(e.path, &e);
-    }
-
     SnapshotDiffReport rep;
     rep.base_snapshot_id = base_snapshot_id;
     rep.target_snapshot_id = target_snapshot_id;
 
-    std::unordered_set<std::string> seen_in_target;
-    for (const auto& e : target.entries) {
-        if (e.is_dir) continue;
-        seen_in_target.insert(e.path);
-        auto it = base_map.find(e.path);
-        if (it == base_map.end()) {
-            rep.entries.push_back({DiffKind::Added, e.path, 0, e.size});
-            ++rep.added;
-        } else if (e.size != it->second->size || e.chunks != it->second->chunks) {
-            rep.entries.push_back({DiffKind::Modified, e.path, it->second->size, e.size});
-            ++rep.modified;
-        }
-    }
+    auto res = run_engine_lines(
+        repo_path_, password_, {"diff", "--json", base_snapshot_id, target_snapshot_id},
+        [&](const std::string& line) {
+            auto j = nlohmann::json::parse(line, nullptr, false);
+            if (j.is_discarded() || !j.is_object()) return;
+            if (j.value("message_type", "") != "change") return;
 
-    for (const auto& [path, ptr] : base_map) {
-        if (!seen_in_target.count(path)) {
-            rep.entries.push_back({DiffKind::Removed, path, ptr->size, 0});
-            ++rep.removed;
-        }
+            std::string raw_path = j.value("path", "");
+            if (raw_path.empty() || raw_path.back() == '/' || raw_path.back() == '\\') {
+                return; // skip directory-only diff lines
+            }
+            std::string mod = j.value("modifier", "");
+            SnapshotDiffEntry e;
+            e.path = strip_leading_slash(raw_path);
+            if (mod == "+") {
+                e.kind = DiffKind::Added;
+                ++rep.added;
+            } else if (mod == "-") {
+                e.kind = DiffKind::Removed;
+                ++rep.removed;
+            } else {
+                e.kind = DiffKind::Modified;
+                ++rep.modified;
+            }
+            rep.entries.push_back(std::move(e));
+        });
+
+    if (res.exit_code != 0) {
+        throw std::runtime_error("Error comparando snapshots: " + res.stderr_data);
     }
 
     std::sort(rep.entries.begin(), rep.entries.end(), [](const SnapshotDiffEntry& a, const SnapshotDiffEntry& b) {
@@ -1057,46 +1136,15 @@ size_t AoniRepo::delete_snapshots_and_prune(const std::vector<std::string>& snap
     if (append_only_) {
         throw std::runtime_error("Repository is in append-only mode: destructive operations are disabled.");
     }
-    auto repo_lock = acquire_lock(true);
 
-    fs::path snap_dir = fs::path(utf8_to_wide(repo_path_)) / L"snapshots";
-    size_t deleted = 0;
-    for (const auto& sid : snapshot_ids) {
-        fs::path p = snap_dir / utf8_to_wide(sid + ".asnap");
-        std::error_code ec;
-        if (fs::remove(p, ec)) deleted++;
+    std::vector<std::string> args = {"forget", "--prune"};
+    for (const auto& sid : snapshot_ids) args.push_back(sid);
+
+    auto res = run_engine_raw(repo_path_, password_, args);
+    if (res.exit_code != 0) {
+        throw std::runtime_error("Error eliminando/purgando snapshots: " + res.stderr_data);
     }
-
-    // Collect all chunks still referenced by remaining snapshots
-    std::unordered_set<std::string> live_chunks;
-    for (const auto& s : list_snapshots()) {
-        auto full = load_snapshot(s.id);
-        for (const auto& e : full.entries) {
-            for (const auto& ch : e.chunks) live_chunks.insert(ch);
-        }
-    }
-
-    // Remove packs that have ZERO live chunks (fast, crash-safe pack-level GC)
-    std::unordered_map<std::string, bool> pack_has_live;
-    for (const auto& [hash, loc] : index_) {
-        if (live_chunks.count(hash)) {
-            pack_has_live[loc.pack_id] = true;
-        } else {
-            pack_has_live.try_emplace(loc.pack_id, false);
-        }
-    }
-
-    fs::path idx_dir = fs::path(utf8_to_wide(repo_path_)) / L"index";
-    for (const auto& [pack_id, alive] : pack_has_live) {
-        if (!alive) {
-            std::error_code ec;
-            fs::remove(pack_file_path(pack_id), ec);
-            fs::remove(idx_dir / utf8_to_wide(pack_id + ".aidx"), ec);
-        }
-    }
-
-    reload_index();
-    return deleted;
+    return snapshot_ids.size();
 }
 
 CompactReport AoniRepo::compact(double min_dead_ratio) {
@@ -1104,115 +1152,25 @@ CompactReport AoniRepo::compact(double min_dead_ratio) {
         throw std::runtime_error("Repository is in append-only mode: compaction is disabled.");
     }
     auto start_tp = std::chrono::steady_clock::now();
-    auto repo_lock = acquire_lock(true);
-    reload_index();
-
-    fs::path packs_dir = fs::path(utf8_to_wide(repo_path_)) / L"packs";
-    fs::path idx_dir = fs::path(utf8_to_wide(repo_path_)) / L"index";
+    fs::path data_dir = fs::path(utf8_to_wide(repo_path_)) / L"data";
 
     CompactReport rep;
-    rep.bytes_before = dir_size_bytes(packs_dir);
+    rep.bytes_before = dir_size_bytes(data_dir);
 
-    std::unordered_set<std::string> live_chunks;
-    for (const auto& s : list_snapshots()) {
-        auto full = load_snapshot(s.id);
-        for (const auto& e : full.entries) {
-            for (const auto& ch : e.chunks) live_chunks.insert(ch);
-        }
+    int max_unused_pct = (min_dead_ratio <= 0.05)
+        ? 0
+        : std::clamp(static_cast<int>(std::lround(min_dead_ratio * 100.0)), 1, 99);
+
+    auto res = run_engine_raw(
+        repo_path_, password_,
+        {"prune", "--max-unused", std::to_string(max_unused_pct) + "%"});
+    if (res.exit_code != 0) {
+        throw std::runtime_error("Error compactando repositorio: " + res.stderr_data);
     }
 
-    struct PackStats {
-        uint64_t total_bytes = 0;
-        uint64_t live_bytes = 0;
-        std::vector<std::pair<std::string, ChunkLoc>> live_entries;
-    };
-    std::unordered_map<std::string, PackStats> by_pack;
-    for (const auto& [hash, loc] : index_) {
-        auto& ps = by_pack[loc.pack_id];
-        ps.total_bytes += loc.packed_len;
-        if (live_chunks.count(hash)) {
-            ps.live_bytes += loc.packed_len;
-            ps.live_entries.emplace_back(hash, loc);
-        }
-    }
-
-    rep.packs_scanned = by_pack.size();
-    std::vector<std::string> packs_to_delete;
-    PackBuilder out_pack;
-    size_t packs_created = 0;
-
-    auto flush_out_pack = [&]() {
-        if (out_pack.empty()) return;
-        write_bytes_atomic(pack_file_path(out_pack.pack_id), out_pack.data.data(), out_pack.data.size());
-        nlohmann::json jchunks = nlohmann::json::array();
-        for (const auto& [h, loc] : out_pack.entries) {
-            jchunks.push_back({{"h", h}, {"o", loc.offset}, {"p", loc.packed_len}, {"r", loc.raw_len}, {"c", loc.compressed}});
-        }
-        std::string dump = nlohmann::json({{"pack_id", out_pack.pack_id}, {"chunks", std::move(jchunks)}}).dump();
-        write_encrypted_file_atomic(
-            idx_dir / utf8_to_wide(out_pack.pack_id + ".aidx"),
-            reinterpret_cast<const uint8_t*>(dump.data()),
-            dump.size(),
-            "index:" + out_pack.pack_id);
-        ++packs_created;
-        out_pack = PackBuilder{};
-    };
-
-    const double threshold = std::clamp(min_dead_ratio, 0.01, 0.99);
-    for (const auto& [pack_id, ps] : by_pack) {
-        if (ps.live_bytes == 0) {
-            packs_to_delete.push_back(pack_id);
-            ++rep.packs_removed_empty;
-            continue;
-        }
-        double dead_ratio = ps.total_bytes > 0
-            ? (1.0 - static_cast<double>(ps.live_bytes) / static_cast<double>(ps.total_bytes))
-            : 0.0;
-        if (dead_ratio < threshold) continue;
-
-        // Copy already-encrypted chunk ciphertexts directly (zero re-compression / re-encryption).
-        fs::path src_path = pack_file_path(pack_id);
-        std::ifstream is(src_path, std::ios::binary);
-        if (!is) {
-            throw std::runtime_error("Missing pack file during compaction: " + pack_id);
-        }
-        for (const auto& [hash, loc] : ps.live_entries) {
-            is.seekg(static_cast<std::streamoff>(loc.offset), std::ios::beg);
-            std::vector<uint8_t> enc(loc.packed_len);
-            is.read(reinterpret_cast<char*>(enc.data()), static_cast<std::streamsize>(loc.packed_len));
-            if (!is) {
-                throw std::runtime_error("Truncated read during compaction in pack: " + pack_id);
-            }
-            if (!out_pack.empty() && out_pack.data.size() + enc.size() > MAX_PACK_BYTES) {
-                flush_out_pack();
-            }
-            ChunkLoc nloc;
-            nloc.pack_id = out_pack.pack_id;
-            nloc.offset = out_pack.data.size();
-            nloc.packed_len = loc.packed_len;
-            nloc.raw_len = loc.raw_len;
-            nloc.compressed = loc.compressed;
-            out_pack.data.insert(out_pack.data.end(), enc.begin(), enc.end());
-            out_pack.entries.emplace_back(hash, std::move(nloc));
-            ++rep.live_chunks_moved;
-        }
-        packs_to_delete.push_back(pack_id);
-        ++rep.packs_repacked;
-    }
-
-    // Write all replacement packs and indices atomically before removing old packs.
-    flush_out_pack();
-    rep.packs_created = packs_created;
-
-    for (const auto& old_id : packs_to_delete) {
-        std::error_code ec;
-        fs::remove(pack_file_path(old_id), ec);
-        fs::remove(idx_dir / utf8_to_wide(old_id + ".aidx"), ec);
-    }
-
-    reload_index();
-    rep.bytes_after = dir_size_bytes(packs_dir);
+    rep.bytes_after = dir_size_bytes(data_dir);
     rep.bytes_reclaimed = (rep.bytes_before > rep.bytes_after) ? (rep.bytes_before - rep.bytes_after) : 0;
+    if (rep.bytes_reclaimed > 0) rep.packs_repacked = 1;
     rep.duration_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_tp).count());
     return rep;
@@ -1220,78 +1178,48 @@ CompactReport AoniRepo::compact(double min_dead_ratio) {
 
 CheckReport AoniRepo::check(bool read_data, int sample_percent) const {
     auto start_tp = std::chrono::steady_clock::now();
+    std::vector<std::string> args = {"check"};
+    int pct = std::clamp(sample_percent, 1, 100);
+    if (read_data) {
+        if (pct >= 100) {
+            args.push_back("--read-data");
+        } else {
+            args.push_back("--read-data-subset=" + std::to_string(pct) + "%");
+        }
+    }
+
+    auto res = run_engine_raw(repo_path_, password_, args);
     CheckReport rep;
     rep.read_data = read_data;
-    rep.ok = true;
-
-    std::unordered_set<std::string> unique_set;
-    std::vector<std::string> unique_chunks;
-    std::string errors;
-
-    auto snaps = list_snapshots();
-    for (const auto& s : snaps) {
-        rep.snapshots_checked++;
-        try {
-            auto full = load_snapshot(s.id);
-            for (const auto& e : full.entries) {
-                for (const auto& ch : e.chunks) {
-                    if (index_.find(ch) == index_.end()) {
-                        rep.ok = false;
-                        errors += "Missing chunk " + ch + " in snapshot " + s.short_id + "\n";
-                        continue;
-                    }
-                    if (read_data && unique_set.insert(ch).second) {
-                        unique_chunks.push_back(ch);
-                    }
-                }
-            }
-        } catch (const std::exception& ex) {
-            rep.ok = false;
-            errors += "Snapshot " + s.short_id + " error: " + ex.what() + "\n";
-        }
-    }
-
-    if (read_data && !unique_chunks.empty()) {
-        int pct = std::clamp(sample_percent, 1, 100);
-        size_t target_count = unique_chunks.size();
-        if (pct < 100) {
-            auto seed_bytes = random_bytes(8);
-            uint64_t seed = 0;
-            std::memcpy(&seed, seed_bytes.data(), sizeof(seed));
-            std::mt19937_64 rng(seed);
-            std::shuffle(unique_chunks.begin(), unique_chunks.end(), rng);
-            target_count = std::max<size_t>(
-                1,
-                (unique_chunks.size() * static_cast<size_t>(pct) + 99) / 100);
-        }
-
-        for (size_t i = 0; i < target_count; ++i) {
-            const std::string& ch = unique_chunks[i];
-            try {
-                auto raw = read_chunk_raw(ch);
-                if (blake3_hex(raw.data(), raw.size()) != ch) {
-                    rep.ok = false;
-                    errors += "BLAKE3 mismatch for chunk " + ch + "\n";
-                }
-            } catch (const std::exception& ex) {
-                rep.ok = false;
-                errors += "Chunk " + ch + " read error: " + ex.what() + "\n";
-            }
-            rep.chunks_checked++;
-        }
-    }
-
+    rep.ok = (res.exit_code == 0);
     rep.duration_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_tp).count());
+
+    try {
+        rep.snapshots_checked = list_snapshots().size();
+    } catch (...) {
+        rep.snapshots_checked = 0;
+    }
+    if (rep.ok && read_data) {
+        rep.chunks_checked = 1;
+    }
+
     if (rep.ok) {
-        if (read_data) {
-            rep.details = "Verified " + std::to_string(rep.snapshots_checked) + " snapshot(s) and " +
-                          std::to_string(rep.chunks_checked) + "/" + std::to_string(unique_chunks.size()) + " chunk(s).";
-        } else {
-            rep.details = "All snapshots and chunk indices verified cleanly.";
+        rep.details = trim_ws(res.stdout_data);
+        if (rep.details.empty()) {
+            rep.details = read_data
+                ? ("Verificación OK (" + std::to_string(pct) + "% de datos).")
+                : "Integridad de snapshots e índices verificada correctamente.";
         }
     } else {
-        rep.details = errors;
+        std::ostringstream os;
+        if (!res.stderr_data.empty()) os << res.stderr_data;
+        if (!res.stdout_data.empty()) {
+            if (!res.stderr_data.empty()) os << "\n";
+            os << trim_ws(res.stdout_data);
+        }
+        rep.details = os.str();
+        if (rep.details.empty()) rep.details = "Error de integridad (exit " + std::to_string(res.exit_code) + ")";
     }
     return rep;
 }

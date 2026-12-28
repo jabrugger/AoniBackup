@@ -54,7 +54,7 @@ std::unique_ptr<AoniRepo> open_repo_for_config(
     const RepositoryConfig& cfg,
     CredentialStore& creds) {
     std::string key = creds.get_repo_key(cfg.id);
-    return AoniRepo::open(cfg.path, key);
+    return AoniRepo::open(cfg.path, key, cfg.zstd_level);
 }
 
 TaskRunRecord run_task(
@@ -143,18 +143,17 @@ TaskRunRecord run_task(
         store.append_log(run.id, "WARN", "Some source paths were missing; marking run as partial");
     }
 
-    // 2.5. Optional Windows VSS shadow copy (point-in-time snapshot for open/locked files)
-    VssSnapshotSet vss;
+    // 2.5. Optional Windows VSS shadow copy (handled natively by the engine when elevated)
+    bool use_vss_flag = false;
     if (task.use_vss) {
-        std::vector<std::string> vss_warnings;
-        if (vss.create_for_sources(existing_sources, vss_warnings)) {
+        if (is_process_elevated()) {
+            use_vss_flag = true;
+            store.append_log(run.id, "INFO", "VSS activo: usando instantanea de volumen (shadow copy).");
+        } else {
             store.append_log(
-                run.id, "INFO",
-                "VSS activo: " + std::to_string(vss.volume_count()) +
-                " volumen(es) en instantanea (shadow copy)");
-        }
-        for (const auto& w : vss_warnings) {
-            store.append_log(run.id, "WARN", w);
+                run.id, "WARN",
+                "VSS solicitado, pero el proceso no tiene privilegios de Administrador; "
+                "continuando sin instantanea VSS.");
         }
     }
 
@@ -189,7 +188,7 @@ TaskRunRecord run_task(
             auto repo = open_repo_for_config(rcfg, creds);
             auto brep = repo->backup(
                 existing_sources, task.excludes, tags, task.id, task.name, task.follow_symlinks,
-                on_progress, cancel_flag, rcfg.name, vss.active() ? &vss : nullptr);
+                on_progress, cancel_flag, rcfg.name, use_vss_flag);
 
             bool dest_partial = is_partial;
             if (brep.files_failed > 0) {
@@ -271,8 +270,6 @@ TaskRunRecord run_task(
         }
         run.destination_results.push_back(std::move(dres));
     }
-
-    vss.release();
 
     run.status = (succeeded == 0)
         ? RunStatus::Failed

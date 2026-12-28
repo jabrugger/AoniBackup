@@ -22,9 +22,9 @@
 |---|---|---|---|
 | **Lenguaje y compilador** | **C++20 (MSVC x64) + CMake + Ninja** | — | Ejecutables nativos compactos, compilación incremental rápida. |
 | **Interfaz gráfica** | **Win32 API + Common Controls v6 + DWM** | Nativo Windows | `ListView` virtual (`LVS_OWNERDATA`), tema Claro/Oscuro nativo (`DwmSetWindowAttribute`), bandeja del sistema, diálogos `IFileOpenDialog`. |
-| **Compresión** | **Zstandard (`zstd v1.5.7`)** | BSD-3 | Excelente relación velocidad/ratio + salto automático de bloques incompresibles. |
-| **Deduplicación y Hashing** | **FastCDC + BLAKE3 (`1.8.2`, AMD64 SIMD)** | MIT / CC0 | Chunking por contenido + hash criptográfico acelerado por ensamblador AMD64. |
-| **Cifrado y Credenciales** | **Windows CNG (`bcrypt.dll`) + Credential Manager** | Nativo Windows | **AES-256-GCM** con aceleración AES-NI, PBKDF2-SHA256 y bóveda del SO con **0 KB** de librerías criptográficas externas. |
+| **Compresión** | **Zstandard (nativo del motor)** | BSD 2-Clause | Compresión automática (`auto`), máxima (`max`) o desactivada (`off`). |
+| **Deduplicación y Cifrado de repositorios** | **Motor estándar abierto v2 (`AES-256-CTR + Poly1305`)** | BSD 2-Clause | Chunking por contenido, árboles deduplicados, locks con renovación automática, GC atómico y formato recuperable de forma independiente. |
+| **Bóveda y utilidades criptográficas** | **Windows CNG (`bcrypt.dll`) + Credential Manager / DPAPI Machine** | Nativo Windows | Generación/validación de Recovery Key, SHA-256 y bóveda de credenciales del SO. |
 | **Estado, tareas y logs** | **SQLite3 (`3.48.0`, amalgamation, WAL)** | Dominio Público | Transaccional, archivo único, resistente a cortes de energía y migraciones idempotentes (`ensure_column`). |
 | **Serialización JSON** | **`nlohmann/json` (`v3.12.0`)** | MIT | Header-only para configuración, índices, snapshots y exportación/importación JSON. |
 | **Instantáneas de archivos en uso** | **Windows VSS (`vssapi.lib`)** | Nativo Windows | Copias de sombra nativas (`IVssBackupComponents`) con limpieza RAII. |
@@ -42,10 +42,9 @@
 | Módulo | Responsabilidad |
 |---|---|
 | `models.hpp` | Tipos compartidos (`RepositoryConfig`, `TaskConfig`, `ScheduleConfig`, `RetentionPolicy`, `HookConfig`, `TaskRunRecord`, `FileEntry`, `SnapshotSummary`, `BackupReport`, `CheckReport`, `RestoreReport`, `ConfigExportBundle`) y helpers UTF-8/UTF-16/tiempo/JSON. |
-| `crypto.hpp/.cpp` | CNG AES-256-GCM, PBKDF2-SHA256, generación/validación de **Recovery Key** (`AONI-XXXXX-...`), SHA-256 y almacén de credenciales en Windows Credential Manager. |
-| `chunker.hpp/.cpp` | FastCDC por contenido, hashing BLAKE3 SIMD y compresión `ZstdCompressor` reutilizable por hilo. |
-| `vss.hpp/.cpp` | `VssSnapshotSet` RAII sobre `IVssBackupComponents` (`VSS_CTX_BACKUP`, `VSS_BT_COPY`, `DeleteSnapshots(VSS_OBJECT_SNAPSHOT_SET)`), extracción de raíz de volumen local fijo, detección de elevación y traducción transparente de rutas (`translate_path` / `untranslate_path`). |
-| `repo.hpp/.cpp` | Motor `AoniRepo v1`: inicialización, apertura indexada en memoria, bloqueos cooperativos (`locks/`), modo `append_only`, soporte de `.aoniignore` por carpeta y presets de exclusión, backup multihilo con skip incremental por metadatos, `ProgressCallback`, cancelación cooperativa, `files_failed`, `read_file_bytes` (0 escrituras en disco), `extract_file_ephemeral`, `restore`, `diff_snapshots`, `delete_snapshots_and_prune`, `compact` (sin re-cifrado) y `check(read_data, sample_percent)`. |
+| `crypto.hpp/.cpp` | CNG AES-256-GCM, PBKDF2-SHA256, generación/validación de **Recovery Key** (`AONI-XXXXX-...`), SHA-256 y almacén de credenciales en Windows Credential Manager / DPAPI Machine. |
+| `vss.hpp/.cpp` | Helpers de extracción de raíz de volumen local fijo, detección de elevación y mapeo/validación de rutas VSS (el motor gestiona las copias de sombra nativas vía `--use-fs-snapshot`). |
+| `repo.hpp/.cpp` | Adaptador `AoniRepo` sobre el motor de almacenamiento BSD 2-Clause v2 invocado vía `CreateProcessW` (sin `cmd.exe`, clave aislada por variable de entorno): inicialización, verificación, backup con progreso JSON en vivo, etiquetado automático `partial` ante errores o archivos bloqueados, `.aoniignore` por carpeta, lectura en memoria, streaming continuo (`stream_file_bytes`), apertura efímera, restore con fechas/atributos y política de sobrescritura (`Always`/`IfChanged`/`Never`), `diff_snapshots`, `delete_snapshots_and_prune`, `compact`, `check` (total o por muestreo) y guarda local `append_only` (`.aoni-policy.json`). |
 | `store.hpp/.cpp` | Persistencia SQLite3 (modo WAL, `busy_timeout`, foreign keys) para repositorios, tareas, historial de ejecuciones, logs, ajustes (`app_settings`) y exportación sin secretos con SHA-256; migraciones idempotentes vía `ensure_column`. |
 | `preflight.hpp/.cpp` | Verificaciones previas por destino (accesibilidad, escritura, repositorio inicializado y espacio libre mínimo). |
 | `hooks.hpp/.cpp` | Ejecución de hooks Pre/Post-Backup con timeout y soporte de códigos de salida (`0` OK, `2` Parcial, otro error). |
@@ -69,22 +68,21 @@
 | `src/gui/aoni.rc`, `resource.h`, `AoniBackup.manifest` | Icono multiresolución (`16/32/48/64` DIB + `256` PNG) y manifiesto Common Controls v6 / DPI. |
 | `src/cli/main.cpp` | Subcomandos: `bench`, `check [--read-data] [--sample <1..100>]`, `compact [min_dead_pct]`, `append-only <on|off>`, `diff <base> <target>`, `import-preview <archivo>`, `service-install`, `service-uninstall`, `service-start`, `service-stop`, `service-status`, `--service` y `--service-console`. |
 | `tests/main.cpp` | Suite de 14 pruebas unitarias y de integración (`aoni_tests.exe`). |
-| `installer/AoniBackup.iss` | Script de instalador Windows x64 que genera `dist/AoniBackup-<ver>-Setup.exe` con elección de modo Servicio/Aplicación, accesos directos y desinstalación limpia. |
+| `installer/AoniBackup.iss` | Script de instalador Windows x64 que genera `dist/AoniBackup-<ver>-Setup.exe` con elección de modo Servicio/Aplicación, motor integrado, `THIRD_PARTY_LICENSES.txt`, accesos directos y desinstalación limpia. |
 
 ---
 
-## 4. Formato de Repositorio (`AoniRepo v1`)
+## 4. Formato de Repositorio (Estándar v2 BSD 2-Clause)
 
-Formato abierto, simple, atómico y verificable:
+Formato abierto, auditado, atómico y recuperable incluso fuera de AoniBackup:
 
-* `config.json`: versión de formato (`1`), `repo_id`, `salt`, parámetros KDF (`pbkdf2-sha256`), `zstd_level`, bandera `append_only` y un bloque de verificación cifrado con la clave maestra.
-* `packs/<hh>/<pack_id>.apack`: contenedores inmutables escritos de forma atómica (`*.tmp` → `MoveFileExW`), compuestos por bloques cifrados con **AES-256-GCM** (nonce aleatorio de 96 bits + tag de autenticación de 128 bits).
-* `index/<pack_id>.aidx`: índice cifrado con los metadatos de cada chunk del pack (`blake3_hash -> offset, packed_len, raw_len, compressed`).
-* `locks/<uuid>.alock`: bloqueos cooperativos compartidos/exclusivos con vencimiento automático (*stale TTL*) para coordinar respaldos y tareas de mantenimiento entre múltiples equipos.
-* `snapshots/<snapshot_id>.asnap`: snapshot cifrado (JSON comprimido con `zstd`) con:
-  * `id`, `time_utc`, `hostname`, `task_id`, `task_name`, `tags` (`partial`, `parked`, etc.), `sources`, `stats`.
-  * `tree_id`: hash **BLAKE3** determinista del árbol ordenado de archivos/carpetas (detecta cambios reales en O(1) para la retención mensual distinta).
-  * Lista de entradas (`path`, `is_dir`, `size`, `mtime_ns`, `chunks: [blake3_hex...]`).
+* `config`: configuración cifrada y versión de formato (`2`).
+* `data/<hh>/<pack_id>`: contenedores inmutables cifrados con **AES-256-CTR + Poly1305** y comprimidos con **Zstandard**.
+* `index/`: índices cifrados de contenido deduplicado.
+* `keys/`: claves de acceso cifradas con la contraseña / **Recovery Key**.
+* `locks/`: bloqueos compartidos/exclusivos con **renovación automática** gestionados por el motor.
+* `snapshots/`: árboles de directorios deduplicados y metadatos de cada snapshot (escala a cientos de miles de archivos).
+* `.aoni-policy.json`: guarda opcional **del lado cliente** (`append_only`) para impedir purgas/compactaciones accidentales desde AoniBackup. **Importante:** no constituye una defensa contra ransomware ni contra atacantes con acceso directo al disco.
 
 ---
 
@@ -157,9 +155,8 @@ Arquitectura pensada para sumar migraciones desde otros programas de backup sin 
 
 AoniBackup puede correr como **aplicación en bandeja** o como **Servicio de Windows nativo**:
 
-* **Base de datos y claves compartidas:** en modo servicio usa `%ProgramData%\AoniBackup\aoni.db` (SQLite WAL con ACLs explícitas `SY/BA/AU`) y **`MachineDpapiCredentialStore`** (`CRYPTPROTECT_LOCAL_MACHINE` en `%ProgramData%\AoniBackup\keys`), con respaldo de lectura hacia Windows Credential Manager (`HybridCredentialStore`).
-* **Ejecución sin sesión + VSS automático:** `aoni.exe --service` corre en Session 0 bajo `LocalSystem` (o con cuenta de usuario opcional para unidades mapeadas de red), eliminando carteles UAC al usar VSS.
-* **Control en vivo desde la GUI:** comunicación JSON de una línea por **Named Pipe** local (`\\.\pipe\AoniBackupService`): `status`/`ping`, `run` y `cancel`. La GUI delega backups manuales al servicio cuando está activo y sincroniza la barra de progreso y los logs en tiempo real.
+* **Base de datos y claves endurecidas (solo `SYSTEM` + `Administrators`):** en modo servicio usa `%ProgramData%\AoniBackup\aoni.db` (SQLite WAL) y **`MachineDpapiCredentialStore`** (`CRYPTPROTECT_LOCAL_MACHINE` en `%ProgramData%\AoniBackup\keys`), con ACLs protegidas **`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`** aplicadas tanto a las carpetas como a los archivos existentes en cada arranque del servicio.
+* **Control seguro por Named Pipe:** la pipe local (`\\.\pipe\AoniBackupService`) restringe acceso exclusivamente a `SYSTEM` + `Administrators` (`D:(A;;GA;;;SY)(A;;GA;;;BA)`). Cuando el servicio está instalado, la GUI solicita elevación automáticamente (evita que usuarios sin privilegios manipulen tareas/hooks o lean claves DPAPI).
 * **Gestión integrada:** menú **Servicio** en la barra superior (con elevación UAC puntual hacia `aoni.exe service-*`) y reinicio automático ante fallos configurado en el SCM.
 
 ---
@@ -185,7 +182,7 @@ aoni --service | --service-console
 ### Tests automatizados (14/14)
 
 1. `crypto_and_recovery_key` — AES-256-GCM, PBKDF2 y formato/validación de Recovery Key.
-2. `chunker_and_zstd` — FastCDC, BLAKE3 y compresión Zstd reutilizable.
+2. `service_security_acls_and_integrity` — ACLs estrictas `SY/BA` (sin `AU`/`WD`/`BU`/`IU`), regresión de archivo bloqueado exclusivo + rango bloqueado (`LockFileEx`) verificando estado `Partial` y etiqueta `partial` en el snapshot, y restauración verificando preservación exacta de fechas (`mtime`).
 3. `store_crud_and_export` — SQLite WAL, CRUD, migraciones y exportación sin secretos.
 4. `preflight_and_hooks` — validaciones previas y ejecución de hooks (`0` / `2` / error).
 5. `retention_policy` — retención diaria mínima + mensuales distintas por `tree_id`.
@@ -196,5 +193,5 @@ aoni --service | --service-console
 10. `importers` — Cobian Reflector XML, Cobian Gravity 11 UTF-16 LE BOM en disco, KLS Backup XML y round-trip de AoniBackup JSON.
 11. `service_vault_and_ipc` — `MachineDpapiCredentialStore` (sin texto plano en disco) y ejecución end-to-end de `ServiceEngine` + `ServiceIpcClient` sobre Named Pipe real.
 12. `notifications_and_webhook` — matriz de niveles de alerta, persistencia en `app_settings` (excluida del export) y envío POST JSON real vía WinHTTP contra servidor loopback local.
-13. `repo_locks_compact_and_sample_check` — bloqueos compartidos/exclusivos y limpieza de locks vencidos, compactación real de packs sin re-cifrado, verificación por muestreo, detección de corrupción y bloqueo destructivo en modo `append_only`.
+13. `repo_locks_compact_and_sample_check` — consulta de locks y desbloqueo de obsoletos, purga y compactación real de packs, verificación por muestreo (`25%`) y total (`100%`), detección de corrupción de 1 byte en `data/`, y guarda `append_only` persistida.
 14. `diff_aoniignore_and_catchup` — exclusiones locales `.aoniignore` anidadas, presets de exclusión, `diff_snapshots` exacto (`+`/`~`/`-`) y regla `run_if_missed` (*catch-up*).

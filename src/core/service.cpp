@@ -22,12 +22,10 @@ namespace {
 std::atomic<bool> g_running_as_service{false};
 
 // Security descriptor for the local Named Pipe when running as Windows Service (Session 0):
-// SYSTEM and Admins get full access; Authenticated Users get read/write so a non-elevated GUI
-// can talk to the LocalSystem service seamlessly.
+// Strictly SYSTEM and Administrators ONLY to prevent non-admin users from controlling the service.
 PSECURITY_DESCRIPTOR create_pipe_sd() {
-    const wchar_t* sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)";
     PSECURITY_DESCRIPTOR psd = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &psd, nullptr)) {
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(service_pipe_sddl(), SDDL_REVISION_1, &psd, nullptr)) {
         return nullptr;
     }
     return psd;
@@ -90,6 +88,10 @@ bool is_running_as_service() {
 
 void set_running_as_service(bool v) {
     g_running_as_service.store(v, std::memory_order_relaxed);
+}
+
+const wchar_t* service_pipe_sddl() {
+    return L"D:(A;;GA;;;SY)(A;;GA;;;BA)";
 }
 
 // ---- SCM queries & lifecycle ----

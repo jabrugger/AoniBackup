@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
             std::cout << "Zstd level: " << zstd_level << "\n\n";
 
             aoni::AoniRepo::init(repo_dir, pass, zstd_level);
-            auto repo = aoni::AoniRepo::open(repo_dir, pass);
+            auto repo = aoni::AoniRepo::open(repo_dir, pass, zstd_level);
 
             std::cout << "[1/4] Running initial backup...\n";
             auto r1 = repo->backup({source_dir}, {}, {"bench"}, "bench-task", "Bench");

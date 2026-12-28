@@ -353,7 +353,7 @@ LRESULT CALLBACK add_repo_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 st->res.name = name;
                 st->res.path = path;
-                try { st->res.zstd_level = std::clamp(std::stoi(get_win_text(st->edit_zstd)), 1, 22); } catch (...) { st->res.zstd_level = 3; }
+                try { st->res.zstd_level = std::clamp(std::stoi(get_win_text(st->edit_zstd)), 0, 22); } catch (...) { st->res.zstd_level = 3; }
                 try {
                     uint64_t mib = std::stoull(get_win_text(st->edit_minfree));
                     if (mib > 0) st->res.min_free_bytes = mib * 1024ULL * 1024ULL;
@@ -418,7 +418,7 @@ std::optional<NewRepoFormResult> show_add_repo_dialog(HWND owner, HFONT font) {
     st.edit_name = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 16, y, 512, 24, dlg, nullptr, nullptr, nullptr);
     y += 34;
 
-    CreateWindowW(L"STATIC", L"Compresión zstd (1-22):", WS_CHILD | WS_VISIBLE, 16, y, 170, 18, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"STATIC", L"Compresión zstd (0=off, 3=auto, 10+=max):", WS_CHILD | WS_VISIBLE, 16, y, 260, 18, dlg, nullptr, nullptr, nullptr);
     CreateWindowW(L"STATIC", L"Espacio libre mínimo (MiB):", WS_CHILD | WS_VISIBLE, 210, y, 200, 18, dlg, nullptr, nullptr, nullptr);
     y += 20;
     st.edit_zstd = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"3", WS_CHILD | WS_VISIBLE | ES_NUMBER | WS_TABSTOP, 16, y, 120, 24, dlg, nullptr, nullptr, nullptr);

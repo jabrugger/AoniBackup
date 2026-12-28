@@ -68,6 +68,7 @@ bool is_service_running();
 
 bool is_running_as_service();
 void set_running_as_service(bool v);
+const wchar_t* service_pipe_sddl();
 
 /// Installs AoniBackupService pointing to `"<aoni_exe_path>" --service`, sets up
 /// `%ProgramData%\AoniBackup` ACLs, migrates existing user DB + Credential Manager keys
