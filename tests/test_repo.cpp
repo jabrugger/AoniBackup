@@ -440,7 +440,9 @@ TEST_CASE("cancelled backup unlocks stale lock before prune") {
     REQUIRE(was_cancelled);
 
     // Must succeed immediately without failing on the leftover lock from the cancelled backup
-    CHECK_NOTHROW(REQUIRE(repo->delete_snapshots_and_prune({b1.snapshot_id}) == 1));
+    size_t pruned = 0;
+    CHECK_NOTHROW(pruned = repo->delete_snapshots_and_prune({b1.snapshot_id}));
+    CHECK(pruned == 1);
 
     std::error_code ec;
     fs::remove_all(tmp, ec);
@@ -557,6 +559,83 @@ TEST_CASE("retention monthly distinct ignores mtime-only change") {
     REQUIRE(plan.monthly_distinct_ids.size() == 2);
     CHECK(plan.monthly_distinct_ids[0] == b1.snapshot_id);
     CHECK(plan.monthly_distinct_ids[1] == b3.snapshot_id);
+
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+}
+
+TEST_CASE("backup succeeds when auto_prune fails without double counting") {
+    fs::path tmp = make_temp_dir("prune_iso");
+    fs::path p_src = tmp / L"src";
+    fs::path p_repo = tmp / L"repo";
+    fs::create_directories(p_src);
+    {
+        auto big = aoni::random_bytes(4 * 1024 * 1024);
+        std::ofstream(p_src / L"keep.bin", std::ios::binary)
+            .write(reinterpret_cast<const char*>(big.data()), static_cast<std::streamsize>(big.size()));
+    }
+
+    auto pstore = aoni::Store::open_in_memory();
+    aoni::MemoryCredentialStore pcreds;
+    auto [prcfg, pkey] = aoni::register_repository(pstore, pcreds, "PruneRepo", aoni::wide_to_utf8(p_repo.wstring()), 3);
+    (void)pkey;
+
+    aoni::TaskConfig pt;
+    pt.id = "task-prune-iso";
+    pt.name = "PruneIso";
+    pt.sources = {aoni::wide_to_utf8(p_src.wstring())};
+    pt.repository_ids = {prcfg.id};
+    pt.retention.auto_prune = true;
+    pt.retention.daily_min_days = 0;
+    pt.retention.monthly_distinct_keep = 0;
+    pt.created_at = aoni::now_utc_iso();
+    pt.updated_at = pt.created_at;
+    pstore.upsert_task(pt);
+
+    auto first_repo = aoni::open_repo_for_config(prcfg, pcreds);
+    auto snap_old = first_repo->backup({aoni::wide_to_utf8(p_src.wstring())}, {}, {"task:" + pt.id}, pt.id, pt.name);
+    (void)snap_old;
+
+    // Add new incompressible data so run #2 emits status progress after loading parent snapshots.
+    {
+        auto extra = aoni::random_bytes(24 * 1024 * 1024);
+        std::ofstream(p_src / L"extra.bin", std::ios::binary)
+            .write(reinterpret_cast<const char*>(extra.data()), static_cast<std::streamsize>(extra.size()));
+    }
+
+    // Write a corrupt snapshot file during backup progress so backup succeeds immediately
+    // and auto-prune fails fast (<1s) instead of waiting on Windows share-lock backoff retries.
+    bool injected = false;
+    auto run_prune_err = aoni::run_task(
+        pstore, pcreds, "PruneIso",
+        [&](const aoni::BackupProgress&) {
+            if (!injected) {
+                injected = true;
+                fs::path bad_snap = p_repo / L"snapshots" / L"1111111111111111111111111111111111111111111111111111111111111111";
+                std::ofstream(bad_snap, std::ios::binary) << "BAD-BYTES";
+            }
+        });
+    REQUIRE(injected);
+
+    REQUIRE(run_prune_err.destination_results.size() == 1);
+    INFO("injected=" << injected << " err=" << run_prune_err.destination_results[0].error_message.value_or(""));
+    CHECK(run_prune_err.destination_results[0].snapshot_id.has_value());
+    CHECK(run_prune_err.destination_results[0].status == aoni::RunStatus::Partial);
+    CHECK(run_prune_err.status == aoni::RunStatus::Partial);
+    CHECK(run_prune_err.summary.has_value());
+    if (run_prune_err.summary) {
+        CHECK(*run_prune_err.summary == "1/1 destination(s) succeeded (partial)");
+    }
+
+    auto logs = pstore.list_logs(run_prune_err.id);
+    bool saw_prune_warn = false;
+    for (const auto& lg : logs) {
+        if (lg.level == "WARN" && (lg.message.find("purga") != std::string::npos || lg.message.find("retención") != std::string::npos)) {
+            saw_prune_warn = true;
+            break;
+        }
+    }
+    CHECK(saw_prune_warn);
 
     std::error_code ec;
     fs::remove_all(tmp, ec);

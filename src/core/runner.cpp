@@ -224,36 +224,45 @@ TaskRunRecord run_task(
                 ", changed=" + std::to_string(brep.files_changed) + ", unmodified=" + std::to_string(brep.files_unmodified) + ")");
 
             if (dres.status == RunStatus::Success && task.retention.auto_prune) {
-                auto snaps = repo->list_snapshots(task.id);
-                std::vector<RetentionCandidate> cands;
-                cands.reserve(snaps.size());
-                for (const auto& s : snaps) {
-                    RetentionCandidate rc;
-                    rc.id = s.id;
-                    rc.tree_id = s.tree_id;
-                    rc.time_unix = s.time_unix;
-                    rc.year_month = year_month_local(s.time_unix);
-                    rc.is_partial = std::find(s.tags.begin(), s.tags.end(), "partial") != s.tags.end();
-                    rc.is_parked = std::find(s.tags.begin(), s.tags.end(), "parked") != s.tags.end();
-                    cands.push_back(std::move(rc));
-                }
-                auto plan = plan_retention(
-                    cands, task.retention, now_unix_secs(), true,
-                    [&repo](const RetentionCandidate& a, const RetentionCandidate& b) {
-                        return repo->snapshots_have_same_content(a.id, b.id);
-                    });
-                if (!plan.delete_ids.empty()) {
-                    if (repo->is_append_only()) {
-                        store.append_log(
-                            run.id, "INFO",
-                            "Destination '" + rcfg.name + "' is append-only: skipping auto-prune of " +
-                            std::to_string(plan.delete_ids.size()) + " snapshot(s)");
-                    } else {
-                        dres.pruned_snapshots = repo->delete_snapshots_and_prune(plan.delete_ids);
-                        store.append_log(
-                            run.id, "INFO",
-                            "Destination '" + rcfg.name + "': pruned " + std::to_string(dres.pruned_snapshots) + " expired snapshot(s)");
+                try {
+                    auto snaps = repo->list_snapshots(task.id);
+                    std::vector<RetentionCandidate> cands;
+                    cands.reserve(snaps.size());
+                    for (const auto& s : snaps) {
+                        RetentionCandidate rc;
+                        rc.id = s.id;
+                        rc.tree_id = s.tree_id;
+                        rc.time_unix = s.time_unix;
+                        rc.year_month = year_month_local(s.time_unix);
+                        rc.is_partial = std::find(s.tags.begin(), s.tags.end(), "partial") != s.tags.end();
+                        rc.is_parked = std::find(s.tags.begin(), s.tags.end(), "parked") != s.tags.end();
+                        cands.push_back(std::move(rc));
                     }
+                    auto plan = plan_retention(
+                        cands, task.retention, now_unix_secs(), true,
+                        [&repo](const RetentionCandidate& a, const RetentionCandidate& b) {
+                            return repo->snapshots_have_same_content(a.id, b.id);
+                        });
+                    if (!plan.delete_ids.empty()) {
+                        if (repo->is_append_only()) {
+                            store.append_log(
+                                run.id, "INFO",
+                                "Destination '" + rcfg.name + "' is append-only: skipping auto-prune of " +
+                                std::to_string(plan.delete_ids.size()) + " snapshot(s)");
+                        } else {
+                            dres.pruned_snapshots = repo->delete_snapshots_and_prune(plan.delete_ids);
+                            store.append_log(
+                                run.id, "INFO",
+                                "Destination '" + rcfg.name + "': pruned " + std::to_string(dres.pruned_snapshots) + " expired snapshot(s)");
+                        }
+                    }
+                } catch (const std::exception& prune_ex) {
+                    is_partial = true;
+                    dres.status = RunStatus::Partial;
+                    dres.error_message = std::string("Purga fallida: ") + prune_ex.what();
+                    store.append_log(
+                        run.id, "WARN",
+                        "Destination '" + rcfg.name + "': respaldo OK, pero falló la retención/purga: " + prune_ex.what());
                 }
             }
         } catch (const BackupCancelledError&) {
