@@ -2013,16 +2013,20 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             return 0;
                         }
                     }
-                    if (auto dest = aoni::gui::pick_folder_dialog(hwnd, L"Elegir carpeta destino para restaurar")) {
-                        std::string rid = app->exp_repo_id, sid = app->exp_snap_id, dpath = *dest;
-                        app->set_status("Restaurando archivos...");
-                        std::thread([app, hwnd, rid, sid, sub, dpath]() {
+                    if (auto opts = aoni::gui::show_restore_options_dialog(hwnd, app->font_ui, app->exp_snap_id, sub)) {
+                        std::string rid = app->exp_repo_id, sid = app->exp_snap_id, dpath = opts->destination;
+                        aoni::RestoreOverwrite overwrite = opts->overwrite;
+                        const char* mode_lbl = (overwrite == aoni::RestoreOverwrite::Always)
+                            ? "sobrescribiendo todo"
+                            : ((overwrite == aoni::RestoreOverwrite::IfChanged) ? "solo modificados" : "sin sobrescribir");
+                        app->set_status(std::string("Restaurando archivos (") + mode_lbl + ")...");
+                        std::thread([app, hwnd, rid, sid, sub, dpath, overwrite, mode_lbl]() {
                             try {
                                 auto repo = app->get_or_open_repo_cached(rid, false);
-                                auto rep = repo->restore(sid, sub, fs::path(aoni::utf8_to_wide(dpath)));
-                                post_ui(hwnd, [app, rep]() {
-                                    app->set_status("Restaurados " + std::to_string(rep.files_restored) + " archivo(s) (" +
-                                                    fmt_bytes(rep.bytes_restored) + ") en " + fmt_ms(static_cast<double>(rep.duration_ms)));
+                                auto rep = repo->restore(sid, sub, fs::path(aoni::utf8_to_wide(dpath)), overwrite);
+                                post_ui(hwnd, [app, rep, mode_lbl]() {
+                                    app->set_status("Restaurados " + std::to_string(rep.files_restored) + " elemento(s) (" +
+                                                    fmt_bytes(rep.bytes_restored) + ", " + mode_lbl + ") en " + fmt_ms(static_cast<double>(rep.duration_ms)));
                                 });
                             } catch (const std::exception& ex) {
                                 std::string err = ex.what();

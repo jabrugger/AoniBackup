@@ -1707,4 +1707,127 @@ void show_snapshot_diff_dialog(
     run_modal_loop(dlg, owner, st.running);
 }
 
+namespace {
+
+struct RestoreDlgState {
+    HWND edit_dest = nullptr;
+    HWND rb_never = nullptr;
+    HWND rb_changed = nullptr;
+    HWND rb_always = nullptr;
+    RestoreDialogResult result;
+    bool accepted = false;
+    bool running = true;
+};
+
+LRESULT CALLBACK restore_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<RestoreDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_COMMAND: {
+            if (!st) break;
+            int id = LOWORD(wp);
+            if (id == 501) {
+                if (auto dir = pick_folder_dialog(hwnd, L"Elegir carpeta destino para restaurar")) {
+                    SetWindowTextW(st->edit_dest, utf8_to_wide(*dir).c_str());
+                }
+                return 0;
+            }
+            if (id == IDOK) {
+                std::string dest = get_win_text(st->edit_dest);
+                size_t a = 0;
+                while (a < dest.size() && static_cast<unsigned char>(dest[a]) <= ' ') ++a;
+                size_t b = dest.size();
+                while (b > a && static_cast<unsigned char>(dest[b - 1]) <= ' ') --b;
+                dest = dest.substr(a, b - a);
+                if (dest.empty()) {
+                    MessageBoxW(hwnd, L"Elegí una carpeta destino para restaurar.", L"AoniBackup", MB_ICONWARNING);
+                    SetFocus(st->edit_dest);
+                    return 0;
+                }
+                st->result.destination = std::move(dest);
+                if (SendMessageW(st->rb_always, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+                    st->result.overwrite = RestoreOverwrite::Always;
+                } else if (SendMessageW(st->rb_changed, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+                    st->result.overwrite = RestoreOverwrite::IfChanged;
+                } else {
+                    st->result.overwrite = RestoreOverwrite::Never;
+                }
+                st->accepted = true;
+                st->running = false;
+                return 0;
+            }
+            if (id == IDCANCEL) {
+                st->running = false;
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            if (st) st->running = false;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+std::optional<RestoreDialogResult> show_restore_options_dialog(
+    HWND owner,
+    HFONT font,
+    const std::string& snapshot_id,
+    const std::string& subpath) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = restore_dlg_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"AoniRestoreDlg";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+
+    RestoreDlgState st;
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"AoniRestoreDlg", L"Restaurar archivos",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        0, 0, 560, 285, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
+
+    std::wstring what = subpath.empty()
+        ? (L"Qué se restaura: Snapshot completo (" + utf8_to_wide(snapshot_id.substr(0, 8)) + L")")
+        : (L"Qué se restaura: " + utf8_to_wide(subpath));
+    CreateWindowW(L"STATIC", what.c_str(), WS_CHILD | WS_VISIBLE | SS_PATHELLIPSIS, 16, 16, 512, 20, dlg, nullptr, nullptr, nullptr);
+
+    CreateWindowW(L"STATIC", L"Carpeta destino:", WS_CHILD | WS_VISIBLE, 16, 46, 200, 18, dlg, nullptr, nullptr, nullptr);
+    st.edit_dest = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 16, 68, 404, 24, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Examinar...", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 428, 67, 100, 26, dlg, reinterpret_cast<HMENU>(501), nullptr, nullptr);
+
+    CreateWindowW(L"STATIC", L"Si ya existen archivos en la carpeta destino:", WS_CHILD | WS_VISIBLE, 16, 108, 420, 18, dlg, nullptr, nullptr, nullptr);
+    st.rb_never = CreateWindowW(
+        L"BUTTON", L"No sobrescribir archivos existentes (más seguro)",
+        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP,
+        24, 132, 490, 22, dlg, reinterpret_cast<HMENU>(511), nullptr, nullptr);
+    st.rb_changed = CreateWindowW(
+        L"BUTTON", L"Actualizar solo si cambió tamaño o fecha",
+        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_TABSTOP,
+        24, 158, 490, 22, dlg, reinterpret_cast<HMENU>(512), nullptr, nullptr);
+    st.rb_always = CreateWindowW(
+        L"BUTTON", L"Sobrescribir todo siempre",
+        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_TABSTOP,
+        24, 184, 490, 22, dlg, reinterpret_cast<HMENU>(513), nullptr, nullptr);
+    SendMessageW(st.rb_never, BM_SETCHECK, BST_CHECKED, 0);
+
+    CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 320, 218, 98, 28, dlg, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Restaurar", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, 428, 218, 100, 28, dlg, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
+
+    set_font_all(dlg, font);
+    center_window(dlg, owner);
+    SetFocus(st.edit_dest);
+    run_modal_loop(dlg, owner, st.running);
+
+    if (!st.accepted) return std::nullopt;
+    return st.result;
+}
+
 } // namespace aoni::gui

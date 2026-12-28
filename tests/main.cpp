@@ -178,6 +178,24 @@ static void test_service_security_acls_and_integrity() {
     uint64_t diff_100ns = (u_orig.QuadPart > u_rest.QuadPart) ? (u_orig.QuadPart - u_rest.QuadPart) : (u_rest.QuadPart - u_orig.QuadPart);
     REQUIRE(diff_100ns <= 20000000ULL); // within 2 seconds
 
+    // 4. Verify restore overwrite modes: Never preserves existing file, IfChanged restores changed file.
+    {
+        std::ofstream os(restored_ok, std::ios::binary | std::ios::trunc);
+        os << "local newer content";
+    }
+    (void)repo->restore(snaps[0].id, ok_snap_path, restore_dir, aoni::RestoreOverwrite::Never);
+    {
+        std::ifstream is(restored_ok, std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(is)), std::istreambuf_iterator<char>());
+        REQUIRE(content == "local newer content");
+    }
+    (void)repo->restore(snaps[0].id, ok_snap_path, restore_dir, aoni::RestoreOverwrite::IfChanged);
+    {
+        std::ifstream is(restored_ok, std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(is)), std::istreambuf_iterator<char>());
+        REQUIRE(content == "readable payload with timestamp");
+    }
+
     std::error_code ec;
     fs::remove_all(tmp, ec);
     std::cout << "  [OK] service_security_acls_and_integrity\n";

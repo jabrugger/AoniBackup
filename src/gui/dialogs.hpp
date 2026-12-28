@@ -73,6 +73,18 @@ void show_snapshot_diff_dialog(
     HFONT font_mono,
     const SnapshotDiffReport& report);
 
+struct RestoreDialogResult {
+    std::string destination;
+    RestoreOverwrite overwrite = RestoreOverwrite::Never;
+};
+
+/// Compact modal dialog to choose destination folder and overwrite policy before restoring.
+std::optional<RestoreDialogResult> show_restore_options_dialog(
+    HWND owner,
+    HFONT font,
+    const std::string& snapshot_id,
+    const std::string& subpath);
+
 /// Modal preview & selection dialog for importing backup tasks from supported formats.
 std::optional<std::vector<TaskConfig>> show_import_tasks_dialog(
     HWND owner,
