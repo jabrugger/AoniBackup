@@ -344,3 +344,61 @@ TEST_CASE("diff_aoniignore_and_presets") {
 
     fs::remove_all(tmp, ec);
 }
+
+TEST_CASE("restore brackets folder and file byte-for-byte and fail on missing subpath") {
+    fs::path tmp = make_temp_dir("restore_brackets");
+    fs::path src = tmp / L"src";
+    fs::path br_dir = src / L"Fotos [2024]";
+    fs::path repo_dir = tmp / L"repo";
+    fs::create_directories(br_dir);
+
+    const std::string expected = "contenido-exacto-con-corchetes-0123456789";
+    {
+        std::ofstream(br_dir / L"foto [1].txt", std::ios::binary) << expected;
+    }
+
+    std::string key = aoni::generate_recovery_key();
+    std::string repo_u8 = aoni::wide_to_utf8(repo_dir.wstring());
+    aoni::AoniRepo::init(repo_u8, key, 1);
+    auto repo = aoni::AoniRepo::open(repo_u8, key);
+
+    auto b = repo->backup({aoni::wide_to_utf8(src.wstring())}, {}, {}, "T1", "BracketTask");
+    auto snap = repo->load_snapshot(b.snapshot_id);
+    std::string dir_snap_path, file_snap_path;
+    for (const auto& e : snap.entries) {
+        if (e.is_dir && e.path.ends_with("Fotos [2024]")) dir_snap_path = e.path;
+        if (!e.is_dir && e.path.ends_with("foto [1].txt")) file_snap_path = e.path;
+    }
+    REQUIRE(!dir_snap_path.empty());
+    REQUIRE(!file_snap_path.empty());
+
+    // Restore folder with brackets
+    fs::path dst_dir = tmp / L"dst_dir";
+    auto r1 = repo->restore(b.snapshot_id, dir_snap_path, dst_dir, aoni::RestoreOverwrite::Always);
+    CHECK(r1.files_restored >= 1);
+    fs::path restored_from_dir = dst_dir / aoni::utf8_to_wide(file_snap_path);
+    CHECK(fs::is_regular_file(restored_from_dir));
+    if (fs::is_regular_file(restored_from_dir)) {
+        std::ifstream is(restored_from_dir, std::ios::binary);
+        std::string got((std::istreambuf_iterator<char>(is)), std::istreambuf_iterator<char>());
+        CHECK(got == expected);
+    }
+
+    // Restore single file with brackets
+    fs::path dst_file = tmp / L"dst_file";
+    auto r2 = repo->restore(b.snapshot_id, file_snap_path, dst_file, aoni::RestoreOverwrite::Always);
+    CHECK(r2.files_restored >= 1);
+    fs::path restored_single = dst_file / aoni::utf8_to_wide(file_snap_path);
+    CHECK(fs::is_regular_file(restored_single));
+    if (fs::is_regular_file(restored_single)) {
+        std::ifstream is(restored_single, std::ios::binary);
+        std::string got((std::istreambuf_iterator<char>(is)), std::istreambuf_iterator<char>());
+        CHECK(got == expected);
+    }
+
+    // Unmatched subpath must throw an error instead of silently restoring 0 files
+    CHECK_THROWS((void)repo->restore(b.snapshot_id, "no/existe/archivo.txt", tmp / L"dst_missing"));
+
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+}

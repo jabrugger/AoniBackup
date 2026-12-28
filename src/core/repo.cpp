@@ -429,6 +429,20 @@ std::string strip_leading_slash(std::string p) {
     return p;
 }
 
+// Escape glob metacharacters for restic `--include` on Windows using character classes
+// (backslash escaping is rejected on Windows in restic 0.20.0).
+std::string escape_restic_include_pattern(const std::string& restic_path) {
+    std::string out;
+    out.reserve(restic_path.size() + 8);
+    for (char c : restic_path) {
+        if (c == '[') out += "[[]";
+        else if (c == '*') out += "[*]";
+        else if (c == '?') out += "[?]";
+        else out.push_back(c);
+    }
+    return out;
+}
+
 std::string sanitize_tag_value(std::string v) {
     std::replace(v.begin(), v.end(), ',', ';');
     std::replace(v.begin(), v.end(), '\r', ' ');
@@ -1056,11 +1070,13 @@ RestoreReport AoniRepo::restore(
     };
     if (!subpath.empty()) {
         args.push_back("--include");
-        args.push_back(to_restic_path(subpath));
+        args.push_back(escape_restic_include_pattern(to_restic_path(subpath)));
     }
 
     RestoreReport rep;
     rep.destination = wide_to_utf8(destination.wstring());
+    uint64_t total_files = 0;
+    uint64_t files_skipped = 0;
 
     auto res = run_engine_lines(
         repo_path_, password_, args,
@@ -1068,6 +1084,8 @@ RestoreReport AoniRepo::restore(
             auto j = nlohmann::json::parse(line, nullptr, false);
             if (j.is_discarded() || !j.is_object()) return;
             if (j.value("message_type", "") == "summary") {
+                total_files = j.value("total_files", uint64_t{0});
+                files_skipped = j.value("files_skipped", uint64_t{0});
                 rep.files_restored = j.value("files_restored", uint64_t{0});
                 rep.bytes_restored = j.value("bytes_restored", uint64_t{0});
             }
@@ -1077,6 +1095,11 @@ RestoreReport AoniRepo::restore(
         throw std::runtime_error(
             "Error al restaurar snapshot: " +
             (res.stderr_data.empty() ? ("exit " + std::to_string(res.exit_code)) : res.stderr_data));
+    }
+
+    if (!subpath.empty() && total_files == 0 && rep.files_restored == 0 && files_skipped == 0) {
+        throw std::runtime_error(
+            "No se encontró la ruta solicitada en el snapshot (0 elementos restaurados): " + subpath);
     }
 
     rep.duration_ms = static_cast<uint64_t>(
