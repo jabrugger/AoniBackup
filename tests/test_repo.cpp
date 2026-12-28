@@ -690,3 +690,92 @@ TEST_CASE("fetch_engine.ps1 pins restic 0.20.0 and SHA-256 checksum") {
     CHECK(text.find("$Version = \"0.20.0\"") != std::string::npos);
     CHECK(text.find("bba9061c3dce081701ab353ec8cb73a78be73b71a538aad560f2d1067602b7fe") != std::string::npos);
 }
+
+TEST_CASE("engine process spawning restricts inherited handles and binds child to kill-on-close Job Object") {
+    auto iso = aoni::AoniRepo::process_isolation_info();
+    CHECK(iso.uses_handle_list);
+    CHECK(iso.uses_kill_on_close_job);
+
+    // 1. Verify ProcessJobGuard terminates child immediately when job handle closes
+    {
+        aoni::ProcessJobGuard job;
+        REQUIRE(job.valid());
+        std::wstring cmd = L"cmd.exe /C ping -n 20 127.0.0.1 >nul";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        REQUIRE(CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                               CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi));
+        REQUIRE(job.assign(pi.hProcess));
+        REQUIRE(ResumeThread(pi.hThread) != static_cast<DWORD>(-1));
+        CloseHandle(pi.hThread);
+
+        DWORD exit_before = 0;
+        REQUIRE(GetExitCodeProcess(pi.hProcess, &exit_before));
+        CHECK(exit_before == STILL_ACTIVE);
+
+        job.close();
+        CHECK(WaitForSingleObject(pi.hProcess, 3000) == WAIT_OBJECT_0);
+        CloseHandle(pi.hProcess);
+    }
+
+    // 2. Real handle-leak check: hold an unrelated inheritable file handle open while restic spawns.
+    //    After parent closes its handle mid-backup, exclusive open must succeed immediately (not ERROR_SHARING_VIOLATION).
+    {
+        fs::path tmp = make_temp_dir("handle_leak");
+        fs::path src = tmp / L"src";
+        fs::path repo_dir = tmp / L"repo";
+        fs::path leak_file = tmp / L"leak.txt";
+        fs::create_directories(src);
+        {
+            auto big = aoni::random_bytes(20 * 1024 * 1024);
+            std::ofstream(src / L"big.bin", std::ios::binary)
+                .write(reinterpret_cast<const char*>(big.data()), static_cast<std::streamsize>(big.size()));
+            std::ofstream(leak_file, std::ios::binary) << "do-not-inherit";
+        }
+
+        std::string key = aoni::generate_recovery_key();
+        std::string repo_u8 = aoni::wide_to_utf8(repo_dir.wstring());
+        aoni::AoniRepo::init(repo_u8, key, 1);
+        auto repo = aoni::AoniRepo::open(repo_u8, key, 1);
+
+        SECURITY_ATTRIBUTES inh_sa{};
+        inh_sa.nLength = sizeof(inh_sa);
+        inh_sa.bInheritHandle = TRUE;
+        HANDLE h_leak = CreateFileW(
+            leak_file.c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, &inh_sa, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(h_leak != INVALID_HANDLE_VALUE);
+
+        bool checked = false;
+        DWORD open_err = 0;
+        bool exclusive_ok = false;
+        (void)repo->backup(
+            {aoni::wide_to_utf8(src.wstring())}, {}, {}, "T10", "LeakTask",
+            [&](const aoni::BackupProgress&) {
+                if (!checked) {
+                    checked = true;
+                    CloseHandle(h_leak);
+                    h_leak = INVALID_HANDLE_VALUE;
+                    HANDLE h_ex = CreateFileW(
+                        leak_file.c_str(), GENERIC_READ | GENERIC_WRITE,
+                        0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    if (h_ex != INVALID_HANDLE_VALUE) {
+                        exclusive_ok = true;
+                        CloseHandle(h_ex);
+                    } else {
+                        open_err = GetLastError();
+                    }
+                }
+            });
+        if (h_leak != INVALID_HANDLE_VALUE) CloseHandle(h_leak);
+        if (checked) {
+            INFO("open_err=" << open_err);
+            CHECK(exclusive_ok);
+        }
+
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+    }
+}

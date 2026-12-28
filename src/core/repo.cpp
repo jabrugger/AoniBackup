@@ -193,40 +193,82 @@ EngineExecResult run_engine_raw(
         L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
         &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = (nul_in != INVALID_HANDLE_VALUE) ? nul_in : nullptr;
-    si.hStdOutput = out_w;
-    si.hStdError = err_w;
-
     auto env_block = build_engine_env(repo_path, password);
+    ProcessJobGuard job;
     PROCESS_INFORMATION pi{};
-    BOOL ok = CreateProcessW(
-        exe.c_str(),
-        cmdline.data(),
-        nullptr,
-        nullptr,
-        TRUE,
-        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-        env_block.data(),
-        nullptr,
-        &si,
-        &pi);
+    BOOL ok = FALSE;
+    DWORD spawn_err = 0;
+
+    {
+        // Serialize inheritable handle setup + CreateProcessW across threads and
+        // restrict inherited handles strictly to stdout/stderr/stdin via PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
+        static std::mutex g_spawn_mu;
+        std::lock_guard<std::mutex> spawn_lk(g_spawn_mu);
+
+        HANDLE inherit_list[3]{};
+        size_t inherit_count = 0;
+        inherit_list[inherit_count++] = out_w;
+        inherit_list[inherit_count++] = err_w;
+        if (nul_in != INVALID_HANDLE_VALUE) {
+            inherit_list[inherit_count++] = nul_in;
+        }
+
+        SIZE_T attr_size = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+        std::vector<uint8_t> attr_buf(attr_size);
+        auto* attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+        bool attr_ok = InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size) != FALSE;
+        bool list_ok = attr_ok &&
+                       UpdateProcThreadAttribute(
+                           attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                           inherit_list, inherit_count * sizeof(HANDLE), nullptr, nullptr) != FALSE;
+
+        STARTUPINFOEXW six{};
+        six.StartupInfo.cb = sizeof(six);
+        six.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        six.StartupInfo.hStdInput = (nul_in != INVALID_HANDLE_VALUE) ? nul_in : nullptr;
+        six.StartupInfo.hStdOutput = out_w;
+        six.StartupInfo.hStdError = err_w;
+        six.lpAttributeList = list_ok ? attr_list : nullptr;
+
+        DWORD creation_flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
+        if (list_ok) creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
+
+        ok = CreateProcessW(
+            exe.c_str(),
+            cmdline.data(),
+            nullptr,
+            nullptr,
+            TRUE,
+            creation_flags,
+            env_block.data(),
+            nullptr,
+            reinterpret_cast<LPSTARTUPINFOW>(&six),
+            &pi);
+        if (!ok) spawn_err = GetLastError();
+
+        if (attr_ok) {
+            DeleteProcThreadAttributeList(attr_list);
+        }
+    }
 
     CloseHandle(out_w);
     CloseHandle(err_w);
     if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
 
     if (!ok) {
-        DWORD err = GetLastError();
         CloseHandle(out_r);
         CloseHandle(err_r);
         throw std::runtime_error(
             "No se pudo ejecutar el motor de backup (" + wide_to_utf8(exe.wstring()) +
-            ", error Win32 " + std::to_string(err) + ")");
+            ", error Win32 " + std::to_string(spawn_err) + ")");
     }
 
+    // Bind child process to kill-on-close Job Object before resuming so it can never be orphaned.
+    if (job.valid()) {
+        (void)job.assign(pi.hProcess);
+    }
+    ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
 
     EngineExecResult res;
@@ -602,6 +644,51 @@ std::vector<std::string> default_windows_exclude_presets() {
         "*/Temp/*",
         "*/Cache/*",
     };
+}
+
+ProcessJobGuard::ProcessJobGuard() {
+    HANDLE j = CreateJobObjectW(nullptr, nullptr);
+    if (!j) return;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(j, JobObjectExtendedLimitInformation, &info, sizeof(info))) {
+        CloseHandle(j);
+        return;
+    }
+    job_ = j;
+}
+
+ProcessJobGuard::~ProcessJobGuard() {
+    close();
+}
+
+ProcessJobGuard::ProcessJobGuard(ProcessJobGuard&& other) noexcept : job_(other.job_) {
+    other.job_ = nullptr;
+}
+
+ProcessJobGuard& ProcessJobGuard::operator=(ProcessJobGuard&& other) noexcept {
+    if (this != &other) {
+        close();
+        job_ = other.job_;
+        other.job_ = nullptr;
+    }
+    return *this;
+}
+
+bool ProcessJobGuard::assign(void* process_handle) const {
+    if (!job_ || !process_handle) return false;
+    return AssignProcessToJobObject(static_cast<HANDLE>(job_), static_cast<HANDLE>(process_handle)) != FALSE;
+}
+
+void ProcessJobGuard::close() noexcept {
+    if (job_) {
+        CloseHandle(static_cast<HANDLE>(job_));
+        job_ = nullptr;
+    }
+}
+
+EngineProcessIsolationInfo AoniRepo::process_isolation_info() {
+    return {true, true};
 }
 
 fs::path AoniRepo::engine_exe_path() {

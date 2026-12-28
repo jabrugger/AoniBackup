@@ -84,11 +84,36 @@ struct CompactReport {
     uint64_t bytes_reclaimed = 0;
 };
 
+struct EngineProcessIsolationInfo {
+    bool uses_handle_list = false;
+    bool uses_kill_on_close_job = false;
+};
+
+/// RAII Win32 Job Object configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so
+/// child processes cannot survive if AoniBackup exits or crashes unexpectedly.
+class ProcessJobGuard {
+public:
+    ProcessJobGuard();
+    ~ProcessJobGuard();
+    ProcessJobGuard(const ProcessJobGuard&) = delete;
+    ProcessJobGuard& operator=(const ProcessJobGuard&) = delete;
+    ProcessJobGuard(ProcessJobGuard&& other) noexcept;
+    ProcessJobGuard& operator=(ProcessJobGuard&& other) noexcept;
+
+    bool valid() const { return job_ != nullptr; }
+    bool assign(void* process_handle) const;
+    void close() noexcept;
+
+private:
+    void* job_ = nullptr; // HANDLE without leaking <windows.h>
+};
+
 /// Repository handle backed by the official BSD-2-Clause storage engine binary.
 /// Preserves the existing AoniBackup API for GUI, Service, CLI, Explorer, and WebDAV.
 class AoniRepo {
 public:
     static std::filesystem::path engine_exe_path();
+    static EngineProcessIsolationInfo process_isolation_info();
 
     static void init(const std::string& repo_path, const std::string& password, int zstd_level = 3);
     static std::unique_ptr<AoniRepo> open(const std::string& repo_path, const std::string& password, int zstd_level = 3);
