@@ -2,6 +2,7 @@
 
 #include "core/crypto.hpp"
 #include "core/models.hpp"
+#include "core/preflight.hpp"
 #include "core/repo.hpp"
 #include "core/retention.hpp"
 #include "core/runner.hpp"
@@ -778,4 +779,206 @@ TEST_CASE("engine process spawning restricts inherited handles and binds child t
         std::error_code ec;
         fs::remove_all(tmp, ec);
     }
+}
+
+TEST_CASE("round-trip byte-for-byte unicode, brackets, long path >260, empty, and large file") {
+    fs::path tmp = make_temp_dir("rt_matrix");
+    fs::path src = tmp / L"src";
+    fs::path repo_dir = tmp / L"repo";
+    fs::path restore_dir = tmp / L"restored";
+    fs::create_directories(src);
+
+    auto write_file_raw = [](const fs::path& p, const std::vector<uint8_t>& data) {
+        fs::create_directories(p.parent_path());
+        std::ofstream os(p, std::ios::binary | std::ios::trunc);
+        REQUIRE(static_cast<bool>(os));
+        if (!data.empty()) {
+            os.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        }
+        os.flush();
+        REQUIRE(static_cast<bool>(os));
+    };
+
+    auto read_file_raw = [](const fs::path& p) -> std::vector<uint8_t> {
+        std::ifstream is(p, std::ios::binary);
+        REQUIRE(static_cast<bool>(is));
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(is)), std::istreambuf_iterator<char>());
+    };
+
+    // 1. Accented/Unicode filename
+    fs::path f_unicode = src / L"Canción_ñandú_árbol.txt";
+    std::string u_str = "Texto con tildes: áéíóú ñ Ñ ü ¡!";
+    std::vector<uint8_t> d_unicode(u_str.begin(), u_str.end());
+    write_file_raw(f_unicode, d_unicode);
+
+    // 2. Brackets path
+    fs::path f_brackets = src / L"Fotos [2024]" / L"verano [01].dat";
+    std::vector<uint8_t> d_brackets = {'B', 'R', 'K', 0, 1, 2, 3, 255};
+    write_file_raw(f_brackets, d_brackets);
+
+    // 3. Empty file (0 bytes)
+    fs::path f_empty = src / L"vacio.bin";
+    std::vector<uint8_t> d_empty;
+    write_file_raw(f_empty, d_empty);
+
+    // 4. Large file (12 MiB deterministic pattern)
+    fs::path f_large = src / L"grande_12m.bin";
+    std::vector<uint8_t> d_large(12 * 1024 * 1024);
+    for (size_t i = 0; i < d_large.size(); ++i) {
+        d_large[i] = static_cast<uint8_t>((i * 31u + 17u) ^ (i >> 8));
+    }
+    write_file_raw(f_large, d_large);
+
+    // 5. Long path > 260 characters using Windows extended-length prefix \\?\ 
+    std::wstring long_rel;
+    for (int i = 0; i < 6; ++i) {
+        long_rel += L"carpeta_larga_de_prueba_segmento_" + std::to_wstring(i) + L"\\";
+    }
+    long_rel += L"archivo_profundo_largo_final.txt";
+    fs::path f_long_ext(L"\\\\?\\" + (src / long_rel).wstring());
+    REQUIRE(f_long_ext.wstring().size() > 265);
+    std::string l_str = "Contenido en ruta mayor a 260 caracteres";
+    std::vector<uint8_t> d_long(l_str.begin(), l_str.end());
+    write_file_raw(f_long_ext, d_long);
+
+    std::string key = aoni::generate_recovery_key();
+    std::string repo_u8 = aoni::wide_to_utf8(repo_dir.wstring());
+    aoni::AoniRepo::init(repo_u8, key, 1);
+    auto repo = aoni::AoniRepo::open(repo_u8, key, 1);
+
+    auto b = repo->backup({aoni::wide_to_utf8(src.wstring())}, {}, {}, "T-RT", "RoundTrip");
+    auto snap = repo->load_snapshot(b.snapshot_id);
+
+    auto find_entry_path = [&](const std::string& suffix) -> std::string {
+        for (const auto& e : snap.entries) {
+            if (!e.is_dir && e.path.ends_with(suffix)) return e.path;
+        }
+        return {};
+    };
+
+    std::string p_uni = find_entry_path(aoni::wide_to_utf8(L"Canción_ñandú_árbol.txt"));
+    std::string p_brk = find_entry_path("verano [01].dat");
+    std::string p_emp = find_entry_path("vacio.bin");
+    std::string p_lrg = find_entry_path("grande_12m.bin");
+    std::string p_lng = find_entry_path("archivo_profundo_largo_final.txt");
+    REQUIRE(!p_uni.empty());
+    REQUIRE(!p_brk.empty());
+    REQUIRE(!p_emp.empty());
+    REQUIRE(!p_lrg.empty());
+    REQUIRE(!p_lng.empty());
+
+    auto rep = repo->restore(b.snapshot_id, "", restore_dir, aoni::RestoreOverwrite::Always);
+    REQUIRE(rep.files_restored >= 5);
+
+    auto ext_path = [](const fs::path& p) {
+        std::wstring w = p.wstring();
+        std::replace(w.begin(), w.end(), L'/', L'\\');
+        return fs::path(L"\\\\?\\" + w);
+    };
+    CHECK(read_file_raw(ext_path(restore_dir / aoni::utf8_to_wide(p_uni))) == d_unicode);
+    CHECK(read_file_raw(ext_path(restore_dir / aoni::utf8_to_wide(p_brk))) == d_brackets);
+    CHECK(read_file_raw(ext_path(restore_dir / aoni::utf8_to_wide(p_emp))) == d_empty);
+    CHECK(read_file_raw(ext_path(restore_dir / aoni::utf8_to_wide(p_lrg))) == d_large);
+    CHECK(read_file_raw(ext_path(restore_dir / aoni::utf8_to_wide(p_lng))) == d_long);
+
+    std::error_code ec;
+    fs::remove_all(ext_path(tmp), ec);
+}
+
+TEST_CASE("error matrix: full disk, wrong password, missing engine, missing destination") {
+    fs::path tmp = make_temp_dir("err_matrix");
+    fs::path src = tmp / L"src";
+    fs::path repo_dir = tmp / L"repo";
+    fs::create_directories(src);
+    {
+        std::ofstream(src / L"f.txt", std::ios::binary) << "data";
+    }
+
+    // 1. Simulated full disk (min_free_bytes > available space)
+    CHECK_THROWS((void)aoni::check_destination(
+        aoni::wide_to_utf8(repo_dir.wstring()),
+        UINT64_MAX / 2,
+        false));
+
+    // 2. Wrong password
+    std::string key = aoni::generate_recovery_key();
+    std::string repo_u8 = aoni::wide_to_utf8(repo_dir.wstring());
+    aoni::AoniRepo::init(repo_u8, key, 1);
+    CHECK_THROWS((void)aoni::AoniRepo::open(repo_u8, "AONI-WRONG-KEY-00000"));
+
+    // 3. Missing restic.exe via explicit AONI_ENGINE_PATH override
+    {
+        struct EnvGuard {
+            std::wstring prev;
+            bool had = false;
+            EnvGuard() {
+                DWORD n = GetEnvironmentVariableW(L"AONI_ENGINE_PATH", nullptr, 0);
+                if (n > 0) {
+                    prev.resize(n);
+                    DWORD got = GetEnvironmentVariableW(L"AONI_ENGINE_PATH", prev.data(), n);
+                    prev.resize(got);
+                    had = true;
+                }
+            }
+            ~EnvGuard() {
+                SetEnvironmentVariableW(L"AONI_ENGINE_PATH", had ? prev.c_str() : nullptr);
+            }
+        } guard;
+
+        fs::path bogus = tmp / L"does_not_exist_restic.exe";
+        REQUIRE(SetEnvironmentVariableW(L"AONI_ENGINE_PATH", bogus.c_str()));
+        CHECK_THROWS((void)aoni::AoniRepo::engine_exe_path());
+    }
+
+    // 4. Missing/removed destination fails cleanly without recreating repo
+    fs::path gone_dir = tmp / L"disappeared_dest";
+    CHECK_THROWS((void)aoni::check_destination(aoni::wide_to_utf8(gone_dir.wstring()), std::nullopt, true));
+    CHECK(!fs::exists(gone_dir));
+
+    // 5. Destination becomes unavailable mid-backup (local NTFS blocks deleting an open
+    //    pack file in data/, so replace snapshots/ with a regular file to fail the commit
+    //    phase deterministically when restic tries to finalize the snapshot).
+    {
+        fs::path big_src = tmp / L"big_src";
+        fs::create_directories(big_src);
+        fs::path big_file = big_src / L"payload.bin";
+        {
+            auto buf = aoni::random_bytes(32 * 1024 * 1024);
+            std::ofstream os(big_file, std::ios::binary | std::ios::trunc);
+            os.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        }
+
+        fs::path mid_repo = tmp / L"mid_repo";
+        std::string mid_u8 = aoni::wide_to_utf8(mid_repo.wstring());
+        aoni::AoniRepo::init(mid_u8, key, 1);
+        auto repo = aoni::AoniRepo::open(mid_u8, key, 1);
+
+        bool removed_mid = false;
+        std::error_code rm_ec;
+        bool threw = false;
+        std::string err_msg;
+        try {
+            (void)repo->backup(
+                {aoni::wide_to_utf8(big_src.wstring())}, {}, {}, "T-MID", "MidDisappear",
+                [&](const aoni::BackupProgress&) {
+                    if (!removed_mid) {
+                        removed_mid = true;
+                        fs::remove_all(mid_repo / L"snapshots", rm_ec);
+                        if (!rm_ec) {
+                            std::ofstream(mid_repo / L"snapshots", std::ios::binary) << "unavailable";
+                        }
+                    }
+                });
+        } catch (const std::exception& ex) {
+            threw = true;
+            err_msg = ex.what();
+        }
+        INFO("removed_mid=" << removed_mid << " rm_ec=" << rm_ec.message() << " err_msg=" << err_msg);
+        REQUIRE(removed_mid);
+        REQUIRE(!rm_ec);
+        CHECK(threw);
+    }
+
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
 }

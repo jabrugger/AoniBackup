@@ -5,6 +5,7 @@
 #include "core/retention.hpp"
 #include "core/scheduler.hpp"
 
+#include <algorithm>
 #include <ctime>
 #include <vector>
 
@@ -68,4 +69,41 @@ TEST_CASE("scheduler_catchup_run_if_missed") {
     sc.run_if_missed = false;
     REQUIRE(!aoni::schedule_is_due(sc, slot_10 - 86400, 0, slot_10 + 3 * 3600));
     REQUIRE(aoni::schedule_is_due(sc, slot_10 - 86400, 0, slot_10 + 120));
+}
+
+TEST_CASE("retention year boundary, parked snapshots, and partial exclusion") {
+    // 2026-03-15T12:00:00Z
+    int64_t now = 1773576000;
+    auto mk = [](const char* id, const char* tree, const char* ym, int64_t ts, bool partial, bool parked) {
+        return aoni::RetentionCandidate{id, tree, ts, ym, partial, parked};
+    };
+
+    std::vector<aoni::RetentionCandidate> snaps = {
+        mk("2025-10", "t1", "2025-10", now - 165 * 86400, false, false),
+        mk("2025-11", "t1", "2025-11", now - 135 * 86400, false, false), // duplicate content of 2025-10
+        mk("2025-12", "t2", "2025-12", now - 105 * 86400, false, false), // year boundary distinct
+        mk("2025-12-parked", "t0", "2025-12", now - 110 * 86400, false, true),
+        mk("2026-01-partial", "t3", "2026-01", now - 74 * 86400, true, false), // must not enter monthly chain
+        mk("2026-01", "t2", "2026-01", now - 73 * 86400, false, false), // duplicate content of 2025-12
+        mk("2026-02", "t4", "2026-02", now - 40 * 86400, false, false), // new year distinct
+        mk("2026-03-recent", "t4", "2026-03", now - 2 * 86400, false, false), // inside 35-day daily window
+    };
+
+    aoni::RetentionPolicy pol{35, 3, true};
+    auto plan = aoni::plan_retention(snaps, pol, now, true);
+
+    // Distinct monthly chain across year boundary: 2025-10 (t1), 2025-12 (t2), 2026-02 (t4)
+    REQUIRE(plan.monthly_distinct_ids.size() == 3);
+    CHECK(plan.monthly_distinct_ids[0] == "2025-10");
+    CHECK(plan.monthly_distinct_ids[1] == "2025-12");
+    CHECK(plan.monthly_distinct_ids[2] == "2026-02");
+
+    auto kept = [&](const std::string& id) {
+        return std::find(plan.keep_ids.begin(), plan.keep_ids.end(), id) != plan.keep_ids.end();
+    };
+    CHECK(kept("2025-12-parked"));
+    CHECK(kept("2026-03-recent"));
+    CHECK(!kept("2025-11"));
+    CHECK(!kept("2026-01-partial"));
+    CHECK(!kept("2026-01"));
 }

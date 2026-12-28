@@ -692,12 +692,14 @@ EngineProcessIsolationInfo AoniRepo::process_isolation_info() {
 }
 
 fs::path AoniRepo::engine_exe_path() {
-    // 1. Explicit env override
+    // 1. Explicit env override (authoritative when set — fails loudly if missing)
     std::wstring env_path = get_env_var(L"AONI_ENGINE_PATH");
     if (!env_path.empty()) {
         std::error_code ec;
         fs::path p(env_path);
         if (fs::is_regular_file(p, ec)) return p;
+        throw std::runtime_error(
+            "AONI_ENGINE_PATH apunta a un ejecutable inexistente: " + wide_to_utf8(env_path));
     }
 
     // 2. Relative to current executable directory
