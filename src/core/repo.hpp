@@ -154,6 +154,11 @@ public:
         const std::string& base_snapshot_id,
         const std::string& target_snapshot_id) const;
 
+    /// Returns true when two snapshots have identical file/directory content (ignoring metadata-only changes such as mtime).
+    bool snapshots_have_same_content(
+        const std::string& base_snapshot_id,
+        const std::string& target_snapshot_id) const;
+
     size_t delete_snapshots_and_prune(const std::vector<std::string>& snapshot_ids);
     /// Repack fragmented packs whose unused ratio exceeds `min_dead_ratio`.
     CompactReport compact(double min_dead_ratio = 0.35);

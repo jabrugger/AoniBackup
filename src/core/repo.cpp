@@ -1173,6 +1173,47 @@ SnapshotDiffReport AoniRepo::diff_snapshots(
     return rep;
 }
 
+bool AoniRepo::snapshots_have_same_content(
+    const std::string& base_snapshot_id,
+    const std::string& target_snapshot_id) const {
+    if (base_snapshot_id == target_snapshot_id) return true;
+    bool has_change_event = false;
+    bool saw_stats = false;
+    bool stats_clean = true;
+
+    auto res = run_engine_lines(
+        repo_path_, password_, {"diff", "--json", base_snapshot_id, target_snapshot_id},
+        [&](const std::string& line) {
+            auto j = nlohmann::json::parse(line, nullptr, false);
+            if (j.is_discarded() || !j.is_object()) return;
+            std::string mtype = j.value("message_type", "");
+            if (mtype == "change") {
+                has_change_event = true;
+            } else if (mtype == "statistics") {
+                saw_stats = true;
+                uint64_t changed_files = j.value("changed_files", uint64_t{0});
+                uint64_t added_files = 0, added_dirs = 0, removed_files = 0, removed_dirs = 0;
+                if (j.contains("added") && j["added"].is_object()) {
+                    added_files = j["added"].value("files", uint64_t{0});
+                    added_dirs = j["added"].value("dirs", uint64_t{0});
+                }
+                if (j.contains("removed") && j["removed"].is_object()) {
+                    removed_files = j["removed"].value("files", uint64_t{0});
+                    removed_dirs = j["removed"].value("dirs", uint64_t{0});
+                }
+                stats_clean = (changed_files == 0 && added_files == 0 && added_dirs == 0 &&
+                               removed_files == 0 && removed_dirs == 0);
+            }
+        });
+
+    if (res.exit_code != 0) {
+        // Fail safe: if diff fails, treat as distinct so retention never drops a needed snapshot.
+        return false;
+    }
+    if (has_change_event) return false;
+    return saw_stats ? stats_clean : true;
+}
+
 size_t AoniRepo::delete_snapshots_and_prune(const std::vector<std::string>& snapshot_ids) {
     if (snapshot_ids.empty()) return 0;
     if (append_only_) {

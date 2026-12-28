@@ -3,6 +3,7 @@
 #include "core/models.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -26,10 +27,14 @@ struct RetentionPlan {
     std::optional<std::string> skipped_reason;
 };
 
+using SnapshotsContentEqualFn =
+    std::function<bool(const RetentionCandidate& prev, const RetentionCandidate& curr)>;
+
 RetentionPlan plan_retention(
     const std::vector<RetentionCandidate>& candidates,
     const RetentionPolicy& policy,
     int64_t now_unix,
-    bool current_run_clean);
+    bool current_run_clean,
+    const SnapshotsContentEqualFn& content_equal = nullptr);
 
 } // namespace aoni

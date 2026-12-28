@@ -9,7 +9,8 @@ RetentionPlan plan_retention(
     const std::vector<RetentionCandidate>& candidates,
     const RetentionPolicy& policy,
     int64_t now_unix,
-    bool current_run_clean) {
+    bool current_run_clean,
+    const SnapshotsContentEqualFn& content_equal) {
     RetentionPlan plan;
     if (!current_run_clean) {
         for (const auto& c : candidates) plan.keep_ids.push_back(c.id);
@@ -53,7 +54,18 @@ RetentionPlan plan_retention(
 
         std::vector<const RetentionCandidate*> distinct_chain;
         for (const auto& [ym, snap] : latest_per_month) {
-            if (distinct_chain.empty() || distinct_chain.back()->tree_id != snap->tree_id) {
+            bool is_distinct = distinct_chain.empty();
+            if (!is_distinct) {
+                const auto* prev = distinct_chain.back();
+                if (prev->tree_id == snap->tree_id) {
+                    is_distinct = false;
+                } else if (content_equal) {
+                    is_distinct = !content_equal(*prev, *snap);
+                } else {
+                    is_distinct = true;
+                }
+            }
+            if (is_distinct) {
                 distinct_chain.push_back(snap);
             }
         }

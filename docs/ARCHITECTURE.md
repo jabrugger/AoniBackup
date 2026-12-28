@@ -98,7 +98,7 @@ Formato abierto, auditado, atómico y recuperable incluso fuera de AoniBackup:
    * Los archivos inaccesibles se contabilizan en `files_failed` y marcan la ejecución como **`partial`**.
 6. **Multidestino independiente:** verificación previa (preflight) y aislamiento de fallos por destino (un destino offline no impide completar los demás ni crea carpetas fantasma).
 7. **Hooks Pre/Post-Backup:** comandos/scripts externos con timeout; código `0` = OK, `2` = Parcial, cualquier otro = error configurable (`cancel_on_error` / `skip_on_error`).
-8. **Retención inteligente:** cobertura diaria mínima + *N* versiones mensuales distintas por `tree_id` real, sin duplicar meses sin cambios y **sin rotar nunca** ante ejecuciones `Partial` o `Failed`.
+8. **Retención inteligente:** cobertura diaria mínima + *N* versiones mensuales distintas por contenido real (compara `tree_id` y, cuando difiere, confirma vía `diff` sin metadatos para ignorar cambios que solo alteren fechas), sin rotar nunca ante ejecuciones `Partial` o `Failed`.
 
 ---
 

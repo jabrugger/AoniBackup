@@ -237,7 +237,11 @@ TaskRunRecord run_task(
                     rc.is_parked = std::find(s.tags.begin(), s.tags.end(), "parked") != s.tags.end();
                     cands.push_back(std::move(rc));
                 }
-                auto plan = plan_retention(cands, task.retention, now_unix_secs(), true);
+                auto plan = plan_retention(
+                    cands, task.retention, now_unix_secs(), true,
+                    [&repo](const RetentionCandidate& a, const RetentionCandidate& b) {
+                        return repo->snapshots_have_same_content(a.id, b.id);
+                    });
                 if (!plan.delete_ids.empty()) {
                     if (repo->is_append_only()) {
                         store.append_log(

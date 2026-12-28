@@ -3,6 +3,7 @@
 #include "core/crypto.hpp"
 #include "core/models.hpp"
 #include "core/repo.hpp"
+#include "core/retention.hpp"
 #include "core/runner.hpp"
 #include "core/service.hpp"
 #include "core/store.hpp"
@@ -496,6 +497,66 @@ TEST_CASE("partial backup updates snapshot_id and tree_id after tagging") {
     CHECK(run.destination_results[0].tree_id.has_value());
     CHECK((run.destination_results[0].tree_id.has_value() && !run.destination_results[0].tree_id->empty()));
     CHECK_NOTHROW((void)repo->load_snapshot(stored_sid));
+
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+}
+
+TEST_CASE("retention monthly distinct ignores mtime-only change") {
+    fs::path tmp = make_temp_dir("ret_mtime");
+    fs::path src = tmp / L"src";
+    fs::path repo_dir = tmp / L"repo";
+    fs::create_directories(src);
+    fs::path doc = src / L"doc.txt";
+    {
+        std::ofstream(doc, std::ios::binary) << "identical content bytes";
+    }
+
+    std::string key = aoni::generate_recovery_key();
+    std::string repo_u8 = aoni::wide_to_utf8(repo_dir.wstring());
+    aoni::AoniRepo::init(repo_u8, key, 1);
+    auto repo = aoni::AoniRepo::open(repo_u8, key, 1);
+
+    // Snapshot 1: initial content
+    auto b1 = repo->backup({aoni::wide_to_utf8(src.wstring())}, {}, {}, "T4", "RetTask");
+
+    // Snapshot 2: change ONLY mtime (identical content bytes)
+    {
+        SYSTEMTIME st{};
+        st.wYear = 2025; st.wMonth = 1; st.wDay = 10; st.wHour = 12;
+        FILETIME ft{};
+        REQUIRE(SystemTimeToFileTime(&st, &ft));
+        HANDLE h = CreateFileW(doc.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(h != INVALID_HANDLE_VALUE);
+        REQUIRE(SetFileTime(h, nullptr, nullptr, &ft));
+        CloseHandle(h);
+    }
+    auto b2 = repo->backup({aoni::wide_to_utf8(src.wstring())}, {}, {}, "T4", "RetTask");
+
+    // Snapshot 3: actual content change
+    {
+        std::ofstream(doc, std::ios::binary | std::ios::trunc) << "NEW different content bytes!";
+    }
+    auto b3 = repo->backup({aoni::wide_to_utf8(src.wstring())}, {}, {}, "T4", "RetTask");
+
+    // Confirm restic changes tree_id on mtime-only change
+    CHECK(b1.tree_id != b2.tree_id);
+
+    std::vector<aoni::RetentionCandidate> cands = {
+        {b1.snapshot_id, b1.tree_id, 1768000000, "2026-01", false, false},
+        {b2.snapshot_id, b2.tree_id, 1770700000, "2026-02", false, false},
+        {b3.snapshot_id, b3.tree_id, 1773100000, "2026-03", false, false},
+    };
+    aoni::RetentionPolicy pol{0, 2, true};
+    auto plan = aoni::plan_retention(
+        cands, pol, 1790000000, true,
+        [&repo](const aoni::RetentionCandidate& a, const aoni::RetentionCandidate& b) {
+            return repo->snapshots_have_same_content(a.id, b.id);
+        });
+    REQUIRE(plan.monthly_distinct_ids.size() == 2);
+    CHECK(plan.monthly_distinct_ids[0] == b1.snapshot_id);
+    CHECK(plan.monthly_distinct_ids[1] == b3.snapshot_id);
 
     std::error_code ec;
     fs::remove_all(tmp, ec);
