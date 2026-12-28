@@ -58,7 +58,6 @@ struct TaskConfig {
     bool enabled = true;
     std::vector<std::string> sources;
     std::vector<std::string> excludes;
-    bool follow_symlinks = false;
     bool use_vss = false;
     std::vector<std::string> repository_ids;
     ScheduleConfig schedule;

@@ -735,12 +735,10 @@ BackupReport AoniRepo::backup(
     const std::vector<std::string>& tags,
     const std::string& task_id,
     const std::string& task_name,
-    bool follow_symlinks,
     const ProgressCallback& on_progress,
     std::atomic<bool>* cancel_flag,
     const std::string& destination_name,
     bool use_vss) {
-    (void)follow_symlinks;
     if (sources.empty()) {
         throw std::runtime_error("No source paths provided for backup");
     }

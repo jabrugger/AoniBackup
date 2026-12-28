@@ -112,7 +112,6 @@ public:
         const std::vector<std::string>& tags,
         const std::string& task_id,
         const std::string& task_name,
-        bool follow_symlinks = false,
         const ProgressCallback& on_progress = nullptr,
         std::atomic<bool>* cancel_flag = nullptr,
         const std::string& destination_name = "",

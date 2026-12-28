@@ -56,3 +56,16 @@ TEST_CASE("store_crud_and_export") {
     REQUIRE(bundle.tasks.size() == 1);
     REQUIRE(bundle.sha256.size() == 64);
 }
+
+TEST_CASE("task JSON does not emit unused follow_symlinks and tolerates legacy JSON") {
+    aoni::TaskConfig t;
+    t.id = "t-sym";
+    t.name = "LegacySym";
+    t.sources = {R"(C:\data)"};
+    t.repository_ids = {"r1"};
+    auto j = aoni::to_json_task(t);
+    CHECK(!j.contains("follow_symlinks"));
+
+    j["follow_symlinks"] = true;
+    CHECK_NOTHROW((void)aoni::from_json_task(j));
+}

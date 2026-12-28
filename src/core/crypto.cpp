@@ -139,7 +139,6 @@ nlohmann::json to_json_task(const TaskConfig& t) {
         {"enabled", t.enabled},
         {"sources", t.sources},
         {"excludes", t.excludes},
-        {"follow_symlinks", t.follow_symlinks},
         {"use_vss", t.use_vss},
         {"repository_ids", t.repository_ids},
         {"schedule", to_json_schedule(t.schedule)},
@@ -162,7 +161,6 @@ TaskConfig from_json_task(const nlohmann::json& j) {
     t.enabled = j.value("enabled", true);
     if (j.contains("sources")) t.sources = j["sources"].get<std::vector<std::string>>();
     if (j.contains("excludes")) t.excludes = j["excludes"].get<std::vector<std::string>>();
-    t.follow_symlinks = j.value("follow_symlinks", false);
     t.use_vss = j.value("use_vss", false);
     if (j.contains("repository_ids")) t.repository_ids = j["repository_ids"].get<std::vector<std::string>>();
     if (j.contains("schedule")) t.schedule = from_json_schedule(j["schedule"]);

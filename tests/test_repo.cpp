@@ -431,7 +431,6 @@ TEST_CASE("cancelled backup unlocks stale lock before prune") {
     try {
         (void)repo->backup(
             {aoni::wide_to_utf8(src_big.wstring())}, {}, {}, "T2", "BigTask",
-            false,
             [&](const aoni::BackupProgress&) { cancel.store(true); },
             &cancel);
     } catch (const aoni::BackupCancelledError&) {

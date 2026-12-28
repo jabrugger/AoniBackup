@@ -187,7 +187,7 @@ TaskRunRecord run_task(
             check_destination(rcfg.path, rcfg.min_free_bytes, true);
             auto repo = open_repo_for_config(rcfg, creds);
             auto brep = repo->backup(
-                existing_sources, task.excludes, tags, task.id, task.name, task.follow_symlinks,
+                existing_sources, task.excludes, tags, task.id, task.name,
                 on_progress, cancel_flag, rcfg.name, use_vss_flag);
 
             bool dest_partial = is_partial;
