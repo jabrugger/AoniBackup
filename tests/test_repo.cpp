@@ -1,0 +1,346 @@
+#include "test_helpers.hpp"
+
+#include "core/crypto.hpp"
+#include "core/models.hpp"
+#include "core/repo.hpp"
+#include "core/runner.hpp"
+#include "core/service.hpp"
+#include "core/store.hpp"
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+TEST_CASE("service_security_acls_and_integrity") {
+    const std::wstring dir_sddl = aoni::Store::service_data_dir_sddl();
+    const std::wstring pipe_sddl = aoni::service_pipe_sddl();
+    for (const auto& s : {dir_sddl, pipe_sddl}) {
+        REQUIRE(s.find(L";;;SY)") != std::wstring::npos);
+        REQUIRE(s.find(L";;;BA)") != std::wstring::npos);
+        REQUIRE(s.find(L";;;AU)") == std::wstring::npos);
+        REQUIRE(s.find(L";;;WD)") == std::wstring::npos);
+        REQUIRE(s.find(L";;;BU)") == std::wstring::npos);
+        REQUIRE(s.find(L";;;IU)") == std::wstring::npos);
+    }
+
+    auto tmp = make_temp_dir("integrity_lock");
+    fs::path src = tmp / L"src";
+    fs::path repo_dir = tmp / L"repo";
+    fs::path restore_dir = tmp / L"restored";
+    fs::create_directories(src);
+
+    fs::path ok_file = src / L"ok.txt";
+    fs::path locked_full = src / L"locked_full.txt";
+    fs::path locked_range = src / L"locked_range.bin";
+    {
+        std::ofstream(ok_file, std::ios::binary) << "readable payload with timestamp";
+        std::ofstream(locked_full, std::ios::binary) << "exclusive lock target";
+        std::vector<char> big(3 * 1024 * 1024, 'R');
+        std::ofstream(locked_range, std::ios::binary).write(big.data(), static_cast<std::streamsize>(big.size()));
+    }
+
+    FILETIME orig_ft{};
+    {
+        SYSTEMTIME st{};
+        st.wYear = 2024; st.wMonth = 6; st.wDay = 15;
+        st.wHour = 12; st.wMinute = 0; st.wSecond = 0;
+        REQUIRE(SystemTimeToFileTime(&st, &orig_ft));
+        HANDLE h = CreateFileW(ok_file.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(h != INVALID_HANDLE_VALUE);
+        REQUIRE(SetFileTime(h, nullptr, nullptr, &orig_ft));
+        CloseHandle(h);
+    }
+
+    auto store = aoni::Store::open_in_memory();
+    aoni::MemoryCredentialStore creds;
+    auto [rcfg, _] = aoni::register_repository(store, creds, "IntRepo", aoni::wide_to_utf8(repo_dir.wstring()), 3);
+
+    aoni::TaskConfig task;
+    task.id = "task-lock-reg";
+    task.name = "LockRegression";
+    task.sources = {aoni::wide_to_utf8(src.wstring())};
+    task.repository_ids = {rcfg.id};
+    task.created_at = aoni::now_utc_iso();
+    task.updated_at = task.created_at;
+    store.upsert_task(task);
+
+    HANDLE h_full = CreateFileW(locked_full.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(h_full != INVALID_HANDLE_VALUE);
+
+    HANDLE h_rng = CreateFileW(locked_range.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(h_rng != INVALID_HANDLE_VALUE);
+    OVERLAPPED ov{};
+    ov.Offset = 1 * 1024 * 1024;
+    REQUIRE(LockFileEx(h_rng, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1 * 1024 * 1024, 0, &ov));
+
+    auto run_partial = aoni::run_task(store, creds, "LockRegression");
+
+    UnlockFileEx(h_rng, 0, 1 * 1024 * 1024, 0, &ov);
+    CloseHandle(h_rng);
+    CloseHandle(h_full);
+
+    REQUIRE(run_partial.status == aoni::RunStatus::Partial);
+    REQUIRE(run_partial.destination_results.size() == 1);
+    REQUIRE(run_partial.destination_results[0].snapshot_id.has_value());
+
+    auto repo = aoni::open_repo_for_config(rcfg, creds);
+    auto snaps = repo->list_snapshots(task.id);
+    REQUIRE(snaps.size() == 1);
+    REQUIRE(std::find(snaps[0].tags.begin(), snaps[0].tags.end(), "partial") != snaps[0].tags.end());
+
+    auto snap_full = repo->load_snapshot(snaps[0].id);
+    std::string ok_snap_path;
+    for (const auto& e : snap_full.entries) {
+        if (e.path.ends_with("ok.txt")) ok_snap_path = e.path;
+    }
+    REQUIRE(!ok_snap_path.empty());
+
+    auto rrep = repo->restore(snaps[0].id, ok_snap_path, restore_dir, aoni::RestoreOverwrite::Always);
+    REQUIRE(rrep.files_restored >= 1);
+    fs::path restored_ok = restore_dir / aoni::utf8_to_wide(ok_snap_path);
+    REQUIRE(fs::is_regular_file(restored_ok));
+    {
+        std::ifstream is(restored_ok, std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(is)), std::istreambuf_iterator<char>());
+        REQUIRE(content == "readable payload with timestamp");
+    }
+    FILETIME rest_ft{};
+    {
+        HANDLE h = CreateFileW(restored_ok.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(h != INVALID_HANDLE_VALUE);
+        REQUIRE(GetFileTime(h, nullptr, nullptr, &rest_ft));
+        CloseHandle(h);
+    }
+    ULARGE_INTEGER u_orig{}, u_rest{};
+    u_orig.LowPart = orig_ft.dwLowDateTime; u_orig.HighPart = orig_ft.dwHighDateTime;
+    u_rest.LowPart = rest_ft.dwLowDateTime; u_rest.HighPart = rest_ft.dwHighDateTime;
+    uint64_t diff_100ns = (u_orig.QuadPart > u_rest.QuadPart) ? (u_orig.QuadPart - u_rest.QuadPart) : (u_rest.QuadPart - u_orig.QuadPart);
+    REQUIRE(diff_100ns <= 20000000ULL);
+
+    {
+        std::ofstream os(restored_ok, std::ios::binary | std::ios::trunc);
+        os << "local newer content";
+    }
+    (void)repo->restore(snaps[0].id, ok_snap_path, restore_dir, aoni::RestoreOverwrite::Never);
+    {
+        std::ifstream is(restored_ok, std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(is)), std::istreambuf_iterator<char>());
+        REQUIRE(content == "local newer content");
+    }
+    (void)repo->restore(snaps[0].id, ok_snap_path, restore_dir, aoni::RestoreOverwrite::IfChanged);
+    {
+        std::ifstream is(restored_ok, std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(is)), std::istreambuf_iterator<char>());
+        REQUIRE(content == "readable payload with timestamp");
+    }
+
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+}
+
+TEST_CASE("multi_destination_e2e") {
+    auto tmp = make_temp_dir("e2e");
+    fs::path src = tmp / L"src";
+    fs::path repo_a_dir = tmp / L"repo-a";
+    fs::path repo_b_dir = tmp / L"repo-b";
+    fs::path restore_dir = tmp / L"restored";
+    fs::create_directories(src);
+
+    {
+        std::ofstream(src / L"hello.txt", std::ios::binary) << "Hello AoniBackup C++20!";
+        std::ofstream(src / L"skip.tmp", std::ios::binary) << "should be excluded";
+    }
+
+    auto store = aoni::Store::open_in_memory();
+    aoni::MemoryCredentialStore creds;
+
+    auto [repo_a, key_a] = aoni::register_repository(store, creds, "DestA", aoni::wide_to_utf8(repo_a_dir.wstring()), 3, 1024);
+    auto [repo_b, key_b] = aoni::register_repository(store, creds, "DestB", aoni::wide_to_utf8(repo_b_dir.wstring()), 3, 1024);
+    REQUIRE(key_a.rfind("AONI-", 0) == 0);
+    (void)key_b;
+
+    aoni::TaskConfig task;
+    task.id = "task-e2e";
+    task.name = "DemoE2E";
+    task.sources = {aoni::wide_to_utf8(src.wstring())};
+    task.excludes = {"*.tmp"};
+    task.repository_ids = {repo_a.id, repo_b.id};
+    task.created_at = aoni::now_utc_iso();
+    task.updated_at = task.created_at;
+    store.upsert_task(task);
+
+    auto run1 = aoni::run_task(store, creds, "DemoE2E");
+    REQUIRE(run1.status == aoni::RunStatus::Success);
+    REQUIRE(run1.destination_results.size() == 2);
+
+    auto opened_a = aoni::open_repo_for_config(repo_a, creds);
+    std::string sid = *run1.destination_results[0].snapshot_id;
+    auto full = opened_a->load_snapshot(sid);
+    std::string hello_path;
+    bool found_tmp = false;
+    for (const auto& e : full.entries) {
+        if (e.path.ends_with("hello.txt")) hello_path = e.path;
+        if (e.path.ends_with("skip.tmp")) found_tmp = true;
+    }
+    REQUIRE(!hello_path.empty());
+    REQUIRE(!found_tmp);
+
+    auto [bytes, total, ms] = opened_a->read_file_bytes(sid, hello_path, 0, 1024);
+    (void)ms;
+    REQUIRE(total == 23);
+    REQUIRE(std::string(bytes.begin(), bytes.end()) == "Hello AoniBackup C++20!");
+
+    auto [eph, esize, ems] = opened_a->extract_file_ephemeral(sid, hello_path);
+    (void)ems;
+    REQUIRE(esize == 23);
+    SetFileAttributesW(eph.c_str(), FILE_ATTRIBUTE_NORMAL);
+    std::error_code ec;
+    fs::remove(eph, ec);
+
+    auto rrep = opened_a->restore(sid, hello_path, restore_dir);
+    REQUIRE(rrep.files_restored >= 1);
+
+    auto chk = opened_a->check(true);
+    REQUIRE(chk.ok);
+    REQUIRE(chk.chunks_checked >= 1);
+
+    fs::remove_all(repo_b_dir, ec);
+    auto run2 = aoni::run_task(store, creds, "DemoE2E");
+    REQUIRE(run2.status == aoni::RunStatus::Partial);
+    REQUIRE(run2.destination_results[0].status == aoni::RunStatus::Success);
+    REQUIRE(run2.destination_results[1].status == aoni::RunStatus::Failed);
+    REQUIRE(!fs::exists(repo_b_dir));
+
+    fs::remove_all(tmp, ec);
+}
+
+TEST_CASE("repo_locks_compact_and_sample_check") {
+    fs::path tmp = make_temp_dir("repo_health");
+    fs::path src = tmp / "src";
+    fs::path repo_dir = tmp / "repo";
+    fs::create_directories(src);
+
+    std::string key = aoni::generate_recovery_key();
+    std::string repo_u8 = aoni::wide_to_utf8(repo_dir.wstring());
+    aoni::AoniRepo::init(repo_u8, key, 1);
+    auto repo = aoni::AoniRepo::open(repo_u8, key, 1);
+
+    REQUIRE(repo->list_active_locks().empty());
+    repo->unlock_stale_locks();
+
+    auto bytes_a = aoni::random_bytes(120 * 1024);
+    auto bytes_b = aoni::random_bytes(120 * 1024);
+    {
+        std::ofstream(src / "a.bin", std::ios::binary).write(reinterpret_cast<const char*>(bytes_a.data()), static_cast<std::streamsize>(bytes_a.size()));
+        std::ofstream(src / "b.bin", std::ios::binary).write(reinterpret_cast<const char*>(bytes_b.data()), static_cast<std::streamsize>(bytes_b.size()));
+    }
+
+    auto b1 = repo->backup({aoni::wide_to_utf8(src.wstring())}, {}, {}, "T", "HealthTask");
+    std::error_code ec;
+    fs::remove(src / "a.bin", ec);
+    auto b2 = repo->backup({aoni::wide_to_utf8(src.wstring())}, {}, {}, "T", "HealthTask");
+
+    REQUIRE(repo->delete_snapshots_and_prune({b1.snapshot_id}) == 1);
+    (void)repo->compact(0.05);
+
+    auto snap2 = repo->load_snapshot(b2.snapshot_id);
+    std::string b_path;
+    for (const auto& e : snap2.entries) {
+        if (e.path.ends_with("b.bin")) b_path = e.path;
+    }
+    REQUIRE(!b_path.empty());
+    auto [got_b, total_b, ms_b] = repo->read_file_bytes(b2.snapshot_id, b_path, 0, bytes_b.size() + 10);
+    (void)ms_b;
+    REQUIRE(total_b == bytes_b.size());
+    REQUIRE(got_b == bytes_b);
+
+    REQUIRE(repo->check(true, 25).ok);
+    REQUIRE(repo->check(true, 100).ok);
+
+    repo->set_append_only(true);
+    auto repo_ao = aoni::AoniRepo::open(repo_u8, key, 1);
+    REQUIRE(repo_ao->is_append_only());
+    CHECK_THROWS((void)repo_ao->delete_snapshots_and_prune({b2.snapshot_id}));
+    CHECK_THROWS((void)repo_ao->compact(0.01));
+
+    fs::path any_pack;
+    for (const auto& e : fs::recursive_directory_iterator(repo_dir / L"data")) {
+        if (e.is_regular_file()) {
+            any_pack = e.path();
+            break;
+        }
+    }
+    REQUIRE(!any_pack.empty());
+    {
+        std::fstream fs_corrupt(any_pack, std::ios::binary | std::ios::in | std::ios::out);
+        fs_corrupt.seekp(20, std::ios::beg);
+        char c = 0;
+        fs_corrupt.read(&c, 1);
+        c ^= 0x5A;
+        fs_corrupt.seekp(20, std::ios::beg);
+        fs_corrupt.write(&c, 1);
+    }
+    REQUIRE(!repo_ao->check(true, 100).ok);
+
+    fs::remove_all(tmp, ec);
+}
+
+TEST_CASE("diff_aoniignore_and_presets") {
+    auto presets = aoni::default_windows_exclude_presets();
+    REQUIRE(presets.size() >= 5);
+
+    fs::path tmp = make_temp_dir("diff_ignore");
+    fs::path src = tmp / "src";
+    fs::path sub = src / "sub";
+    fs::path repo_dir = tmp / "repo";
+    fs::create_directories(sub);
+
+    {
+        std::ofstream(src / ".aoniignore", std::ios::binary) << "# Ignore logs\n*.log\n";
+        std::ofstream(src / "keep.txt", std::ios::binary) << "v1-content";
+        std::ofstream(src / "remove_me.txt", std::ios::binary) << "to-be-removed";
+        std::ofstream(src / "skip.log", std::ios::binary) << "ignored-log";
+        std::ofstream(sub / ".aoniignore", std::ios::binary) << "*.bak\n";
+        std::ofstream(sub / "data.txt", std::ios::binary) << "sub-data";
+        std::ofstream(sub / "old.bak", std::ios::binary) << "ignored-bak";
+    }
+
+    std::string key = aoni::generate_recovery_key();
+    std::string repo_u8 = aoni::wide_to_utf8(repo_dir.wstring());
+    aoni::AoniRepo::init(repo_u8, key, 1);
+    auto repo = aoni::AoniRepo::open(repo_u8, key);
+
+    auto b1 = repo->backup({aoni::wide_to_utf8(src.wstring())}, {}, {}, "T", "DiffTask");
+    auto s1 = repo->load_snapshot(b1.snapshot_id);
+    bool saw_keep = false, saw_log = false, saw_bak = false;
+    for (const auto& e : s1.entries) {
+        if (e.path.ends_with("keep.txt")) saw_keep = true;
+        if (e.path.ends_with("skip.log")) saw_log = true;
+        if (e.path.ends_with("old.bak")) saw_bak = true;
+    }
+    REQUIRE(saw_keep);
+    REQUIRE(!saw_log);
+    REQUIRE(!saw_bak);
+
+    std::error_code ec;
+    fs::remove(src / "remove_me.txt", ec);
+    {
+        std::ofstream(src / "keep.txt", std::ios::binary | std::ios::trunc) << "v2-modified-content!";
+        std::ofstream(src / "added.txt", std::ios::binary) << "brand-new";
+    }
+    auto b2 = repo->backup({aoni::wide_to_utf8(src.wstring())}, {}, {}, "T", "DiffTask");
+
+    auto diff = repo->diff_snapshots(b1.snapshot_id, b2.snapshot_id);
+    REQUIRE(diff.added == 1);
+    REQUIRE(diff.modified == 1);
+    REQUIRE(diff.removed == 1);
+    REQUIRE(diff.entries.size() == 3);
+
+    fs::remove_all(tmp, ec);
+}

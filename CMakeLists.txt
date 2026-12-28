@@ -28,7 +28,18 @@ FetchContent_Declare(
 )
 set(JSON_BuildTests OFF CACHE INTERNAL "")
 
-FetchContent_MakeAvailable(sqlite3_amalg nlohmann_json)
+# 3. doctest (MIT) — lightweight single-header C++ test framework
+FetchContent_Declare(
+    doctest
+    GIT_REPOSITORY https://github.com/doctest/doctest.git
+    GIT_TAG v2.4.11
+    GIT_SHALLOW TRUE
+)
+set(DOCTEST_WITH_TESTS OFF CACHE BOOL "" FORCE)
+set(DOCTEST_WITH_MAIN_IN_STATIC_LIB OFF CACHE BOOL "" FORCE)
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+
+FetchContent_MakeAvailable(sqlite3_amalg nlohmann_json doctest)
 
 # Build sqlite3 as a compact static C library with WAL + threadsafe enabled
 add_library(sqlite3_static STATIC "${sqlite3_amalg_SOURCE_DIR}/sqlite3.c")
@@ -94,8 +105,18 @@ target_link_libraries(AoniBackup PRIVATE
 )
 
 # ---- Unit & Integration Tests (aoni_tests.exe) ----
-add_executable(aoni_tests tests/main.cpp)
-target_link_libraries(aoni_tests PRIVATE aoni_core)
+add_executable(aoni_tests
+    tests/test_main.cpp
+    tests/test_crypto_store.cpp
+    tests/test_repo.cpp
+    tests/test_retention_scheduler.cpp
+    tests/test_service_ipc.cpp
+    tests/test_importers_notify.cpp
+    tests/test_webdav_vss.cpp
+)
+target_include_directories(aoni_tests PRIVATE tests)
+target_compile_definitions(aoni_tests PRIVATE AONI_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(aoni_tests PRIVATE aoni_core doctest::doctest)
 
 # ---- Copy bundled BSD-2-Clause storage engine binary into build dir ----
 set(AONI_VENDOR_ENGINE "${CMAKE_SOURCE_DIR}/vendor/bin/restic.exe")
