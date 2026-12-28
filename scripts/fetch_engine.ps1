@@ -1,6 +1,10 @@
 param(
-    [string]$Version = ""
+    [string]$Version = "0.20.0"
 )
+
+$PinnedHashes = @{
+    "0.20.0" = "bba9061c3dce081701ab353ec8cb73a78be73b71a538aad560f2d1067602b7fe"
+}
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
@@ -10,7 +14,7 @@ $BuildDir = Join-Path $RepoRoot "build"
 New-Item -ItemType Directory -Path $VendorBin -Force | Out-Null
 
 $Headers = @{ "User-Agent" = "AoniBackup-Build" }
-if ([string]::IsNullOrWhiteSpace($Version)) {
+if ([string]::IsNullOrWhiteSpace($Version) -or $Version -eq "latest") {
     $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/restic/restic/releases/latest" -Headers $Headers
 } else {
     $Tag = if ($Version.StartsWith("v")) { $Version } else { "v$Version" }
@@ -43,6 +47,9 @@ try {
 
     if ($ActualHash -ne $ExpectedHash) {
         throw "SHA-256 mismatch for $ZipName! expected=$ExpectedHash actual=$ActualHash"
+    }
+    if ($PinnedHashes.ContainsKey($VerNum) -and $ActualHash -ne $PinnedHashes[$VerNum].ToLowerInvariant()) {
+        throw "Pinned SHA-256 mismatch for $ZipName ($VerNum)! pinned=$($PinnedHashes[$VerNum]) actual=$ActualHash"
     }
     Write-Host "SHA-256 verified: $ActualHash"
 

@@ -681,3 +681,12 @@ TEST_CASE("partial backup captures failed file names from stderr JSON") {
     std::error_code ec;
     fs::remove_all(tmp, ec);
 }
+
+TEST_CASE("fetch_engine.ps1 pins restic 0.20.0 and SHA-256 checksum") {
+    fs::path script_path = fs::path(AONI_SOURCE_DIR) / "scripts" / "fetch_engine.ps1";
+    REQUIRE(fs::is_regular_file(script_path));
+    std::ifstream is(script_path, std::ios::binary);
+    std::string text((std::istreambuf_iterator<char>(is)), std::istreambuf_iterator<char>());
+    CHECK(text.find("$Version = \"0.20.0\"") != std::string::npos);
+    CHECK(text.find("bba9061c3dce081701ab353ec8cb73a78be73b71a538aad560f2d1067602b7fe") != std::string::npos);
+}
