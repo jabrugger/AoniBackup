@@ -111,3 +111,7 @@ TEST_CASE("service_vault_and_ipc") {
     std::error_code ec;
     fs::remove_all(tmp, ec);
 }
+
+TEST_CASE("service named pipe rejects remote clients") {
+    CHECK((aoni::service_pipe_mode() & PIPE_REJECT_REMOTE_CLIENTS) != 0);
+}

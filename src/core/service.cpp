@@ -94,6 +94,10 @@ const wchar_t* service_pipe_sddl() {
     return L"D:(A;;GA;;;SY)(A;;GA;;;BA)";
 }
 
+uint32_t service_pipe_mode() {
+    return PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+}
+
 // ---- SCM queries & lifecycle ----
 
 ServiceState query_service_state() {
@@ -466,7 +470,7 @@ void ServiceEngine::pipe_loop() {
         HANDLE pipe = CreateNamedPipeW(
             pipe_name_.c_str(),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            service_pipe_mode(),
             PIPE_UNLIMITED_INSTANCES,
             16384,
             16384,
