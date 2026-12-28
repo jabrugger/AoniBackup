@@ -851,12 +851,24 @@ BackupReport AoniRepo::backup(
     if (is_partial_backup) {
         report.files_failed = std::max<uint64_t>(1, error_events);
         // CRITICAL: Always tag partial snapshots on disk so retention never treats them as clean!
+        // `restic tag` replaces the snapshot and produces a NEW snapshot ID; capture it before reading tree_id.
         auto tag_res = run_engine_raw(
             repo_path_, password_,
-            {"tag", "--add", "partial", report.snapshot_id});
+            {"tag", "--add", "partial", "--json", report.snapshot_id});
         if (tag_res.exit_code != 0) {
             throw std::runtime_error(
                 "No se pudo etiquetar snapshot parcial " + report.snapshot_id + ": " + tag_res.stderr_data);
+        }
+        std::istringstream tiss(tag_res.stdout_data);
+        std::string tline;
+        while (std::getline(tiss, tline)) {
+            auto tj = nlohmann::json::parse(tline, nullptr, false);
+            if (!tj.is_discarded() && tj.is_object() && tj.value("message_type", "") == "changed") {
+                std::string new_id = tj.value("new_snapshot_id", "");
+                if (!new_id.empty()) {
+                    report.snapshot_id = std::move(new_id);
+                }
+            }
         }
     }
 

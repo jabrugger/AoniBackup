@@ -444,3 +444,59 @@ TEST_CASE("cancelled backup unlocks stale lock before prune") {
     std::error_code ec;
     fs::remove_all(tmp, ec);
 }
+
+TEST_CASE("partial backup updates snapshot_id and tree_id after tagging") {
+    auto tmp = make_temp_dir("partial_sid");
+    fs::path src = tmp / L"src";
+    fs::path repo_dir = tmp / L"repo";
+    fs::create_directories(src);
+
+    fs::path ok_file = src / L"ok.txt";
+    fs::path locked_range = src / L"locked_range.bin";
+    {
+        std::ofstream(ok_file, std::ios::binary) << "readable";
+        std::vector<char> big(3 * 1024 * 1024, 'L');
+        std::ofstream(locked_range, std::ios::binary).write(big.data(), static_cast<std::streamsize>(big.size()));
+    }
+
+    auto store = aoni::Store::open_in_memory();
+    aoni::MemoryCredentialStore creds;
+    auto [rcfg, _] = aoni::register_repository(store, creds, "PartialRepo", aoni::wide_to_utf8(repo_dir.wstring()), 3);
+
+    aoni::TaskConfig task;
+    task.id = "task-partial-sid";
+    task.name = "PartialSidTask";
+    task.sources = {aoni::wide_to_utf8(src.wstring())};
+    task.repository_ids = {rcfg.id};
+    task.created_at = aoni::now_utc_iso();
+    task.updated_at = task.created_at;
+    store.upsert_task(task);
+
+    HANDLE h_rng = CreateFileW(locked_range.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(h_rng != INVALID_HANDLE_VALUE);
+    OVERLAPPED ov{};
+    ov.Offset = 1 * 1024 * 1024;
+    REQUIRE(LockFileEx(h_rng, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1 * 1024 * 1024, 0, &ov));
+
+    auto run = aoni::run_task(store, creds, "PartialSidTask");
+
+    UnlockFileEx(h_rng, 0, 1 * 1024 * 1024, 0, &ov);
+    CloseHandle(h_rng);
+
+    REQUIRE(run.status == aoni::RunStatus::Partial);
+    REQUIRE(run.destination_results.size() == 1);
+    REQUIRE(run.destination_results[0].snapshot_id.has_value());
+
+    auto repo = aoni::open_repo_for_config(rcfg, creds);
+    auto snaps = repo->list_snapshots(task.id);
+    REQUIRE(snaps.size() == 1);
+
+    const std::string stored_sid = *run.destination_results[0].snapshot_id;
+    CHECK(stored_sid == snaps[0].id);
+    CHECK(run.destination_results[0].tree_id.has_value());
+    CHECK((run.destination_results[0].tree_id.has_value() && !run.destination_results[0].tree_id->empty()));
+    CHECK_NOTHROW((void)repo->load_snapshot(stored_sid));
+
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+}
