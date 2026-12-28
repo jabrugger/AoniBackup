@@ -1,4 +1,5 @@
 #include "core/crypto.hpp"
+#include "core/dashboard.hpp"
 #include "core/importers.hpp"
 #include "core/models.hpp"
 #include "core/notify.hpp"
@@ -49,12 +50,7 @@ enum class ViewMode {
     Destinations = 2,
 };
 
-enum class TaskFilter {
-    All = 0,
-    Issues = 1,
-    Stale48h = 2,
-    Scheduled = 3,
-};
+using TaskFilter = aoni::TaskFilter;
 
 enum ControlIds : int {
     // Top dark header bar
@@ -295,6 +291,7 @@ struct MainApp {
     std::vector<aoni::RepositoryConfig> repos;
     std::vector<aoni::TaskConfig> tasks;
     std::vector<aoni::TaskRunRecord> runs;
+    std::vector<aoni::TaskRowModel> all_row_models;
     std::vector<TaskRowView> all_row_views;
     std::vector<size_t> visible_row_indices;
     aoni::gui::DashboardMetrics dash_metrics;
@@ -388,134 +385,48 @@ struct MainApp {
     }
 
     void recompute_dashboard_metrics() {
-        dash_metrics = aoni::gui::DashboardMetrics{};
+        aoni::DashboardState state;
+        {
+            std::lock_guard<std::mutex> lk(active_mu);
+            state = aoni::compute_dashboard_state(tasks, runs, active_task_ids, aoni::now_unix_secs(), 14);
+        }
+
+        dash_metrics = state.metrics;
+        all_row_models = std::move(state.rows);
         all_row_views.clear();
-        all_row_views.reserve(tasks.size());
+        all_row_views.reserve(all_row_models.size());
 
-        const int64_t now = aoni::now_unix_secs();
-        constexpr int64_t k24h = 24 * 3600;
-        constexpr int64_t k48h = 48 * 3600;
-        constexpr size_t kSlots = 14;
-
-        std::lock_guard<std::mutex> lk(active_mu);
-        for (size_t i = 0; i < tasks.size(); ++i) {
-            const auto& t = tasks[i];
-            ++dash_metrics.total_tasks;
-            if (t.enabled) ++dash_metrics.enabled_tasks;
-            else ++dash_metrics.paused_tasks;
-
+        for (const auto& rm : all_row_models) {
             TaskRowView rv;
-            rv.task_index = i;
-            rv.task_id = t.id;
-            rv.name = t.name;
+            rv.task_index = rm.task_index;
+            rv.task_id = rm.task_id;
+            rv.name = rm.name;
+            rv.sources_summary = rm.sources_summary;
+            rv.size_label = rm.has_sizes ? fmt_bytes(rm.selected_bytes) : "—";
+            rv.history_slots = rm.history_slots;
+            rv.errors_count = rm.errors_count;
+            rv.last_ok_unix = rm.last_ok_unix;
+            rv.last_ok_label = (rm.last_ok_unix > 0) ? aoni::format_unix_local(rm.last_ok_unix) : "—";
+            rv.has_issue = rm.has_issue;
+            rv.is_stale_48h = rm.is_stale_48h;
 
-            if (t.sources.empty()) {
-                rv.sources_summary = "(sin orígenes)";
-            } else if (t.sources.size() == 1) {
-                rv.sources_summary = t.sources[0];
-            } else {
-                rv.sources_summary = t.sources[0] + " (+" + std::to_string(t.sources.size() - 1) + ")";
-            }
-
-            // Collect recent runs for this task (runs are ordered newest first)
-            std::vector<const aoni::TaskRunRecord*> truns;
-            for (const auto& r : runs) {
-                if (r.task_id == t.id) truns.push_back(&r);
-            }
-
-            bool is_running = (active_task_ids.count(t.id) > 0);
-            uint64_t latest_sel_bytes = 0;
-            uint64_t latest_stored_bytes = 0;
-            bool got_sizes = false;
-            int64_t last_ok_u = 0;
-            int err_cnt = 0;
-
-            for (const auto* r : truns) {
-                if (r->status == aoni::RunStatus::Failed) ++err_cnt;
-                if ((r->status == aoni::RunStatus::Success || r->status == aoni::RunStatus::Partial) && last_ok_u == 0) {
-                    last_ok_u = r->started_unix;
-                }
-                if (!got_sizes && !r->destination_results.empty()) {
-                    for (const auto& d : r->destination_results) {
-                        latest_sel_bytes = std::max(latest_sel_bytes, d.total_bytes);
-                        latest_stored_bytes += d.data_added_packed_bytes;
-                    }
-                    got_sizes = true;
-                }
-            }
-
-            rv.errors_count = err_cnt;
-            rv.last_ok_unix = last_ok_u;
-            rv.last_ok_label = (last_ok_u > 0) ? aoni::format_unix_local(last_ok_u) : "—";
-            rv.size_label = got_sizes ? fmt_bytes(latest_sel_bytes) : "—";
-            dash_metrics.selected_bytes += latest_sel_bytes;
-            dash_metrics.stored_bytes += latest_stored_bytes;
-
-            // Build 14-slot sparkline (oldest -> newest)
-            rv.history_slots.assign(kSlots, aoni::gui::RunSlotState::Empty);
-            size_t count_take = std::min(kSlots, truns.size());
-            size_t start_slot = kSlots - count_take;
-            for (size_t k = 0; k < count_take; ++k) {
-                const auto* r = truns[count_take - 1 - k];
-                auto s = aoni::gui::RunSlotState::Empty;
-                switch (r->status) {
-                    case aoni::RunStatus::Success: s = aoni::gui::RunSlotState::Success; break;
-                    case aoni::RunStatus::Partial: s = aoni::gui::RunSlotState::Partial; break;
-                    case aoni::RunStatus::Failed: s = aoni::gui::RunSlotState::Failed; break;
-                    case aoni::RunStatus::Running: s = aoni::gui::RunSlotState::Running; break;
-                    default: s = aoni::gui::RunSlotState::Empty; break;
-                }
-                rv.history_slots[start_slot + k] = s;
-            }
-            if (is_running) {
-                rv.history_slots.back() = aoni::gui::RunSlotState::Running;
-            }
-
-            // Card 2 status & row left-edge strip color
-            if (is_running) {
+            if (rm.is_running) {
                 rv.status_label = "Respaldando...";
                 rv.strip_color = pal.chart_yellow;
-                ++dash_metrics.count_running;
-            } else if (!truns.empty()) {
-                auto st = truns.front()->status;
-                rv.status_label = aoni::run_status_str(st);
-                if (st == aoni::RunStatus::Success) {
+            } else if (rm.has_runs) {
+                rv.status_label = aoni::run_status_str(rm.latest_status);
+                if (rm.latest_status == aoni::RunStatus::Success) {
                     rv.strip_color = pal.chart_green;
-                    ++dash_metrics.count_ok;
-                } else if (st == aoni::RunStatus::Partial) {
+                } else if (rm.latest_status == aoni::RunStatus::Partial) {
                     rv.strip_color = pal.chart_amber;
-                    rv.has_issue = true;
-                    ++dash_metrics.count_partial;
-                } else if (st == aoni::RunStatus::Failed) {
+                } else if (rm.latest_status == aoni::RunStatus::Failed) {
                     rv.strip_color = pal.chart_red;
-                    rv.has_issue = true;
-                    ++dash_metrics.count_failed;
                 } else {
                     rv.strip_color = pal.chart_gray;
-                    ++dash_metrics.count_none;
                 }
             } else {
-                rv.status_label = t.enabled ? "Sin ejecutar" : "Pausada";
+                rv.status_label = rm.enabled ? "Sin ejecutar" : "Pausada";
                 rv.strip_color = pal.chart_gray;
-                ++dash_metrics.count_none;
-            }
-
-            // Card 3 backup freshness
-            if (last_ok_u <= 0) {
-                rv.is_stale_48h = true;
-                ++dash_metrics.fresh_none;
-            } else {
-                int64_t age = now - last_ok_u;
-                if (age <= k24h) {
-                    rv.is_stale_48h = false;
-                    ++dash_metrics.fresh_24h;
-                } else if (age <= k48h) {
-                    rv.is_stale_48h = false;
-                    ++dash_metrics.fresh_48h;
-                } else {
-                    rv.is_stale_48h = true;
-                    ++dash_metrics.fresh_stale;
-                }
             }
 
             all_row_views.push_back(std::move(rv));
@@ -528,23 +439,7 @@ struct MainApp {
         int qlen = edit_task_search ? GetWindowTextLengthW(edit_task_search) : 0;
         std::wstring wq(static_cast<size_t>(std::max(0, qlen)), L'\0');
         if (qlen > 0) GetWindowTextW(edit_task_search, wq.data(), qlen + 1);
-        std::string ql = to_lower_str(aoni::wide_to_utf8(wq));
-
-        visible_row_indices.clear();
-        for (size_t i = 0; i < all_row_views.size(); ++i) {
-            const auto& rv = all_row_views[i];
-            if (task_filter == TaskFilter::Issues && !rv.has_issue) continue;
-            if (task_filter == TaskFilter::Stale48h && !rv.is_stale_48h) continue;
-            if (task_filter == TaskFilter::Scheduled &&
-                tasks[rv.task_index].schedule.kind == aoni::ScheduleKind::Manual) continue;
-            if (!ql.empty()) {
-                if (to_lower_str(rv.name).find(ql) == std::string::npos &&
-                    to_lower_str(rv.sources_summary).find(ql) == std::string::npos) {
-                    continue;
-                }
-            }
-            visible_row_indices.push_back(i);
-        }
+        visible_row_indices = aoni::filter_task_rows(all_row_models, task_filter, aoni::wide_to_utf8(wq));
 
         suppress_task_sel = true;
         ListView_DeleteAllItems(lv_tasks);
@@ -2088,14 +1983,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             for (const auto& existing : app->tasks) used_names.insert(existing.name);
                             std::string first_id;
                             for (auto t : *chosen) {
-                                if (used_names.count(t.name)) {
-                                    std::string candidate = t.name + " (importada)";
-                                    int n = 2;
-                                    while (used_names.count(candidate)) {
-                                        candidate = t.name + " (importada " + std::to_string(n++) + ")";
-                                    }
-                                    t.name = std::move(candidate);
-                                }
+                                t.name = aoni::make_unique_imported_task_name(t.name, used_names);
                                 used_names.insert(t.name);
                                 store.upsert_task(t);
                                 if (first_id.empty()) first_id = t.id;

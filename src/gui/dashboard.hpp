@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/dashboard.hpp"
 #include "gui/theme.hpp"
 
 #include <windows.h>
@@ -20,35 +21,8 @@ using std::min;
 
 namespace aoni::gui {
 
-enum class RunSlotState : uint8_t {
-    Empty = 0,
-    Success = 1,
-    Partial = 2,
-    Failed = 3,
-    Running = 4,
-};
-
-struct DashboardMetrics {
-    // Card 1: Tasks & Storage
-    int total_tasks = 0;
-    int enabled_tasks = 0;
-    int paused_tasks = 0;
-    uint64_t selected_bytes = 0;
-    uint64_t stored_bytes = 0;
-
-    // Card 2: Execution status across tasks
-    int count_none = 0;
-    int count_ok = 0;
-    int count_partial = 0;
-    int count_running = 0;
-    int count_failed = 0;
-
-    // Card 3: Backup freshness
-    int fresh_none = 0;
-    int fresh_24h = 0;
-    int fresh_48h = 0;
-    int fresh_stale = 0;
-};
+using RunSlotState = aoni::RunSlotState;
+using DashboardMetrics = aoni::DashboardMetrics;
 
 namespace detail {
 
