@@ -402,3 +402,45 @@ TEST_CASE("restore brackets folder and file byte-for-byte and fail on missing su
     std::error_code ec;
     fs::remove_all(tmp, ec);
 }
+
+TEST_CASE("cancelled backup unlocks stale lock before prune") {
+    fs::path tmp = make_temp_dir("cancel_unlock");
+    fs::path src_base = tmp / L"src_base";
+    fs::path src_big = tmp / L"src_big";
+    fs::path repo_dir = tmp / L"repo";
+    fs::create_directories(src_base);
+    fs::create_directories(src_big);
+
+    {
+        std::ofstream(src_base / L"base.txt", std::ios::binary) << "baseline";
+        auto big_data = aoni::random_bytes(24 * 1024 * 1024);
+        std::ofstream(src_big / L"big.bin", std::ios::binary)
+            .write(reinterpret_cast<const char*>(big_data.data()), static_cast<std::streamsize>(big_data.size()));
+    }
+
+    std::string key = aoni::generate_recovery_key();
+    std::string repo_u8 = aoni::wide_to_utf8(repo_dir.wstring());
+    aoni::AoniRepo::init(repo_u8, key, 1);
+    auto repo = aoni::AoniRepo::open(repo_u8, key, 1);
+
+    auto b1 = repo->backup({aoni::wide_to_utf8(src_base.wstring())}, {}, {}, "T2", "BaseTask");
+
+    std::atomic<bool> cancel{false};
+    bool was_cancelled = false;
+    try {
+        (void)repo->backup(
+            {aoni::wide_to_utf8(src_big.wstring())}, {}, {}, "T2", "BigTask",
+            false,
+            [&](const aoni::BackupProgress&) { cancel.store(true); },
+            &cancel);
+    } catch (const aoni::BackupCancelledError&) {
+        was_cancelled = true;
+    }
+    REQUIRE(was_cancelled);
+
+    // Must succeed immediately without failing on the leftover lock from the cancelled backup
+    CHECK_NOTHROW(REQUIRE(repo->delete_snapshots_and_prune({b1.snapshot_id}) == 1));
+
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+}

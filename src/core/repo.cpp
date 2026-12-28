@@ -826,7 +826,14 @@ BackupReport AoniRepo::backup(
         }
     };
 
-    auto res = run_engine_lines(repo_path_, password_, args, handle_line, cancel_flag);
+    EngineExecResult res;
+    try {
+        res = run_engine_lines(repo_path_, password_, args, handle_line, cancel_flag);
+    } catch (const BackupCancelledError&) {
+        // Release stale locks left by TerminateProcess (uses `unlock`, never `--remove-all`).
+        try { unlock_stale_locks(); } catch (...) {}
+        throw;
+    }
 
     // Exit code 3 = partial backup (some source files/folders could not be read).
     const bool is_partial_backup = (res.exit_code == 3) || (error_events > 0);
@@ -1159,6 +1166,7 @@ size_t AoniRepo::delete_snapshots_and_prune(const std::vector<std::string>& snap
     if (append_only_) {
         throw std::runtime_error("Repository is in append-only mode: destructive operations are disabled.");
     }
+    try { unlock_stale_locks(); } catch (...) {}
 
     std::vector<std::string> args = {"forget", "--prune"};
     for (const auto& sid : snapshot_ids) args.push_back(sid);
@@ -1174,6 +1182,7 @@ CompactReport AoniRepo::compact(double min_dead_ratio) {
     if (append_only_) {
         throw std::runtime_error("Repository is in append-only mode: compaction is disabled.");
     }
+    try { unlock_stale_locks(); } catch (...) {}
     auto start_tp = std::chrono::steady_clock::now();
     fs::path data_dir = fs::path(utf8_to_wide(repo_path_)) / L"data";
 
