@@ -1065,3 +1065,70 @@ TEST_CASE("error matrix: full disk, wrong password, missing engine, missing dest
     std::error_code ec;
     fs::remove_all(tmp, ec);
 }
+
+TEST_CASE("aoniignore works inside source paths with brackets and dollar env vars") {
+    CHECK(aoni::escape_restic_glob_literal("C:\\a[1]\\b*c?d\\$USER") == "C:\\a[[]1]\\b[*]c[?]d\\$USER");
+    CHECK(aoni::escape_restic_exclude_file_dollars("~$*.docx") == "~$$*.docx");
+    CHECK(aoni::escape_restic_exclude_file_literal("C:\\a[1]\\b*c?d\\$USER") == "C:\\a[[]1]\\b[*]c[?]d\\$$USER");
+
+    fs::path tmp = make_temp_dir("aoniignore_esc");
+    fs::path src = tmp / L"Fotos [2024] $USERNAME";
+    fs::path sub = src / L"sub";
+    fs::path repo_dir = tmp / L"repo";
+    fs::path restore_dir = tmp / L"restored";
+    fs::create_directories(sub);
+
+    {
+        std::ofstream ig(src / L".aoniignore", std::ios::binary | std::ios::trunc);
+        ig << "*.tmp\n";
+        ig << "secreto.txt\n";
+        ig << "~$*.docx\n";
+    }
+    auto write_txt = [](const fs::path& p, const std::string& content) {
+        std::ofstream os(p, std::ios::binary | std::ios::trunc);
+        REQUIRE(static_cast<bool>(os));
+        os << content;
+    };
+    write_txt(src / L"keep.txt", "keep-root");
+    write_txt(src / L"skip.tmp", "skip-tmp");
+    write_txt(src / L"secreto.txt", "skip-exact");
+    write_txt(src / L"~$temp.docx", "skip-word-lock");
+    write_txt(sub / L"deep.tmp", "skip-deep-tmp");
+    write_txt(sub / L"ok.txt", "keep-sub");
+
+    std::string key = aoni::generate_recovery_key();
+    std::string repo_u8 = aoni::wide_to_utf8(repo_dir.wstring());
+    aoni::AoniRepo::init(repo_u8, key, 1);
+    auto repo = aoni::AoniRepo::open(repo_u8, key, 1);
+
+    auto b = repo->backup({aoni::wide_to_utf8(src.wstring())}, {}, {}, "T-IGN", "IgnoreEsc");
+    auto snap = repo->load_snapshot(b.snapshot_id);
+
+    auto has_file = [&](const std::string& name) {
+        for (const auto& e : snap.entries) {
+            if (!e.is_dir && e.path.ends_with("/" + name)) return true;
+        }
+        return false;
+    };
+
+    CHECK(has_file("keep.txt"));
+    CHECK(has_file("ok.txt"));
+    CHECK(!has_file("skip.tmp"));
+    CHECK(!has_file("secreto.txt"));
+    CHECK(!has_file("~$temp.docx"));
+    CHECK(!has_file("deep.tmp"));
+
+    std::string dir_snap_path;
+    for (const auto& e : snap.entries) {
+        if (e.is_dir && e.path.ends_with("/Fotos [2024] $USERNAME")) {
+            dir_snap_path = e.path;
+            break;
+        }
+    }
+    REQUIRE(!dir_snap_path.empty());
+    auto rep = repo->restore(b.snapshot_id, dir_snap_path, restore_dir, aoni::RestoreOverwrite::Always);
+    CHECK(rep.files_restored >= 2);
+
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+}

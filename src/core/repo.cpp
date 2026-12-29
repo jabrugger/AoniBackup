@@ -471,15 +471,25 @@ std::string strip_leading_slash(std::string p) {
     return p;
 }
 
-// Escape glob metacharacters for restic `--include` on Windows using character classes
-// (backslash escaping is rejected on Windows in restic 0.20.0).
-std::string escape_restic_include_pattern(const std::string& restic_path) {
+// Escape glob metacharacters (`[`, `*`, `?`) for restic CLI pattern flags (`--include`).
+// Backslash escaping is rejected on Windows in restic 0.20.0, so use character classes.
+std::string escape_restic_glob_literal_impl(const std::string& restic_path) {
     std::string out;
     out.reserve(restic_path.size() + 8);
     for (char c : restic_path) {
         if (c == '[') out += "[[]";
         else if (c == '*') out += "[*]";
         else if (c == '?') out += "[?]";
+        else out.push_back(c);
+    }
+    return out;
+}
+
+std::string escape_restic_exclude_file_dollars_impl(const std::string& pattern) {
+    std::string out;
+    out.reserve(pattern.size() + 4);
+    for (char c : pattern) {
+        if (c == '$') out += "$$";
         else out.push_back(c);
     }
     return out;
@@ -551,6 +561,7 @@ TempFileGuard build_aoniignore_exclude_file(const std::vector<std::string>& sour
             while (!dir_str.empty() && (dir_str.back() == '\\' || dir_str.back() == '/')) {
                 dir_str.pop_back();
             }
+            std::string dir_esc = escape_restic_exclude_file_dollars_impl(escape_restic_glob_literal_impl(dir_str));
             std::string line;
             while (std::getline(is, line)) {
                 std::string t = trim_ws(line);
@@ -558,10 +569,12 @@ TempFileGuard build_aoniignore_exclude_file(const std::vector<std::string>& sour
                 std::replace(t.begin(), t.end(), '/', '\\');
                 if (t.find('\\') != std::string::npos) {
                     while (!t.empty() && t.front() == '\\') t.erase(t.begin());
-                    patterns.push_back(dir_str + "\\" + t);
+                    std::string t_esc = escape_restic_exclude_file_dollars_impl(t);
+                    patterns.push_back(dir_esc + "\\" + t_esc);
                 } else {
-                    patterns.push_back(dir_str + "\\" + t);
-                    patterns.push_back(dir_str + "\\**\\" + t);
+                    std::string t_esc = escape_restic_exclude_file_dollars_impl(t);
+                    patterns.push_back(dir_esc + "\\" + t_esc);
+                    patterns.push_back(dir_esc + "\\**\\" + t_esc);
                 }
             }
         }
@@ -629,6 +642,18 @@ SnapshotSummary parse_snapshot_summary_json(const nlohmann::json& j) {
 }
 
 } // namespace
+
+std::string escape_restic_glob_literal(const std::string& literal_path) {
+    return escape_restic_glob_literal_impl(literal_path);
+}
+
+std::string escape_restic_exclude_file_dollars(const std::string& pattern) {
+    return escape_restic_exclude_file_dollars_impl(pattern);
+}
+
+std::string escape_restic_exclude_file_literal(const std::string& literal_path) {
+    return escape_restic_exclude_file_dollars_impl(escape_restic_glob_literal_impl(literal_path));
+}
 
 std::vector<std::string> default_windows_exclude_presets() {
     return {
@@ -1192,7 +1217,7 @@ RestoreReport AoniRepo::restore(
     };
     if (!subpath.empty()) {
         args.push_back("--include");
-        args.push_back(escape_restic_include_pattern(to_restic_path(subpath)));
+        args.push_back(escape_restic_glob_literal(to_restic_path(subpath)));
     }
 
     RestoreReport rep;

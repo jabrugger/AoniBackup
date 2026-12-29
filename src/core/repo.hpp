@@ -199,4 +199,11 @@ private:
     bool append_only_ = false;
 };
 
+// Escape glob metacharacters (`[`, `*`, `?`) for restic CLI pattern flags (`--include`).
+std::string escape_restic_glob_literal(const std::string& literal_path);
+// Escape `$` as `$$` for restic `--iexclude-file` / `--exclude-file` (prevents os.ExpandEnv).
+std::string escape_restic_exclude_file_dollars(const std::string& pattern);
+// Escape a literal filesystem path used as a prefix inside restic `--iexclude-file`.
+std::string escape_restic_exclude_file_literal(const std::string& literal_path);
+
 } // namespace aoni
