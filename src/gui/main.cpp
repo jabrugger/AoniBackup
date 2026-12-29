@@ -10,6 +10,7 @@
 #include "core/store.hpp"
 #include "core/vss.hpp"
 #include "core/webdav.hpp"
+#include "gui/monitor.hpp"
 #include "gui/dashboard.hpp"
 #include "gui/dialogs.hpp"
 #include "gui/resource.h"
@@ -2146,12 +2147,20 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
+    const std::wstring args = cmdline ? cmdline : L"";
+    // Used by the installer, run as the logged-on user so the entry lands in their profile.
+    if (args.find(L"--enable-autostart") != std::wstring::npos) {
+        return aoni::gui::set_autostart(true) ? 0 : 1;
+    }
+    if (args.find(L"--monitor") != std::wstring::npos) {
+        return aoni::is_service_installed() ? aoni::gui::run_tray_monitor(hinst) : 0;
+    }
+
     // In Service Mode, %ProgramData%\AoniBackup and the service Named Pipe are restricted
     // to SYSTEM + Administrators to prevent local privilege escalation via hooks/keys.
     if (aoni::is_service_installed() && !aoni::is_process_elevated()) {
-        std::wstring cl_check = cmdline ? cmdline : L"";
-        if (cl_check.find(L"--minimized") != std::wstring::npos) {
-            return 0; // Service already handles scheduled backups in Session 0.
+        if (args.find(L"--minimized") != std::wstring::npos) {
+            return aoni::gui::run_tray_monitor(hinst); // the service runs the backups
         }
         int ans = MessageBoxW(
             nullptr,

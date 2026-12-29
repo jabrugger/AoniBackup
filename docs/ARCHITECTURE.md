@@ -55,6 +55,7 @@
 | `webdav.hpp/.cpp` | `WebDavMount`: servidor WebDAV RFC 4918 estrictamente solo lectura en `127.0.0.1` (puerto efímero) con árbol `VNode` en memoria y streaming directo de a 2 MiB desde los chunks cifrados. |
 | `importers.hpp/.cpp` | Interfaz extensible `ImportProvider`, `ImporterRegistry` con autodetección por contenido/extensión, lector de archivos con autodetección de encoding (UTF-8, UTF-16 LE/BE BOM, CP_ACP) y parser XML liviano propio. |
 | `service.hpp/.cpp` | Modo **Servicio de Windows** (`AoniBackupService`): ciclo de vida SCM, migración inicial a `%ProgramData%\AoniBackup`, `ServiceEngine` (scheduler + ejecutor + Named Pipe JSON `\\.\pipe\AoniBackupService`) y `ServiceIpcClient`. |
+| `monitor.hpp/.cpp` | Canal de estado de solo lectura para el monitor de bandeja (formato, lectura y decisión de avisos). La ventana está en `src/gui/monitor.cpp`. |
 | `notify.hpp/.cpp` | Filtrado por nivel (`Never`, `ErrorsOnly`, `ErrorsAndPartial`, `Always`), persistencia en `app_settings` y envío de webhooks HTTP/JSON vía WinHTTP nativo. |
 
 ### Interfaz Gráfica (`AoniBackup.exe` — `src/gui/`), CLI (`aoni.exe` — `src/cli/`) y Tests (`tests/`)
@@ -157,6 +158,7 @@ AoniBackup puede correr como **aplicación en bandeja** o como **Servicio de Win
 
 * **Base de datos y claves endurecidas (solo `SYSTEM` + `Administrators`):** en modo servicio usa `%ProgramData%\AoniBackup\aoni.db` (SQLite WAL) y **`MachineDpapiCredentialStore`** (`CRYPTPROTECT_LOCAL_MACHINE` en `%ProgramData%\AoniBackup\keys`), con ACLs protegidas **`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`** aplicadas tanto a las carpetas como a los archivos existentes en cada arranque del servicio.
 * **Control seguro por Named Pipe:** la pipe local (`\\.\pipe\AoniBackupService`) restringe acceso exclusivamente a `SYSTEM` + `Administrators` (`D:(A;;GA;;;SY)(A;;GA;;;BA)`). Cuando el servicio está instalado, la GUI solicita elevación automáticamente (evita que usuarios sin privilegios manipulen tareas/hooks o lean claves DPAPI).
+* **Monitor en la bandeja sin privilegios (`AoniBackup.exe --monitor`):** lee el estado por un segundo pipe (`\\.\pipe\AoniBackupService.status`) que es de **solo salida** y da lectura a los usuarios interactivos (`D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;FR;;;IU)`). No acepta comandos y publica solo nombres de tareas, porcentaje y resultado: sin rutas, nombres de archivo, claves ni textos de error. Avisa de respaldos fallidos o parciales y de un servicio que deja de responder. "Abrir AoniBackup" pide elevación.
 * **Gestión integrada:** menú **Servicio** en la barra superior (con elevación UAC puntual hacia `aoni.exe service-*`) y reinicio automático ante fallos configurado en el SCM.
 
 ---

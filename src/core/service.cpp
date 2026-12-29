@@ -330,7 +330,10 @@ void ServiceEngine::start() {
     } else {
         ResetEvent(static_cast<HANDLE>(stop_event_));
     }
+    monitor_ = MonitorStatus{};
+    monitor_.instance = generate_uuid_v4();
     pipe_thread_ = std::thread(&ServiceEngine::pipe_loop, this);
+    monitor_thread_ = std::thread(&ServiceEngine::monitor_loop, this);
     if (enable_scheduler_) {
         sched_thread_ = std::thread(&ServiceEngine::scheduler_loop, this);
     }
@@ -346,6 +349,7 @@ void ServiceEngine::stop() noexcept {
     }
 
     if (pipe_thread_.joinable()) pipe_thread_.join();
+    if (monitor_thread_.joinable()) monitor_thread_.join();
     if (sched_thread_.joinable()) sched_thread_.join();
 
     if (stop_event_) {
@@ -368,6 +372,13 @@ void ServiceEngine::dispatch_task(const std::string& task_id) {
         try {
             std::lock_guard<std::mutex> serial(backup_serial_mu_);
             Store store(db_path_);
+            {
+                auto task = store.get_task(task_id);
+                if (task) final_task = task->name;
+                std::lock_guard<std::mutex> lk(state_mu_);
+                monitor_.running_task = task ? task->name : std::string();
+                monitor_.pct = 0;
+            }
             auto on_prog = [this, task_id](const BackupProgress& p) {
                 int pct = 0;
                 if (p.bytes_total > 0) {
@@ -386,6 +397,7 @@ void ServiceEngine::dispatch_task(const std::string& task_id) {
                 progress_.bytes_total = p.bytes_total;
                 progress_.elapsed_ms = p.elapsed_ms;
                 progress_.current_file = p.current_file;
+                monitor_.pct = pct;
             };
             auto run = run_task(store, *creds_, task_id, on_prog, &cancel_active_);
             final_status = run_status_str(run.status);
@@ -402,10 +414,96 @@ void ServiceEngine::dispatch_task(const std::string& task_id) {
             progress_ = ServiceProgressInfo{};
         }
         ++last_finished_seq_;
+        monitor_.last_seq = last_finished_seq_;
+        monitor_.last_task = final_task;
+        monitor_.last_status = final_status;
+        if (final_status == "failed" || final_status == "partial") {
+            monitor_.problem_seq = last_finished_seq_;
+            monitor_.problem_task = final_task;
+            monitor_.problem_status = final_status;
+        }
         last_finished_msg_ = std::move(final_msg);
         last_finished_status_ = std::move(final_status);
         last_finished_task_ = std::move(final_task);
     }).detach();
+}
+
+// Serves a sanitized status snapshot to unprivileged monitors. The pipe is outbound only:
+// each client receives one JSON document and the handle is closed.
+void ServiceEngine::monitor_loop() {
+    const std::wstring name = pipe_name_ + MONITOR_PIPE_SUFFIX;
+    PSECURITY_DESCRIPTOR psd = nullptr;
+    if (is_running_as_service() &&
+        !ConvertStringSecurityDescriptorToSecurityDescriptorW(monitor_pipe_sddl(), SDDL_REVISION_1, &psd, nullptr)) {
+        return; // fail closed
+    }
+    SECURITY_ATTRIBUTES sa{sizeof(sa), psd, FALSE};
+    HANDLE h_stop = static_cast<HANDLE>(stop_event_);
+    HANDLE h_io = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+
+    auto make_instance = [&](bool first) {
+        return CreateNamedPipeW(
+            name.c_str(),
+            PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
+            monitor_pipe_mode(), PIPE_UNLIMITED_INSTANCES, 65536, 0, 0, psd ? &sa : nullptr);
+    };
+
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    while (!stop_flag_.load(std::memory_order_relaxed)) {
+        if (pipe == INVALID_HANDLE_VALUE) {
+            pipe = make_instance(true);
+            if (pipe == INVALID_HANDLE_VALUE) {
+                if (WaitForSingleObject(h_stop, 500) == WAIT_OBJECT_0) break;
+                continue;
+            }
+        }
+
+        OVERLAPPED ov{};
+        ov.hEvent = h_io;
+        ResetEvent(h_io);
+        bool connected = ConnectNamedPipe(pipe, &ov) != FALSE;
+        if (!connected) {
+            DWORD err = GetLastError();
+            if (err == ERROR_PIPE_CONNECTED) {
+                connected = true;
+            } else if (err == ERROR_IO_PENDING) {
+                HANDLE waits[2] = {h_stop, h_io};
+                DWORD got = 0;
+                if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_OBJECT_0) {
+                    CancelIoEx(pipe, &ov);
+                    GetOverlappedResult(pipe, &ov, &got, TRUE);
+                    break;
+                }
+                connected = GetOverlappedResult(pipe, &ov, &got, TRUE) != FALSE;
+            }
+        }
+
+        // Keep a listening instance alive before releasing this one.
+        HANDLE next = make_instance(false);
+        if (connected) {
+            std::string body;
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                monitor_.running = !active_task_ids_.empty();
+                body = serialize_monitor_status(monitor_);
+            }
+            OVERLAPPED wov{};
+            wov.hEvent = h_io;
+            ResetEvent(h_io);
+            DWORD put = 0;
+            if (!WriteFile(pipe, body.data(), static_cast<DWORD>(body.size()), &put, &wov) &&
+                GetLastError() == ERROR_IO_PENDING) {
+                if (WaitForSingleObject(h_io, 1000) != WAIT_OBJECT_0) CancelIoEx(pipe, &wov);
+                GetOverlappedResult(pipe, &wov, &put, TRUE);
+            }
+        }
+        CloseHandle(pipe); // buffered bytes remain readable by the client
+        pipe = next;
+    }
+
+    if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
+    if (h_io) CloseHandle(h_io);
+    if (psd) LocalFree(psd);
 }
 
 std::string ServiceEngine::handle_request(const std::string& json_line) {

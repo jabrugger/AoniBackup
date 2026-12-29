@@ -66,6 +66,7 @@ add_library(aoni_core STATIC
     src/core/service.cpp
     src/core/notify.cpp
     src/core/dashboard.cpp
+    src/core/monitor.cpp
 )
 target_include_directories(aoni_core PUBLIC src)
 target_link_libraries(aoni_core PUBLIC
@@ -89,6 +90,7 @@ target_link_libraries(aoni PRIVATE aoni_core)
 add_executable(AoniBackup WIN32
     src/gui/main.cpp
     src/gui/dialogs.cpp
+    src/gui/monitor.cpp
     src/gui/aoni.rc
     src/gui/AoniBackup.manifest
 )
@@ -115,6 +117,7 @@ add_executable(aoni_tests
     tests/test_importers_notify.cpp
     tests/test_webdav_vss.cpp
     tests/test_dashboard.cpp
+    tests/test_monitor.cpp
 )
 target_include_directories(aoni_tests PRIVATE tests)
 target_compile_definitions(aoni_tests PRIVATE AONI_SOURCE_DIR="${CMAKE_SOURCE_DIR}")

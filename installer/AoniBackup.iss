@@ -25,6 +25,8 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 PrivilegesRequired=admin
+; The uninstaller intentionally cleans the running admin's HKCU/localappdata when asked to.
+UsedUserAreasWarning=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 LicenseFile=..\LICENSE
@@ -45,7 +47,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "autostart"; Description: "Iniciar la bandeja de AoniBackup automáticamente con Windows"; GroupDescription: "Opciones de inicio:"
+Name: "autostart"; Description: "Mostrar AoniBackup en la bandeja al iniciar sesión"; GroupDescription: "Opciones de inicio:"
 
 [Files]
 Source: "..\build\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -61,11 +63,16 @@ Name: "{group}\Desinstalar {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "AoniBackup"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Tasks: autostart; Flags: uninsdeletevalue
+; Service mode: the unprivileged tray monitor starts for every user who logs on.
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "AoniBackupMonitor"; ValueData: """{app}\{#MyAppExeName}"" --monitor"; Tasks: autostart; Flags: uninsdeletevalue; Check: IsServiceMode
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "AoniBackupMonitor"; Flags: deletevalue; Check: not IsServiceMode
 
 [Run]
 Filename: "{app}\{#MyCliExeName}"; Parameters: "service-install"; StatusMsg: "Instalando e iniciando el servicio AoniBackupService..."; Flags: runhidden waituntilterminated; Check: IsServiceMode
 Filename: "{app}\{#MyCliExeName}"; Parameters: "service-uninstall"; StatusMsg: "Configurando modo aplicación..."; Flags: runhidden waituntilterminated; Check: not IsServiceMode
+; Run as the logged-on user (not the elevating admin).
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--enable-autostart"; Flags: runasoriginaluser runhidden waituntilterminated; Tasks: autostart; Check: not IsServiceMode
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--monitor"; Flags: runasoriginaluser nowait; Tasks: autostart; Check: IsServiceMode
 Filename: "{app}\{#MyAppExeName}"; Description: "Iniciar {#MyAppName}"; Flags: nowait postinstall skipifsilent; Check: IsServiceMode
 Filename: "{app}\{#MyAppExeName}"; Description: "Iniciar {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: not IsServiceMode
 

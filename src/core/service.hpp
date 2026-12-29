@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/crypto.hpp"
+#include "core/monitor.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -120,10 +121,13 @@ private:
     std::string last_finished_msg_;
     std::string last_finished_status_;
     std::string last_finished_task_;
+    MonitorStatus monitor_; // guarded by state_mu_
+    std::thread monitor_thread_;
 
     std::mutex backup_serial_mu_;
 
     void pipe_loop();
+    void monitor_loop();
     void scheduler_loop();
     std::string handle_request(const std::string& json_line);
     void dispatch_task(const std::string& task_id);
