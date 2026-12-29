@@ -851,6 +851,12 @@ public:
             return 95;
         }
 
+        // Cobian Reflector 2.x UUID-linked section format (`<§- uuid -§> ... <§§- uuid -§§>`)
+        if (clean.find("<\xC2\xA7-") != std::string::npos &&
+            (contains_ci(clean, "BackupTask=") || contains_ci(clean, "TaskName="))) {
+            return 98;
+        }
+
         // Cobian Reflector XML format
         if (clean.front() == '<') {
             bool has_task_list = contains_ci(clean, "<Tasks") || contains_ci(clean, "<TaskList") || contains_ci(clean, "<Task");
@@ -873,6 +879,9 @@ public:
     ImportResult parse(const std::string& utf8_content, const std::string& source_filename) const override {
         std::string clean = trim(strip_utf8_bom(utf8_content));
         if (clean.empty()) throw std::runtime_error("El archivo de Cobian está vacío.");
+        if (clean.find("<\xC2\xA7-") != std::string::npos) {
+            return parse_reflector_sections(clean, source_filename);
+        }
         if (clean.front() == '<') {
             return parse_reflector_xml(clean, source_filename);
         }
@@ -1067,6 +1076,309 @@ private:
 
         if (res.tasks.empty()) {
             res.warnings.push_back("No se encontraron tareas en el archivo .lst de Cobian Backup.");
+        }
+        return res;
+    }
+
+    struct ReflectorSection {
+        std::vector<std::pair<std::string, std::string>> entries;
+
+        std::string first_val(const std::string& key_lower) const {
+            for (const auto& [k, v] : entries) {
+                if (k == key_lower) return v;
+            }
+            return {};
+        }
+
+        std::vector<std::string> all_vals(const std::string& key_lower) const {
+            std::vector<std::string> out;
+            for (const auto& [k, v] : entries) {
+                if (k == key_lower) out.push_back(v);
+            }
+            return out;
+        }
+    };
+
+    static std::string extract_ref_uuid(const std::string& val) {
+        const std::string marker = "*\xC2\xA7*";
+        size_t p1 = val.find(marker);
+        if (p1 == std::string::npos) return {};
+        p1 += marker.size();
+        size_t p2 = val.find(marker, p1);
+        if (p2 == std::string::npos) return {};
+        return to_lower(trim(val.substr(p1, p2 - p1)));
+    }
+
+    static std::string build_remote_uri(const std::string& scheme, const std::string& host, const std::string& dir) {
+        std::string h = trim(host);
+        std::string d = trim(dir);
+        std::string out = scheme + "://";
+        out += h.empty() ? "<sin-host>" : h;
+        if (!d.empty()) {
+            if (d.front() != '/') out.push_back('/');
+            out += d;
+        }
+        return out;
+    }
+
+    ImportResult parse_reflector_sections(const std::string& clean, const std::string& source_filename) const {
+        const std::string open_prefix = "<\xC2\xA7-";
+        const std::string open_suffix = "-\xC2\xA7>";
+        const std::string close_prefix = "<\xC2\xA7\xC2\xA7-";
+        const std::string sec_sigil = "\xC2\xA7";
+        const std::string pair_sep_key = "\xC2\xA7PairSeparator:";
+
+        std::unordered_map<std::string, ReflectorSection> sections;
+        std::vector<std::string> section_order;
+
+        std::string cur_id;
+        std::string cur_sep = "=";
+        ReflectorSection cur_sec;
+        bool in_section = false;
+
+        auto flush_section = [&]() {
+            if (!in_section || cur_id.empty()) return;
+            if (sections.find(cur_id) == sections.end()) {
+                section_order.push_back(cur_id);
+            }
+            sections[cur_id] = std::move(cur_sec);
+            cur_sec = ReflectorSection{};
+            cur_id.clear();
+            cur_sep = "=";
+            in_section = false;
+        };
+
+        for (const auto& raw_line : split_lines(clean)) {
+            std::string line = trim(raw_line);
+            if (line.empty()) continue;
+
+            if (line.rfind(close_prefix, 0) == 0) {
+                flush_section();
+                continue;
+            }
+            if (line.rfind(open_prefix, 0) == 0) {
+                flush_section();
+                size_t end_pos = line.find(open_suffix, open_prefix.size());
+                if (end_pos != std::string::npos) {
+                    cur_id = to_lower(trim(line.substr(open_prefix.size(), end_pos - open_prefix.size())));
+                    cur_sep = "=";
+                    cur_sec = ReflectorSection{};
+                    in_section = !cur_id.empty();
+                }
+                continue;
+            }
+            if (!in_section) continue;
+
+            if (line.rfind(sec_sigil, 0) == 0) {
+                if (line.size() >= pair_sep_key.size() &&
+                    to_lower(line.substr(0, pair_sep_key.size())) == to_lower(pair_sep_key)) {
+                    std::string sep = line.substr(pair_sep_key.size());
+                    if (!sep.empty()) cur_sep = sep;
+                }
+                continue;
+            }
+
+            size_t sep_pos = line.find(cur_sep);
+            if (sep_pos == std::string::npos) continue;
+            std::string k = to_lower(trim(line.substr(0, sep_pos)));
+            std::string v = trim(line.substr(sep_pos + cur_sep.size()));
+            if (!k.empty()) cur_sec.entries.emplace_back(std::move(k), std::move(v));
+        }
+        flush_section();
+
+        // Collect ordered task UUIDs from BackupTask references; fallback to any section with TaskName.
+        std::vector<std::string> task_ids;
+        std::set<std::string> seen_task_ids;
+        for (const auto& sid : section_order) {
+            for (const auto& ref : sections[sid].all_vals("backuptask")) {
+                std::string uid = extract_ref_uuid(ref);
+                if (!uid.empty() && sections.count(uid) && seen_task_ids.insert(uid).second) {
+                    task_ids.push_back(std::move(uid));
+                }
+            }
+        }
+        if (task_ids.empty()) {
+            for (const auto& sid : section_order) {
+                if (!sections[sid].first_val("taskname").empty() && seen_task_ids.insert(sid).second) {
+                    task_ids.push_back(sid);
+                }
+            }
+        }
+
+        ImportResult res;
+        res.provider_id = id();
+        res.provider_name = "Cobian Reflector";
+        std::string stem = filename_stem(source_filename);
+
+        auto resolve_endpoint = [&](const std::string& ref_val, bool is_source, ImportedTask& it) {
+            std::string uid = extract_ref_uuid(ref_val);
+            auto sit = sections.find(uid);
+            if (uid.empty() || sit == sections.end()) return;
+            const auto& sec = sit->second;
+            int kind = parse_int_or(sec.first_val("sdkind"), 1);
+            std::string path = sec.first_val("sdpath");
+
+            if (kind == 2) {
+                std::string ftp_uid = extract_ref_uuid(sec.first_val("sdftp"));
+                auto fit = sections.find(ftp_uid);
+                std::string uri = (fit != sections.end())
+                    ? build_remote_uri("ftp", fit->second.first_val("ftphost"), fit->second.first_val("ftpinitialdirectory"))
+                    : "ftp://<sin-datos>";
+                if (is_source) {
+                    it.warnings.push_back("Origen remoto/FTP omitido: " + uri);
+                } else {
+                    push_unique(it.original_destinations, uri);
+                    it.warnings.push_back("Destino FTP/remoto detectado (asigná un destino AoniBackup): " + uri);
+                }
+                return;
+            }
+            if (kind == 3) {
+                std::string sftp_uid = extract_ref_uuid(sec.first_val("sdsftp"));
+                auto fit = sections.find(sftp_uid);
+                std::string uri = (fit != sections.end())
+                    ? build_remote_uri("sftp", fit->second.first_val("sftphost"), fit->second.first_val("sftpinitialdirectory"))
+                    : "sftp://<sin-datos>";
+                if (is_source) {
+                    it.warnings.push_back("Origen remoto/SFTP omitido: " + uri);
+                } else {
+                    push_unique(it.original_destinations, uri);
+                    it.warnings.push_back("Destino SFTP/remoto detectado (asigná un destino AoniBackup): " + uri);
+                }
+                return;
+            }
+
+            if (!path.empty()) {
+                if (is_source) push_unique(it.task.sources, path);
+                else push_unique(it.original_destinations, path);
+            }
+        };
+
+        auto resolve_events = [&](const ReflectorSection& tsec,
+                                  const std::string& key_lower,
+                                  bool is_pre,
+                                  bool cancel_on_error,
+                                  bool skip_on_error,
+                                  ImportedTask& it) {
+            for (const auto& ref_val : tsec.all_vals(key_lower)) {
+                std::string uid = extract_ref_uuid(ref_val);
+                auto eit = sections.find(uid);
+                if (uid.empty() || eit == sections.end()) continue;
+                const auto& ev = eit->second;
+                int ev_type = parse_int_or(ev.first_val("beeventtype"), -1);
+                if (ev_type == 0 || ev_type == 1 || ev_type == 2) {
+                    std::string cmd = ev.first_val("beparameter1");
+                    if (cmd.empty()) cmd = ev.first_val("beargument");
+                    if (cmd.empty()) continue;
+                    HookConfig h;
+                    h.command = strip_quotes(cmd);
+                    h.args = split_cmdline_args(ev.first_val("beparameter2"));
+                    h.cancel_on_error = cancel_on_error;
+                    h.skip_on_error = skip_on_error;
+                    if (is_pre) it.task.pre_hooks.push_back(std::move(h));
+                    else it.task.post_hooks.push_back(std::move(h));
+                } else {
+                    it.warnings.push_back(
+                        std::string(is_pre ? "Evento Pre no soportado (BEEventType=" : "Evento Post no soportado (BEEventType=") +
+                        std::to_string(ev_type) + ").");
+                }
+            }
+        };
+
+        for (const auto& tid : task_ids) {
+            const auto& tsec = sections[tid];
+            ImportedTask it;
+            it.task.name = tsec.first_val("taskname");
+            it.task.enabled = parse_bool_str(tsec.first_val("taskenabled"), true);
+            it.task.use_vss = parse_bool_str(tsec.first_val("taskusevolumeshadowcopies"), false);
+            bool cancel_pre = parse_bool_str(tsec.first_val("taskcancelifpreeventfails"), false);
+            bool skip_post = parse_bool_str(tsec.first_val("taskdonotexecuteposteventsiferror"), false);
+
+            for (const auto& src_ref : tsec.all_vals("tasksource")) {
+                resolve_endpoint(src_ref, true, it);
+            }
+            for (const auto& dst_ref : tsec.all_vals("taskdestination")) {
+                resolve_endpoint(dst_ref, false, it);
+            }
+
+            for (const auto& ex_ref : tsec.all_vals("taskexcludefilters")) {
+                std::string uid = extract_ref_uuid(ex_ref);
+                auto fit = sections.find(uid);
+                if (uid.empty() || fit == sections.end()) continue;
+                std::string mask = fit->second.first_val("fomask");
+                if (!mask.empty()) push_unique(it.task.excludes, mask);
+                else it.warnings.push_back("Filtro de exclusión sin máscara (FOMask vacío) omitido.");
+            }
+            if (!tsec.all_vals("taskincludefilters").empty()) {
+                it.warnings.push_back("La tarea tenía filtros de inclusión (TaskIncludeFilters) que no se importan automáticamente.");
+            }
+
+            for (const auto& sch_ref : tsec.all_vals("taskschedule")) {
+                std::string uid = extract_ref_uuid(sch_ref);
+                auto sit = sections.find(uid);
+                if (uid.empty() || sit == sections.end()) continue;
+                const auto& sc_sec = sit->second;
+                auto& sc = it.task.schedule;
+                int sch_type = parse_int_or(sc_sec.first_val("schschedule"), 6);
+                parse_hhmm(sc_sec.first_val("schdateandtime"), sc.hour, sc.minute);
+
+                switch (sch_type) {
+                    case 0:
+                        sc.kind = ScheduleKind::Manual;
+                        it.warnings.push_back("Programación 'Una vez' convertida a Manual.");
+                        break;
+                    case 1:
+                        sc.kind = ScheduleKind::Daily;
+                        break;
+                    case 2: {
+                        sc.kind = ScheduleKind::Weekly;
+                        std::vector<int> days;
+                        for (const auto& d_str : sc_sec.all_vals("schdaysofweek")) {
+                            int d = parse_int_or(d_str, -1);
+                            // .NET DayOfWeek: 0=Sun, 1=Mon..6=Sat (also tolerate 7=Sun)
+                            int iso = (d == 0 || d == 7) ? 7 : d;
+                            if (iso >= 1 && iso <= 7 && std::find(days.begin(), days.end(), iso) == days.end()) {
+                                days.push_back(iso);
+                            }
+                        }
+                        std::sort(days.begin(), days.end());
+                        sc.days = days.empty() ? std::vector<int>{1, 2, 3, 4, 5} : std::move(days);
+                        break;
+                    }
+                    case 3:
+                        sc.kind = ScheduleKind::Daily;
+                        it.warnings.push_back("Programación 'Mensual' convertida a Diaria (revisá el horario).");
+                        break;
+                    case 4:
+                        sc.kind = ScheduleKind::Manual;
+                        it.warnings.push_back("Programación 'Anual' convertida a Manual.");
+                        break;
+                    case 5: {
+                        sc.kind = ScheduleKind::Interval;
+                        int mins = parse_int_or(sc_sec.first_val("schtimer"), 60);
+                        sc.interval_minutes = std::max(5, mins);
+                        break;
+                    }
+                    case 7:
+                        sc.kind = ScheduleKind::Manual;
+                        it.warnings.push_back("Programación 'Al iniciar' convertida a Manual.");
+                        break;
+                    case 6:
+                    default:
+                        sc.kind = ScheduleKind::Manual;
+                        break;
+                }
+                break; // primary schedule
+            }
+
+            resolve_events(tsec, "taskprebackupevents", true, cancel_pre, false, it);
+            resolve_events(tsec, "taskpostbackupevents", false, false, skip_post, it);
+
+            finalize_task(it.task, stem);
+            res.tasks.push_back(std::move(it));
+        }
+
+        if (res.tasks.empty()) {
+            res.warnings.push_back("No se encontraron tareas en el archivo .lst de Cobian Reflector.");
         }
         return res;
     }

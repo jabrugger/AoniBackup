@@ -412,3 +412,215 @@ TEST_CASE("notifications_and_webhook") {
         REQUIRE(parsed.value("task_name", "") == "RespaldoNocturno");
     }
 }
+
+TEST_CASE("import cobian reflector section-graph lst format") {
+    const std::string lst = R"LST(<§- 19548f3f-2611-470d-a213-a68ab5428482 -§>
+§DuplicatedKeys:True
+§CaseSensitive:False
+§PairSeparator:=
+BackupTask={ *§* 23c9f89f-060e-445e-b67e-7b06accb90b1 *§* }
+BackupTask={ *§* d317ccdd-6b38-4c87-a497-4658a4eebfd2 *§* }
+BackupTask={ *§* a51a8d00-91b0-4d9d-a8cc-aa3ddfa5bda8 *§* }
+<§§- 19548f3f-2611-470d-a213-a68ab5428482 -§§>
+
+<§- 23c9f89f-060e-445e-b67e-7b06accb90b1 -§>
+§DuplicatedKeys:True
+§CaseSensitive:False
+§PairSeparator:=
+TaskId=43268eeb-5117-4f98-866a-cc2737bbc1e1
+TaskName=Clarion
+TaskEnabled=True
+TaskUseVolumeShadowCopies=True
+TaskSource={ *§* da3f0203-c11f-468e-b19d-d7f7070171f6 *§* }
+TaskSource={ *§* fb66a649-976b-410c-816a-eaa553dcdcd0 *§* }
+TaskDestination={ *§* 1bdf77b8-6db1-4128-9682-f04df19d418d *§* }
+TaskDestination={ *§* 7c5ba47a-21fd-44db-9984-cedc431a7ae5 *§* }
+TaskSchedule={ *§* 20f48f62-4256-4d72-a879-cc9d2ff9a2da *§* }
+TaskPreBackupEvents={ *§* 77dd3235-733d-4e45-b01c-7ba57b0ca8c3 *§* }
+TaskPostBackupEvents={ *§* 7c75ea82-99e1-4fc7-8943-5cd6f2b0a8cf *§* }
+TaskCancelIfPreEventFails=False
+TaskDoNotExecutePostEventsIfError=True
+<§§- 23c9f89f-060e-445e-b67e-7b06accb90b1 -§§>
+
+<§- da3f0203-c11f-468e-b19d-d7f7070171f6 -§>
+§PairSeparator:=
+SDKind=1
+SDPath=C:\Clarion11
+<§§- da3f0203-c11f-468e-b19d-d7f7070171f6 -§§>
+
+<§- fb66a649-976b-410c-816a-eaa553dcdcd0 -§>
+§PairSeparator:=
+SDKind=1
+SDPath=C:\Users\demo\SoftVelocity
+<§§- fb66a649-976b-410c-816a-eaa553dcdcd0 -§§>
+
+<§- 1bdf77b8-6db1-4128-9682-f04df19d418d -§>
+§PairSeparator:=
+SDKind=1
+SDPath=P:\Backups
+<§§- 1bdf77b8-6db1-4128-9682-f04df19d418d -§§>
+
+<§- 7c5ba47a-21fd-44db-9984-cedc431a7ae5 -§>
+§PairSeparator:=
+SDKind=1
+SDPath=\\server5\backup
+<§§- 7c5ba47a-21fd-44db-9984-cedc431a7ae5 -§§>
+
+<§- 20f48f62-4256-4d72-a879-cc9d2ff9a2da -§>
+§PairSeparator:=
+SchSchedule=1
+SchDateAndTime=2026-11-19 18:00:00:
+SchTimer=0
+<§§- 20f48f62-4256-4d72-a879-cc9d2ff9a2da -§§>
+
+<§- 77dd3235-733d-4e45-b01c-7ba57b0ca8c3 -§>
+§PairSeparator:=
+BEEventType=2
+BEArgument=
+BEParameter1=C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe
+BEParameter2=-NoProfile -File "C:\Tools\Prep.ps1" -TaskId 123
+BEParameter3=
+<§§- 77dd3235-733d-4e45-b01c-7ba57b0ca8c3 -§§>
+
+<§- 7c75ea82-99e1-4fc7-8943-5cd6f2b0a8cf -§>
+§PairSeparator:=
+BEEventType=2
+BEArgument=
+BEParameter1=C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe
+BEParameter2=-NoProfile -File "C:\Tools\Done.ps1" -TaskId 123
+BEParameter3=
+<§§- 7c75ea82-99e1-4fc7-8943-5cd6f2b0a8cf -§§>
+
+<§- d317ccdd-6b38-4c87-a497-4658a4eebfd2 -§>
+§PairSeparator:=
+TaskName=AppData
+TaskEnabled=True
+TaskUseVolumeShadowCopies=True
+TaskSource={ *§* cf44c4a4-2269-4bcd-8718-64c88bab78f1 *§* }
+TaskDestination={ *§* a0705afa-b0fd-4434-ad01-1ba5e715e164 *§* }
+TaskSchedule={ *§* 84786bcb-1b31-456e-bda1-fa25484e0749 *§* }
+TaskExcludeFilters={ *§* fb60f7f1-3e57-4432-be61-b52b4033b46b *§* }
+TaskExcludeFilters={ *§* e14ca0c4-40db-45b5-a2a8-c7d6f5e410f2 *§* }
+<§§- d317ccdd-6b38-4c87-a497-4658a4eebfd2 -§§>
+
+<§- cf44c4a4-2269-4bcd-8718-64c88bab78f1 -§>
+§PairSeparator:=
+SDKind=1
+SDPath=C:\Users\demo\AppData
+<§§- cf44c4a4-2269-4bcd-8718-64c88bab78f1 -§§>
+
+<§- a0705afa-b0fd-4434-ad01-1ba5e715e164 -§>
+§PairSeparator:=
+SDKind=1
+SDPath=P:\Backups
+<§§- a0705afa-b0fd-4434-ad01-1ba5e715e164 -§§>
+
+<§- 84786bcb-1b31-456e-bda1-fa25484e0749 -§>
+§PairSeparator:=
+SchSchedule=2
+SchDateAndTime=2026-12-02 20:00:00:
+SchDaysOfWeek=6
+SchTimer=0
+<§§- 84786bcb-1b31-456e-bda1-fa25484e0749 -§§>
+
+<§- fb60f7f1-3e57-4432-be61-b52b4033b46b -§>
+§PairSeparator:=
+FOFilterKind=2
+FOMask=C:\Users\demo\AppData\Local\Temp
+<§§- fb60f7f1-3e57-4432-be61-b52b4033b46b -§§>
+
+<§- e14ca0c4-40db-45b5-a2a8-c7d6f5e410f2 -§>
+§PairSeparator:=
+FOFilterKind=2
+FOMask=C:\Users\demo\AppData\Roaming\SoftVelocity
+<§§- e14ca0c4-40db-45b5-a2a8-c7d6f5e410f2 -§§>
+
+<§- a51a8d00-91b0-4d9d-a8cc-aa3ddfa5bda8 -§>
+§PairSeparator:=
+TaskName=MariaDB
+TaskEnabled=True
+TaskUseVolumeShadowCopies=False
+TaskSource={ *§* 969d5725-8c58-4a98-9b2a-09f9f2443a1c *§* }
+TaskDestination={ *§* d24c9a2c-903a-440c-bfef-de7e47a033d3 *§* }
+TaskSchedule={ *§* 5a5d6c26-1a4a-4ab0-a758-0abe4c42de91 *§* }
+<§§- a51a8d00-91b0-4d9d-a8cc-aa3ddfa5bda8 -§§>
+
+<§- 969d5725-8c58-4a98-9b2a-09f9f2443a1c -§>
+§PairSeparator:=
+SDKind=3
+SDPath=
+SDSftp={ *§* 763f3f01-6e07-470d-80fc-f803887a2972 *§* }
+<§§- 969d5725-8c58-4a98-9b2a-09f9f2443a1c -§§>
+
+<§- 763f3f01-6e07-470d-80fc-f803887a2972 -§>
+§PairSeparator:=
+SftpHost=192.168.1.7
+SftpInitialDirectory=/MariaDB
+<§§- 763f3f01-6e07-470d-80fc-f803887a2972 -§§>
+
+<§- d24c9a2c-903a-440c-bfef-de7e47a033d3 -§>
+§PairSeparator:=
+SDKind=1
+SDPath=P:\Backups
+<§§- d24c9a2c-903a-440c-bfef-de7e47a033d3 -§§>
+
+<§- 5a5d6c26-1a4a-4ab0-a758-0abe4c42de91 -§>
+§PairSeparator:=
+SchSchedule=1
+SchDateAndTime=2026-12-17 03:00:44:796
+SchTimer=0
+<§§- 5a5d6c26-1a4a-4ab0-a758-0abe4c42de91 -§§>
+)LST";
+
+    auto res = aoni::ImporterRegistry::default_registry().import_text(lst, "MainList.lst");
+    REQUIRE(res.provider_id == "cobian");
+    REQUIRE(res.provider_name == "Cobian Reflector");
+    REQUIRE(res.tasks.size() == 3);
+
+    // Task 0: Clarion
+    const auto& t0 = res.tasks[0];
+    CHECK(t0.task.name == "Clarion");
+    CHECK(t0.task.enabled == true);
+    CHECK(t0.task.use_vss == true);
+    REQUIRE(t0.task.sources.size() == 2);
+    CHECK(t0.task.sources[0] == "C:\\Clarion11");
+    CHECK(t0.task.sources[1] == "C:\\Users\\demo\\SoftVelocity");
+    REQUIRE(t0.original_destinations.size() == 2);
+    CHECK(t0.original_destinations[0] == "P:\\Backups");
+    CHECK(t0.original_destinations[1] == "\\\\server5\\backup");
+    CHECK(t0.task.schedule.kind == aoni::ScheduleKind::Daily);
+    CHECK(t0.task.schedule.hour == 18);
+    CHECK(t0.task.schedule.minute == 0);
+    REQUIRE(t0.task.pre_hooks.size() == 1);
+    CHECK(t0.task.pre_hooks[0].cancel_on_error == false);
+    CHECK(t0.task.pre_hooks[0].command == "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    CHECK(t0.task.pre_hooks[0].args.size() >= 4);
+    REQUIRE(t0.task.post_hooks.size() == 1);
+    CHECK(t0.task.post_hooks[0].skip_on_error == true);
+
+    // Task 1: AppData
+    const auto& t1 = res.tasks[1];
+    CHECK(t1.task.name == "AppData");
+    CHECK(t1.task.use_vss == true);
+    CHECK(t1.task.schedule.kind == aoni::ScheduleKind::Weekly);
+    CHECK(t1.task.schedule.hour == 20);
+    CHECK(t1.task.schedule.minute == 0);
+    CHECK(t1.task.schedule.days == std::vector<int>{6});
+    REQUIRE(t1.task.excludes.size() == 2);
+    CHECK(t1.task.excludes[0] == "C:\\Users\\demo\\AppData\\Local\\Temp");
+    CHECK(t1.task.excludes[1] == "C:\\Users\\demo\\AppData\\Roaming\\SoftVelocity");
+
+    // Task 2: MariaDB (SFTP source)
+    const auto& t2 = res.tasks[2];
+    CHECK(t2.task.name == "MariaDB");
+    CHECK(t2.task.use_vss == false);
+    CHECK(t2.task.sources.empty());
+    CHECK(t2.task.schedule.kind == aoni::ScheduleKind::Daily);
+    CHECK(t2.task.schedule.hour == 3);
+    CHECK(t2.task.schedule.minute == 0);
+    bool saw_sftp_warn = false;
+    for (const auto& w : t2.warnings) {
+        if (w.find("sftp://192.168.1.7/MariaDB") != std::string::npos) saw_sftp_warn = true;
+    }
+    CHECK(saw_sftp_warn);
+}
