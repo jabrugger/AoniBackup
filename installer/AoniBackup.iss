@@ -82,6 +82,8 @@ Filename: "{app}\{#MyCliExeName}"; Parameters: "service-uninstall"; RunOnceId: "
 [Code]
 var
   ModePage: TInputOptionWizardPage;
+  IsUpgrade: Boolean;
+  HasExplicitModeSwitch: Boolean;
 
 function HasCmdSwitch(const SwitchName: String): Boolean;
 var
@@ -98,8 +100,33 @@ begin
   end;
 end;
 
+function IsExistingInstall: Boolean;
+begin
+  Result := RegKeyExists(
+    HKLM,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B4E7F1C2-9A3D-4F6B-8C21-5A0D9E7C4B12}_is1'
+  );
+end;
+
+function IsServiceCurrentlyInstalled: Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := Exec(
+    ExpandConstant('{sys}\sc.exe'),
+    'query AoniBackupService',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ResultCode
+  ) and (ResultCode = 0);
+end;
+
 procedure InitializeWizard;
 begin
+  IsUpgrade := IsExistingInstall;
+  HasExplicitModeSwitch := HasCmdSwitch('/APPMODE') or HasCmdSwitch('/SERVICEMODE');
+
   ModePage := CreateInputOptionPage(
     wpSelectDir,
     'Modo de ejecución',
@@ -113,8 +140,22 @@ begin
 
   if HasCmdSwitch('/APPMODE') then
     ModePage.SelectedValueIndex := 1
+  else if HasCmdSwitch('/SERVICEMODE') then
+    ModePage.SelectedValueIndex := 0
+  else if IsUpgrade then
+  begin
+    if IsServiceCurrentlyInstalled then
+      ModePage.SelectedValueIndex := 0
+    else
+      ModePage.SelectedValueIndex := 1;
+  end
   else
     ModePage.SelectedValueIndex := 0;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (ModePage <> nil) and (PageID = ModePage.ID) and IsUpgrade and (not HasExplicitModeSwitch);
 end;
 
 function IsServiceMode: Boolean;
@@ -135,6 +176,9 @@ begin
     ModeText := 'Servicio de Windows (AoniBackupService)'
   else
     ModeText := 'Modo Aplicación (bandeja del sistema)';
+
+  if IsUpgrade and (not HasExplicitModeSwitch) then
+    ModeText := ModeText + ' — se mantiene el modo actual';
 
   Result := Result + 'Modo de ejecución:' + NewLine + Space + ModeText + NewLine + NewLine;
 
