@@ -230,7 +230,7 @@ struct MainApp {
     NOTIFYICONDATAW nid{};
     bool tray_added = false;
     bool allow_exit = false;
-    std::atomic<int> busy_restores{0};
+    std::atomic<int> busy_operations{0};
     std::atomic<bool> stop_scheduler{false};
     std::thread scheduler_thread;
 
@@ -1853,6 +1853,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     app->set_status(sample_data
                         ? "Verificando integridad y 10% de bloques de \"" + rname + "\"..."
                         : "Verificando integridad de \"" + rname + "\"...");
+                    ++app->busy_operations;
                     std::thread([app, hwnd, rid, rname, sample_data]() {
                         try {
                             auto repo = app->get_or_open_repo_cached(rid, true);
@@ -1873,6 +1874,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             std::string err = ex.what();
                             post_ui(hwnd, [app, err]() { app->set_status("Error al verificar: " + err); });
                         }
+                        --app->busy_operations;
                     }).detach();
                 }
             } else if (id == ID_BTN_DEST_KEY) {
@@ -1883,6 +1885,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     std::string rid = app->repos[static_cast<size_t>(sel)].id;
                     std::string rname = app->repos[static_cast<size_t>(sel)].name;
                     app->set_status("Compactando packs fragmentados en \"" + rname + "\"...");
+                    ++app->busy_operations;
                     std::thread([app, hwnd, rid, rname]() {
                         try {
                             auto repo = app->get_or_open_repo_cached(rid, true);
@@ -1903,6 +1906,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             std::string err = ex.what();
                             post_ui(hwnd, [app, err]() { app->set_status("Error al compactar: " + err); });
                         }
+                        --app->busy_operations;
                     }).detach();
                 }
             } else if (id == ID_BTN_DEST_DEL) {
@@ -2016,7 +2020,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             ? "sobrescribiendo todo"
                             : ((overwrite == aoni::RestoreOverwrite::IfChanged) ? "solo modificados" : "sin sobrescribir");
                         app->set_status(std::string("Restaurando archivos (") + mode_lbl + ")...");
-                        ++app->busy_restores;
+                        ++app->busy_operations;
                         std::thread([app, hwnd, rid, sid, sub, dpath, overwrite, mode_lbl]() {
                             try {
                                 auto repo = app->get_or_open_repo_cached(rid, false);
@@ -2029,7 +2033,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 std::string err = ex.what();
                                 post_ui(hwnd, [app, err]() { app->set_status("Error al restaurar: " + err); });
                             }
-                            --app->busy_restores;
+                            --app->busy_operations;
                         }).detach();
                     }
                 }
@@ -2169,7 +2173,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (app && !app->allow_exit) {
-                bool busy = app->busy_restores > 0;
+                bool busy = app->busy_operations > 0;
                 if (!busy && !app->service_running_cached) {
                     std::lock_guard<std::mutex> lk(app->active_mu);
                     busy = !app->active_task_ids.empty();
