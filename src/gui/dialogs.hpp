@@ -42,8 +42,10 @@ struct NewRepoFormResult {
 /// Modal dialog to add a generic storage destination (Local/USB, SMB/UNC, Cloud mounted).
 std::optional<NewRepoFormResult> show_add_repo_dialog(HWND owner, HFONT font);
 
-/// Modal dialog displaying the newly generated Recovery Key with Copy button.
-void show_recovery_key_dialog(HWND owner, HFONT font, const std::string& repo_name, const std::string& key);
+/// Modal dialog displaying a destination's Recovery Key with Copy button.
+/// `newly_created` selects the text shown right after creating a destination vs. viewing it later.
+void show_recovery_key_dialog(
+    HWND owner, HFONT font, const std::string& repo_name, const std::string& key, bool newly_created = true);
 
 /// Modal dialog to configure Pre-backup and Post-backup hooks (commands, args, exit code 2 = partial).
 bool show_hooks_editor_dialog(

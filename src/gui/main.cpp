@@ -107,6 +107,7 @@ enum ControlIds : int {
     ID_BTN_DEST_CHECK_SAMPLE = 1405,
     ID_BTN_DEST_COMPACT = 1406,
     ID_BTN_DEST_DEL = 1403,
+    ID_BTN_DEST_KEY = 1407,
     ID_LV_DESTS = 1404,
 
     // Tray menu
@@ -281,6 +282,7 @@ struct MainApp {
 
     // Destinations view
     HWND btn_dest_new = nullptr, btn_dest_check = nullptr, btn_dest_check_sample = nullptr, btn_dest_compact = nullptr, btn_dest_del = nullptr;
+    HWND btn_dest_key = nullptr;
     HWND lv_dests = nullptr;
 
     ViewMode view_mode = ViewMode::Dashboard;
@@ -905,6 +907,60 @@ struct MainApp {
         }).detach();
     }
 
+    // Asks Windows for administrator consent before revealing a secret. This protects against
+    // casual access to an open session; it is not a boundary against code running as this user.
+    bool confirm_admin_consent() {
+        if (aoni::is_process_elevated()) {
+            return MessageBoxW(
+                hwnd, L"Se va a mostrar la Recovery Key en pantalla. ¿Continuar?",
+                L"AoniBackup", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+        }
+        wchar_t self_buf[MAX_PATH]{};
+        DWORD len = GetModuleFileNameW(nullptr, self_buf, MAX_PATH);
+        if (len == 0 || len >= MAX_PATH) return false;
+        fs::path aoni_cli = fs::path(self_buf).parent_path() / L"aoni.exe";
+        if (!fs::exists(aoni_cli)) {
+            set_status("No se encontró aoni.exe junto a AoniBackup.exe.");
+            return false;
+        }
+        SHELLEXECUTEINFOW sei{sizeof(sei)};
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.hwnd = hwnd;
+        sei.lpVerb = L"runas";
+        sei.lpFile = aoni_cli.c_str();
+        sei.lpParameters = L"confirm-admin";
+        sei.nShow = SW_HIDE;
+        if (!ShellExecuteExW(&sei) || !sei.hProcess) return false;
+        DWORD code = 1;
+        if (WaitForSingleObject(sei.hProcess, 15000) == WAIT_OBJECT_0) {
+            GetExitCodeProcess(sei.hProcess, &code);
+        }
+        CloseHandle(sei.hProcess);
+        return code == 0;
+    }
+
+    void show_destination_key() {
+        int sel = ListView_GetNextItem(lv_dests, -1, LVNI_SELECTED);
+        if (sel < 0 || static_cast<size_t>(sel) >= repos.size()) {
+            set_status("Seleccioná un destino para ver su Recovery Key.");
+            return;
+        }
+        const std::string rid = repos[static_cast<size_t>(sel)].id;
+        const std::string rname = repos[static_cast<size_t>(sel)].name;
+        if (!confirm_admin_consent()) {
+            set_status("No se mostró la Recovery Key: falta la confirmación de administrador.");
+            return;
+        }
+        try {
+            auto creds = aoni::create_default_credential_store();
+            std::string key = creds->get_repo_key(rid);
+            aoni::gui::show_recovery_key_dialog(hwnd, font_ui, rname, key, false);
+            SecureZeroMemory(key.data(), key.size());
+        } catch (const std::exception& ex) {
+            MessageBoxW(hwnd, aoni::utf8_to_wide(ex.what()).c_str(), L"Recovery Key no disponible", MB_ICONERROR);
+        }
+    }
+
     std::optional<aoni::RepositoryConfig> create_repo_flow(HWND parent_win) {
         auto form = aoni::gui::show_add_repo_dialog(parent_win, font_ui);
         if (!form) return std::nullopt;
@@ -975,7 +1031,7 @@ struct MainApp {
         show(lv_exp_snaps, m_exp); show(edit_exp_search, m_exp); show(lv_exp_files, m_exp); show(edit_exp_preview, m_exp);
 
         show(btn_dest_new, m_dst); show(btn_dest_check, m_dst); show(btn_dest_check_sample, m_dst);
-        show(btn_dest_compact, m_dst); show(btn_dest_del, m_dst); show(lv_dests, m_dst);
+        show(btn_dest_compact, m_dst); show(btn_dest_del, m_dst); show(btn_dest_key, m_dst); show(lv_dests, m_dst);
 
         if (m_exp) {
             if (const auto* t = find_selected_task(); t && !t->repository_ids.empty()) {
@@ -1106,7 +1162,8 @@ struct MainApp {
         MoveWindow(btn_dest_check, rx + 142, ry, 148, 30, TRUE);
         MoveWindow(btn_dest_check_sample, rx + 298, ry, 152, 30, TRUE);
         MoveWindow(btn_dest_compact, rx + 458, ry, 108, 30, TRUE);
-        MoveWindow(btn_dest_del, rx + 574, ry, 84, 30, TRUE);
+        MoveWindow(btn_dest_key, rx + 574, ry, 140, 30, TRUE);
+        MoveWindow(btn_dest_del, rx + 722, ry, 84, 30, TRUE);
         MoveWindow(lv_dests, rx, ry + 38, rw, rh - 38, TRUE);
 
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1776,6 +1833,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         }
                     }).detach();
                 }
+            } else if (id == ID_BTN_DEST_KEY) {
+                app->show_destination_key();
             } else if (id == ID_BTN_DEST_COMPACT) {
                 int sel = ListView_GetNextItem(app->lv_dests, -1, LVNI_SELECTED);
                 if (sel >= 0 && static_cast<size_t>(sel) < app->repos.size()) {
@@ -2251,6 +2310,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.btn_dest_check_sample = make_btn(L"Verificar 10% (datos)", ID_BTN_DEST_CHECK_SAMPLE);
     app.btn_dest_compact = make_btn(L"Compactar", ID_BTN_DEST_COMPACT);
     app.btn_dest_del = make_btn(L"Quitar", ID_BTN_DEST_DEL);
+    app.btn_dest_key = make_btn(L"Ver Recovery Key", ID_BTN_DEST_KEY);
     app.lv_dests = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_DESTS), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_dests, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     lv_add_col(app.lv_dests, 0, L"Nombre", 150);

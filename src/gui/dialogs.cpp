@@ -470,7 +470,8 @@ LRESULT CALLBACK rec_key_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 } // namespace
 
-void show_recovery_key_dialog(HWND owner, HFONT font, const std::string& repo_name, const std::string& key) {
+void show_recovery_key_dialog(
+    HWND owner, HFONT font, const std::string& repo_name, const std::string& key, bool newly_created) {
     static bool reg = false;
     if (!reg) {
         WNDCLASSW wc{};
@@ -486,14 +487,17 @@ void show_recovery_key_dialog(HWND owner, HFONT font, const std::string& repo_na
     RecKeyState st;
     st.key = key;
     HWND dlg = CreateWindowExW(
-        WS_EX_DLGMODALFRAME, L"AoniRecKeyDlg", L"Guardá tu Recovery Key",
+        WS_EX_DLGMODALFRAME, L"AoniRecKeyDlg", newly_created ? L"Guardá tu Recovery Key" : L"Recovery Key",
         WS_POPUP | WS_CAPTION | WS_SYSMENU,
         0, 0, 560, 220, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
     SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
 
     std::wstring msg = L"El destino \"" + utf8_to_wide(repo_name) +
-        L"\" quedó cifrado con AES-256-GCM y su clave ya se guardó en Windows Credential Manager. "
-        L"Copiá esta Recovery Key en un lugar seguro para recuperar tus backups desde otro equipo:";
+        (newly_created
+            ? L"\" quedó cifrado y su clave ya se guardó en este equipo. "
+              L"Copiá esta Recovery Key en un lugar seguro para recuperar tus backups desde otro equipo:"
+            : L"\" se abre con esta clave. Quien la tenga y acceda al destino puede leer los backups. "
+              L"Guardala en un lugar seguro, fuera de este equipo:");
     CreateWindowW(L"STATIC", msg.c_str(), WS_CHILD | WS_VISIBLE, 16, 14, 512, 52, dlg, nullptr, nullptr, nullptr);
 
     CreateWindowExW(

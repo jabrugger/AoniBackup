@@ -5,6 +5,7 @@
 #include "core/runner.hpp"
 #include "core/service.hpp"
 #include "core/store.hpp"
+#include "core/vss.hpp"
 
 #include <windows.h>
 
@@ -261,6 +262,10 @@ int main(int argc, char** argv) {
             aoni::stop_service();
             std::cout << "Servicio AoniBackupService detenido.\n";
             return 0;
+        }
+        // No-op used by the GUI: launching it with "runas" makes Windows ask for admin consent.
+        if (cmd == "confirm-admin") {
+            return aoni::is_process_elevated() ? 0 : 1;
         }
         if (cmd == "service-status") {
             auto st = aoni::query_service_state();
