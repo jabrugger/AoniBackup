@@ -74,6 +74,7 @@ TEST_CASE("service_security_acls_and_integrity") {
     }
 
     auto store = aoni::Store::open_in_memory();
+    disable_test_notifications(store);
     aoni::MemoryCredentialStore creds;
     auto [rcfg, _] = aoni::register_repository(store, creds, "IntRepo", aoni::wide_to_utf8(repo_dir.wstring()), 3);
 
@@ -175,6 +176,7 @@ TEST_CASE("multi_destination_e2e") {
     }
 
     auto store = aoni::Store::open_in_memory();
+    disable_test_notifications(store);
     aoni::MemoryCredentialStore creds;
 
     auto [repo_a, key_a] = aoni::register_repository(store, creds, "DestA", aoni::wide_to_utf8(repo_a_dir.wstring()), 3, 1024);
@@ -496,6 +498,7 @@ TEST_CASE("partial backup updates snapshot_id and tree_id after tagging") {
     }
 
     auto store = aoni::Store::open_in_memory();
+    disable_test_notifications(store);
     aoni::MemoryCredentialStore creds;
     auto [rcfg, _] = aoni::register_repository(store, creds, "PartialRepo", aoni::wide_to_utf8(repo_dir.wstring()), 3);
 
@@ -609,6 +612,7 @@ TEST_CASE("backup succeeds when auto_prune fails without double counting") {
     }
 
     auto pstore = aoni::Store::open_in_memory();
+    disable_test_notifications(pstore);
     aoni::MemoryCredentialStore pcreds;
     auto [prcfg, pkey] = aoni::register_repository(pstore, pcreds, "PruneRepo", aoni::wide_to_utf8(p_repo.wstring()), 3);
     (void)pkey;

@@ -2,6 +2,8 @@
 
 #include "core/crypto.hpp"
 #include "core/models.hpp"
+#include "core/notify.hpp"
+#include "core/store.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -45,4 +47,18 @@ inline std::string http_request_loopback(uint16_t port, const std::string& raw_r
     }
     closesocket(s);
     return resp;
+}
+
+inline void disable_test_notifications(aoni::Store& store) {
+    aoni::NotificationConfig ncfg;
+    ncfg.desktop_toast = false;
+    ncfg.level = aoni::NotifyLevel::Never;
+    ncfg.webhook_enabled = false;
+    ncfg.webhook_url.clear();
+    ncfg.webhook_auth_header.clear();
+    aoni::save_notification_config(store, ncfg);
+    auto check = aoni::load_notification_config(store);
+    REQUIRE(!check.desktop_toast);
+    REQUIRE(!check.webhook_enabled);
+    REQUIRE(check.level == aoni::NotifyLevel::Never);
 }

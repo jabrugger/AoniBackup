@@ -54,6 +54,7 @@ TEST_CASE("service_vault_and_ipc") {
         std::string task_id;
         {
             aoni::Store store(db_path);
+            disable_test_notifications(store);
             auto [rcfg, _] = aoni::register_repository(
                 store, *svc_creds_ptr, "SvcRepo", aoni::wide_to_utf8(repo_dir.wstring()), 1);
             aoni::TaskConfig t;
