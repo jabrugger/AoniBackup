@@ -7,6 +7,7 @@
 #include <objidl.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <iomanip>
 #include <sstream>
@@ -286,6 +287,88 @@ inline void paint_sparkline_cell(
         FillRect(dc, &sq, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
         x += box_w + gap;
     }
+}
+
+inline void paint_theme_toggle_button(
+    const DRAWITEMSTRUCT& dis,
+    const UiPalette& pal,
+    bool dark_mode,
+    HFONT font_ui) {
+    HDC dc = dis.hDC;
+    RECT rc = dis.rcItem;
+    bool disabled = (dis.itemState & ODS_DISABLED) != 0;
+    bool pressed = (dis.itemState & ODS_SELECTED) != 0;
+    bool hovered = !disabled && is_flat_btn_hovered(dis.hwndItem);
+
+    SetDCBrushColor(dc, pal.topbar_bg);
+    FillRect(dc, &rc, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+
+    COLORREF fill = hovered ? pal.sidebar_hover : pal.topbar_bg;
+    COLORREF stroke = pal.topbar_border;
+    COLORREF text_col = hovered ? RGB(255, 255, 255) : pal.sidebar_ink;
+
+    RECT box = rc;
+    box.left += 1; box.right -= 1; box.top += 1; box.bottom -= 1;
+    HBRUSH br = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, 1, hovered ? stroke : fill);
+    HGDIOBJ old_br = SelectObject(dc, br);
+    HGDIOBJ old_pen = SelectObject(dc, pen);
+    RoundRect(dc, box.left, box.top, box.right, box.bottom, 5, 5);
+    SelectObject(dc, old_br);
+    SelectObject(dc, old_pen);
+    DeleteObject(br);
+    DeleteObject(pen);
+
+    const wchar_t* label = dark_mode ? L"Claro" : L"Oscuro";
+    const int label_len = static_cast<int>(wcslen(label));
+
+    HGDIOBJ old_f = SelectObject(dc, font_ui);
+    SIZE sz{};
+    GetTextExtentPoint32W(dc, label, label_len, &sz);
+
+    const int icon_sz = 14;
+    const int gap = 6;
+    const int content_w = icon_sz + gap + sz.cx;
+    const int btn_w = rc.right - rc.left;
+    const int btn_h = rc.bottom - rc.top;
+    const int y_off = (pressed && !disabled) ? 1 : 0;
+    const int start_x = rc.left + std::max(4, (btn_w - content_w) / 2);
+    const Gdiplus::REAL ic_x = static_cast<Gdiplus::REAL>(start_x) + 7.0f;
+    const Gdiplus::REAL ic_y = static_cast<Gdiplus::REAL>(rc.top + btn_h / 2 + y_off);
+
+    {
+        Gdiplus::Graphics g(dc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        Gdiplus::SolidBrush fg_br(detail::to_gp(text_col));
+        if (!dark_mode) {
+            // Crescent moon: outer disc minus offset background disc
+            const Gdiplus::REAL d = 11.0f;
+            const Gdiplus::REAL d2 = 9.6f;
+            Gdiplus::SolidBrush bg_cut(detail::to_gp(fill));
+            g.FillEllipse(&fg_br, ic_x - d * 0.5f, ic_y - d * 0.5f, d, d);
+            g.FillEllipse(&bg_cut, ic_x - d2 * 0.5f + 3.6f, ic_y - d2 * 0.5f - 1.8f, d2, d2);
+        } else {
+            // Sun: center disc + 8 rounded radial rays
+            const Gdiplus::REAL cd = 5.4f;
+            g.FillEllipse(&fg_br, ic_x - cd * 0.5f, ic_y - cd * 0.5f, cd, cd);
+            Gdiplus::Pen ray_pen(detail::to_gp(text_col), 1.3f);
+            ray_pen.SetStartCap(Gdiplus::LineCapRound);
+            ray_pen.SetEndCap(Gdiplus::LineCapRound);
+            constexpr float kPi = 3.14159265f;
+            for (int i = 0; i < 8; ++i) {
+                float a = static_cast<float>(i) * (kPi * 0.25f);
+                float ca = std::cosf(a);
+                float sa = std::sinf(a);
+                g.DrawLine(&ray_pen, ic_x + ca * 4.3f, ic_y + sa * 4.3f, ic_x + ca * 6.4f, ic_y + sa * 6.4f);
+            }
+        }
+    }
+
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, text_col);
+    RECT txt_rc{start_x + icon_sz + gap, rc.top + y_off, rc.right - 2, rc.bottom + y_off};
+    DrawTextW(dc, label, label_len, &txt_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, old_f);
 }
 
 } // namespace aoni::gui

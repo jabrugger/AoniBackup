@@ -1016,7 +1016,10 @@ struct MainApp {
         br_surface = CreateSolidBrush(pal.surface);
 
         aoni::gui::apply_dwm_window_theme(hwnd, dark, pal);
-        if (btn_theme) SetWindowTextW(btn_theme, dark ? L"☀ Claro" : L"☾ Oscuro");
+        if (btn_theme) {
+            SetWindowTextW(btn_theme, dark ? L"Claro" : L"Oscuro");
+            InvalidateRect(btn_theme, nullptr, FALSE);
+        }
 
         const wchar_t* lv_theme = dark ? L"DarkMode_Explorer" : L"Explorer";
         HWND lvs[] = {lv_tasks, lv_runs, lv_exp_snaps, lv_exp_files, lv_dests};
@@ -1472,7 +1475,10 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 var = FlatBtnVariant::SidebarItem;
             } else if (id == ID_BTN_SERVICE) {
                 var = app->service_running_cached ? FlatBtnVariant::TopBarPrimary : FlatBtnVariant::TopBarGhost;
-            } else if (id == ID_BTN_AUTOSTART || id == ID_BTN_THEME) {
+            } else if (id == ID_BTN_THEME) {
+                aoni::gui::paint_theme_toggle_button(*dis, app->pal, app->dark_mode, app->font_ui);
+                return TRUE;
+            } else if (id == ID_BTN_AUTOSTART) {
                 var = FlatBtnVariant::TopBarGhost;
             } else if (id == ID_BTN_TASK_NEW || id == ID_BTN_DEST_NEW || id == ID_BTN_EXP_NEWREPO) {
                 var = FlatBtnVariant::Primary;
@@ -2297,7 +2303,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.btn_service = make_btn(app.service_running_cached ? L"● Servicio activo" : L"Servicio", ID_BTN_SERVICE, WS_VISIBLE);
     app.autostart_enabled = aoni::gui::get_autostart();
     app.btn_autostart = make_btn(app.autostart_enabled ? L"☑ Inicio automático" : L"☐ Inicio automático", ID_BTN_AUTOSTART, WS_VISIBLE);
-    app.btn_theme = make_btn(L"☾ Oscuro", ID_BTN_THEME, WS_VISIBLE);
+    app.btn_theme = make_btn(L"Oscuro", ID_BTN_THEME, WS_VISIBLE);
 
     // 2. Left Dark Sidebar Navigation
     app.btn_nav_dash = make_btn(L"Panel de tareas", ID_BTN_NAV_DASH, WS_VISIBLE);
@@ -2312,7 +2318,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.btn_notifications = make_btn(L"Notificaciones...", ID_BTN_NOTIFICATIONS, WS_VISIBLE);
 
     // 3. Bottom Status Bar
-    app.status_bar = CreateWindowW(L"STATIC", L"  Planificador activo · Cerrar minimiza a la bandeja · Ctrl+D tema · Ctrl+F explorador", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 100, 24, app.hwnd, nullptr, hinst, nullptr);
+    const wchar_t* initial_status = aoni::is_service_installed()
+        ? L"  Modo servicio · El monitor de bandeja sigue activo al cerrar · Ctrl+D tema · Ctrl+F explorador"
+        : L"  Planificador activo · Cerrar minimiza a la bandeja · Ctrl+D tema · Ctrl+F explorador";
+    app.status_bar = CreateWindowW(L"STATIC", initial_status, WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 100, 24, app.hwnd, nullptr, hinst, nullptr);
     app.status_counters = CreateWindowW(L"STATIC", L"Tareas: 0  ·  En curso: 0", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE | SS_RIGHT, 0, 0, 178, 24, app.hwnd, nullptr, hinst, nullptr);
     app.progress_bar = CreateWindowW(PROGRESS_CLASSW, L"", WS_CHILD | PBS_SMOOTH, 0, 0, 100, 18, app.hwnd, nullptr, hinst, nullptr);
     SendMessageW(app.progress_bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
