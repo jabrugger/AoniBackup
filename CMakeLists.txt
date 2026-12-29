@@ -67,6 +67,7 @@ add_library(aoni_core STATIC
     src/core/notify.cpp
     src/core/dashboard.cpp
     src/core/monitor.cpp
+    src/core/autostart.cpp
 )
 target_include_directories(aoni_core PUBLIC src)
 target_link_libraries(aoni_core PUBLIC
@@ -118,6 +119,7 @@ add_executable(aoni_tests
     tests/test_webdav_vss.cpp
     tests/test_dashboard.cpp
     tests/test_monitor.cpp
+    tests/test_autostart.cpp
 )
 target_include_directories(aoni_tests PRIVATE tests)
 target_compile_definitions(aoni_tests PRIVATE AONI_SOURCE_DIR="${CMAKE_SOURCE_DIR}")

@@ -1,3 +1,4 @@
+#include "core/autostart.hpp"
 #include "core/crypto.hpp"
 #include "core/importers.hpp"
 #include "core/models.hpp"
@@ -242,14 +243,26 @@ int main(int argc, char** argv) {
             if (len == 0 || len >= MAX_PATH) {
                 throw std::runtime_error("No se pudo obtener la ruta de aoni.exe");
             }
-            std::string acct = argc >= 3 ? argv[2] : "";
-            std::string pass = argc >= 4 ? argv[3] : "";
+            // "--tray-monitor" (used by the GUI) also registers the monitor at logon.
+            const bool tray_monitor = argc >= 3 && std::string(argv[argc - 1]) == "--tray-monitor";
+            const int n = tray_monitor ? argc - 1 : argc;
+            std::string acct = n >= 3 ? argv[2] : "";
+            std::string pass = n >= 4 ? argv[3] : "";
             aoni::install_service(fs::path(self_buf), acct, pass);
+            if (tray_monitor) {
+                const fs::path gui = fs::path(self_buf).parent_path() / L"AoniBackup.exe";
+                if (!aoni::set_autostart_entry(true, true, gui.wstring())) {
+                    std::cout << "Aviso: no se pudo registrar el monitor de bandeja.\n";
+                }
+            }
             std::cout << "Servicio AoniBackupService instalado e iniciado.\n";
             return 0;
         }
         if (cmd == "service-uninstall") {
             aoni::uninstall_service();
+            if (argc >= 3 && std::string(argv[2]) == "--tray-monitor") {
+                aoni::set_autostart_entry(true, false, L"");
+            }
             std::cout << "Servicio AoniBackupService desinstalado.\n";
             return 0;
         }

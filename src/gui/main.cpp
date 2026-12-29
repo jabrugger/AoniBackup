@@ -1,3 +1,4 @@
+#include "core/autostart.hpp"
 #include "core/crypto.hpp"
 #include "core/dashboard.hpp"
 #include "core/importers.hpp"
@@ -229,6 +230,7 @@ struct MainApp {
     NOTIFYICONDATAW nid{};
     bool tray_added = false;
     bool allow_exit = false;
+    std::atomic<int> busy_restores{0};
     std::atomic<bool> stop_scheduler{false};
     std::thread scheduler_thread;
 
@@ -727,6 +729,15 @@ struct MainApp {
 
     void open_file_ephemeral_async(const std::string& file_path) {
         if (exp_repo_id.empty() || exp_snap_id.empty()) return;
+        // Opening from an elevated window would run the document's program as administrator.
+        if (aoni::is_process_elevated()) {
+            MessageBoxW(
+                hwnd,
+                L"AoniBackup está abierto como administrador, así que el archivo se abriría con esos permisos.\n\n"
+                L"Usá \"Restaurar selección\" y abrilo desde la carpeta donde lo restaures.",
+                L"AoniBackup", MB_ICONINFORMATION);
+            return;
+        }
         std::string rid = exp_repo_id, sid = exp_snap_id;
         set_status("Abriendo archivo sin extraer el backup...");
         HWND h = hwnd;
@@ -768,7 +779,13 @@ struct MainApp {
         sei.hwnd = hwnd;
         sei.lpVerb = L"runas";
         sei.lpFile = aoni_cli.c_str();
-        sei.lpParameters = verb_arg;
+        const std::wstring verb = verb_arg;
+        const bool installing = verb == L"service-install";
+        const bool uninstalling = verb == L"service-uninstall";
+        const bool had_autostart = aoni::gui::get_autostart();
+        // The elevated CLI adds or removes the monitor's machine-wide logon entry.
+        const std::wstring params = installing || uninstalling ? verb + L" --tray-monitor" : verb;
+        sei.lpParameters = params.c_str();
         sei.nShow = SW_HIDE;
         if (!ShellExecuteExW(&sei)) {
             set_status("Acción de servicio cancelada.");
@@ -777,15 +794,21 @@ struct MainApp {
         set_status(label + "...");
         HANDLE proc = sei.hProcess;
         HWND h = hwnd;
-        std::thread([this, h, proc, label]() {
+        std::thread([this, h, proc, label, installing, uninstalling, had_autostart]() {
             if (proc) {
                 WaitForSingleObject(proc, 25000);
                 DWORD exit_code = 1;
                 GetExitCodeProcess(proc, &exit_code);
                 CloseHandle(proc);
                 bool running_now = aoni::is_service_running();
-                post_ui(h, [this, running_now, exit_code, label]() {
+                post_ui(h, [this, running_now, exit_code, label, installing, uninstalling, had_autostart]() {
                     refresh_service_button_ui(running_now);
+                    if (installing || uninstalling) {
+                        // Keep the user's "start at logon" choice across the mode change.
+                        if (exit_code == 0 && uninstalling && had_autostart) aoni::gui::set_autostart(true);
+                        sync_tray();
+                        refresh_autostart_button();
+                    }
                     reload_db();
                     if (exit_code == 0) set_status(label + " — OK.");
                     else set_status(label + " — error (código " + std::to_string(exit_code) + ").");
@@ -1168,6 +1191,24 @@ struct MainApp {
         MoveWindow(lv_dests, rx, ry + 38, rw, rh - 38, TRUE);
 
         InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    // In service mode the unprivileged monitor owns the tray: this (elevated) window has
+    // no icon and closing it ends the process.
+    void sync_tray() {
+        const bool want = !aoni::is_service_installed();
+        if (want && !tray_added) {
+            setup_tray();
+        } else if (!want && tray_added) {
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+            tray_added = false;
+        }
+    }
+
+    void refresh_autostart_button() {
+        autostart_enabled = aoni::gui::get_autostart();
+        SetWindowTextW(btn_autostart, autostart_enabled ? L"☑ Inicio automático" : L"☐ Inicio automático");
+        InvalidateRect(btn_autostart, nullptr, FALSE);
     }
 
     void setup_tray() {
@@ -1975,6 +2016,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             ? "sobrescribiendo todo"
                             : ((overwrite == aoni::RestoreOverwrite::IfChanged) ? "solo modificados" : "sin sobrescribir");
                         app->set_status(std::string("Restaurando archivos (") + mode_lbl + ")...");
+                        ++app->busy_restores;
                         std::thread([app, hwnd, rid, sid, sub, dpath, overwrite, mode_lbl]() {
                             try {
                                 auto repo = app->get_or_open_repo_cached(rid, false);
@@ -1987,6 +2029,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 std::string err = ex.what();
                                 post_ui(hwnd, [app, err]() { app->set_status("Error al restaurar: " + err); });
                             }
+                            --app->busy_restores;
                         }).detach();
                     }
                 }
@@ -2125,6 +2168,18 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ShowWindow(hwnd, SW_HIDE);
                 return 0;
             }
+            if (app && !app->allow_exit) {
+                bool busy = app->busy_restores > 0;
+                if (!busy && !app->service_running_cached) {
+                    std::lock_guard<std::mutex> lk(app->active_mu);
+                    busy = !app->active_task_ids.empty();
+                }
+                if (busy && MessageBoxW(
+                        hwnd, L"Hay una operación en curso y se va a interrumpir. ¿Cerrar igual?",
+                        L"AoniBackup", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+                    return 0;
+                }
+            }
             DestroyWindow(hwnd);
             return 0;
 
@@ -2148,9 +2203,16 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     const std::wstring args = cmdline ? cmdline : L"";
+    // In service mode the logon entry only needs the monitor, elevated or not.
+    if (args.find(L"--minimized") != std::wstring::npos && aoni::is_service_installed()) {
+        return aoni::gui::run_tray_monitor(hinst);
+    }
     // Used by the installer, run as the logged-on user so the entry lands in their profile.
     if (args.find(L"--enable-autostart") != std::wstring::npos) {
-        return aoni::gui::set_autostart(true) ? 0 : 1;
+        wchar_t exe[MAX_PATH]{};
+        DWORD len = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        if (len == 0 || len >= MAX_PATH) return 1;
+        return aoni::set_autostart_entry(false, true, exe) ? 0 : 1;
     }
     if (args.find(L"--monitor") != std::wstring::npos) {
         return aoni::is_service_installed() ? aoni::gui::run_tray_monitor(hinst) : 0;
@@ -2159,9 +2221,6 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     // In Service Mode, %ProgramData%\AoniBackup and the service Named Pipe are restricted
     // to SYSTEM + Administrators to prevent local privilege escalation via hooks/keys.
     if (aoni::is_service_installed() && !aoni::is_process_elevated()) {
-        if (args.find(L"--minimized") != std::wstring::npos) {
-            return aoni::gui::run_tray_monitor(hinst); // the service runs the backups
-        }
         int ans = MessageBoxW(
             nullptr,
             L"AoniBackup está instalado en modo Servicio de Windows.\n\n"
@@ -2336,7 +2395,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     SendMessageW(app.edit_exp_preview, WM_SETFONT, reinterpret_cast<WPARAM>(app.font_mono), TRUE);
     SendMessageW(app.edit_run_logs, WM_SETFONT, reinterpret_cast<WPARAM>(app.font_mono), TRUE);
 
-    app.setup_tray();
+    app.sync_tray();
     app.apply_theme(aoni::gui::get_dark_mode());
     app.reload_db();
     app.set_view_mode(ViewMode::Dashboard);

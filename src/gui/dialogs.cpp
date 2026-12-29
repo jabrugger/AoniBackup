@@ -1,4 +1,6 @@
 #include "gui/dialogs.hpp"
+#include "core/autostart.hpp"
+#include "core/service.hpp"
 #include "core/crypto.hpp"
 
 #include <commctrl.h>
@@ -249,34 +251,14 @@ void copy_text_to_clipboard(HWND owner, const std::string& text) {
 }
 
 bool get_autostart() {
-    HKEY hk = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &hk) != ERROR_SUCCESS) {
-        return false;
-    }
-    DWORD type = 0, size = 0;
-    bool exists = (RegQueryValueExW(hk, L"AoniBackup", nullptr, &type, nullptr, &size) == ERROR_SUCCESS);
-    RegCloseKey(hk);
-    return exists;
+    return aoni::autostart_enabled(aoni::is_service_installed());
 }
 
 bool set_autostart(bool enabled) {
-    HKEY hk = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) != ERROR_SUCCESS) {
-        return false;
-    }
-    bool ok = false;
-    if (enabled) {
-        wchar_t exe[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring val = std::wstring(L"\"") + exe + L"\" --minimized";
-        ok = (RegSetValueExW(hk, L"AoniBackup", 0, REG_SZ, reinterpret_cast<const BYTE*>(val.c_str()),
-                             static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
-    } else {
-        LSTATUS st = RegDeleteValueW(hk, L"AoniBackup");
-        ok = (st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND);
-    }
-    RegCloseKey(hk);
-    return ok;
+    wchar_t exe[MAX_PATH]{};
+    DWORD len = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return false;
+    return aoni::set_autostart_entry(aoni::is_service_installed(), enabled, exe);
 }
 
 bool get_dark_mode() {
@@ -500,8 +482,9 @@ void show_recovery_key_dialog(
               L"Guardala en un lugar seguro, fuera de este equipo:");
     CreateWindowW(L"STATIC", msg.c_str(), WS_CHILD | WS_VISIBLE, 16, 14, 512, 52, dlg, nullptr, nullptr, nullptr);
 
+    std::wstring wide_key = utf8_to_wide(key);
     CreateWindowExW(
-        WS_EX_CLIENTEDGE, L"EDIT", utf8_to_wide(key).c_str(),
+        WS_EX_CLIENTEDGE, L"EDIT", wide_key.c_str(),
         WS_CHILD | WS_VISIBLE | ES_READONLY | ES_AUTOHSCROLL,
         16, 74, 512, 26, dlg, nullptr, nullptr, nullptr);
 
@@ -511,6 +494,8 @@ void show_recovery_key_dialog(
     set_font_all(dlg, font);
     center_window(dlg, owner);
     run_modal_loop(dlg, owner, st.running);
+    SecureZeroMemory(wide_key.data(), wide_key.size() * sizeof(wchar_t));
+    SecureZeroMemory(st.key.data(), st.key.size());
 }
 
 // ============================================================================

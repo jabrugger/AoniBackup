@@ -412,6 +412,8 @@ void ServiceEngine::dispatch_task(const std::string& task_id) {
         active_task_ids_.erase(task_id);
         if (active_task_ids_.empty()) {
             progress_ = ServiceProgressInfo{};
+            monitor_.running_task.clear();
+            monitor_.pct = 0;
         }
         ++last_finished_seq_;
         monitor_.last_seq = last_finished_seq_;
@@ -440,6 +442,10 @@ void ServiceEngine::monitor_loop() {
     SECURITY_ATTRIBUTES sa{sizeof(sa), psd, FALSE};
     HANDLE h_stop = static_cast<HANDLE>(stop_event_);
     HANDLE h_io = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!h_io) {
+        if (psd) LocalFree(psd);
+        return;
+    }
 
     auto make_instance = [&](bool first) {
         return CreateNamedPipeW(

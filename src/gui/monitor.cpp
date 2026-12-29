@@ -3,6 +3,7 @@
 
 #include "core/models.hpp"
 #include "core/monitor.hpp"
+#include "core/service.hpp"
 
 #include <shellapi.h>
 
@@ -27,7 +28,12 @@ void add_icon(Monitor& m) {
 }
 
 void poll(Monitor& m) {
-    auto alert = m.tracker.update(read_monitor_status());
+    auto status = read_monitor_status();
+    if (!status && !is_service_installed()) { // switched to app mode
+        DestroyWindow(m.nid.hWnd);
+        return;
+    }
+    auto alert = m.tracker.update(status);
     m.nid.uFlags = NIF_TIP;
     wcsncpy_s(m.nid.szTip, utf8_to_wide(m.tracker.tooltip()).c_str(), _TRUNCATE);
     if (alert) {
