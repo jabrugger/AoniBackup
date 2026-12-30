@@ -1171,6 +1171,79 @@ TEST_CASE("aoniignore works inside source paths with brackets and dollar env var
     fs::remove_all(tmp, ec);
 }
 
+TEST_CASE("list_directory returns direct children lazily including brackets paths") {
+    fs::path tmp = make_temp_dir("list_dir_lazy");
+    fs::path src = tmp / L"src";
+    fs::path brk = src / L"Fotos [2024]";
+    fs::path sub = brk / L"sub";
+    fs::path repo_dir = tmp / L"repo";
+    fs::create_directories(sub);
+
+    auto write_txt = [](const fs::path& p, const std::string& content) {
+        std::ofstream os(p, std::ios::binary | std::ios::trunc);
+        REQUIRE(static_cast<bool>(os));
+        os << content;
+    };
+    write_txt(src / L"root.txt", "root");
+    write_txt(brk / L"foto.txt", "foto");
+    write_txt(sub / L"deep.txt", "deep");
+
+    std::string key = aoni::generate_recovery_key();
+    std::string repo_u8 = aoni::wide_to_utf8(repo_dir.wstring());
+    aoni::AoniRepo::init(repo_u8, key, 1);
+    auto repo = aoni::AoniRepo::open(repo_u8, key, 1);
+    auto b = repo->backup({aoni::wide_to_utf8(src.wstring())}, {}, {}, "T-LAZY", "LazyDir");
+
+    // 1. Root level returns ONLY top-level segments (no '/')
+    auto roots = repo->list_directory(b.snapshot_id, "");
+    REQUIRE(!roots.empty());
+    for (const auto& e : roots) {
+        CHECK(e.path.find('/') == std::string::npos);
+        CHECK(e.is_dir);
+    }
+
+    // 2. Drill down via list_directory until we reach "Fotos [2024]"
+    std::string cur_dir = roots[0].path;
+    bool found_brk = false;
+    for (int depth = 0; depth < 12 && !found_brk; ++depth) {
+        auto children = repo->list_directory(b.snapshot_id, cur_dir);
+        std::string next_dir;
+        for (const auto& c : children) {
+            if (c.is_dir && c.path.ends_with("/Fotos [2024]")) {
+                cur_dir = c.path;
+                found_brk = true;
+                break;
+            }
+            if (c.is_dir && next_dir.empty()) {
+                next_dir = c.path;
+            }
+        }
+        if (!found_brk) {
+            REQUIRE(!next_dir.empty());
+            cur_dir = next_dir;
+        }
+    }
+    REQUIRE(found_brk);
+
+    // 3. Inside "Fotos [2024]": ONLY direct children — "sub" (dir first), then "foto.txt" (file)
+    auto brk_children = repo->list_directory(b.snapshot_id, cur_dir);
+    REQUIRE(brk_children.size() == 2);
+    CHECK(brk_children[0].is_dir);
+    CHECK(brk_children[0].path.ends_with("/Fotos [2024]/sub"));
+    CHECK(!brk_children[1].is_dir);
+    CHECK(brk_children[1].path.ends_with("/Fotos [2024]/foto.txt"));
+
+    // 4. Single-process load_snapshot still populates summary + all entries
+    auto full = repo->load_snapshot(b.snapshot_id);
+    CHECK(full.summary.id == b.snapshot_id);
+    CHECK(!full.summary.tree_id.empty());
+    CHECK(full.summary.task_name == "LazyDir");
+    CHECK(full.entries.size() >= 6);
+
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+}
+
 TEST_CASE("a destination that was unavailable gets the missed run copied and confirmed") {
     fs::path tmp = make_temp_dir("destsync");
     fs::path src = tmp / "src";
@@ -1241,4 +1314,30 @@ TEST_CASE("network share credentials: only UNC paths, account saved with the des
     }
     std::error_code ec;
     fs::remove_all(tmp, ec);
+}
+
+TEST_CASE("backup loads network credentials before probing the destination") {
+    auto store = aoni::Store::open_in_memory();
+    disable_test_notifications(store);
+    aoni::MemoryCredentialStore creds;
+    aoni::RepositoryConfig cfg;
+    cfg.id = "remote";
+    cfg.name = "Remote";
+    cfg.path = R"(\\missing.invalid\backups)";
+    cfg.net_user = "user";
+    cfg.created_at = aoni::now_utc_iso();
+    store.upsert_repository(cfg);
+    const auto source = make_temp_dir("net_preflight");
+    aoni::TaskConfig task;
+    task.id = "network-test";
+    task.name = "Network";
+    task.sources = {aoni::wide_to_utf8(source.wstring())};
+    task.repository_ids = {cfg.id};
+    task.created_at = task.updated_at = cfg.created_at;
+    store.upsert_task(task);
+    const auto run = aoni::run_task(store, creds, task.id);
+    REQUIRE(run.status == aoni::RunStatus::Failed);
+    REQUIRE(run.destination_results.size() == 1);
+    CHECK(run.destination_results[0].error_message.value_or("").find(aoni::net_password_id(cfg.id)) != std::string::npos);
+    fs::remove(source);
 }

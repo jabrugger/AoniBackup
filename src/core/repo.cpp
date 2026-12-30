@@ -1,5 +1,8 @@
 #include "core/repo.hpp"
 #include "core/crypto.hpp"
+#include "core/explorer_tree.hpp"
+#include "core/service.hpp"
+#include "core/store.hpp"
 
 #include <windows.h>
 
@@ -129,10 +132,22 @@ std::vector<wchar_t> build_engine_env(
     if (!from_password.empty()) set_or_replace(L"RESTIC_FROM_PASSWORD", utf8_to_wide(from_password));
     if (!has_cache_dir) {
         std::error_code ec;
-        fs::path cache_dir = fs::temp_directory_path(ec) / L"AoniBackup-Cache";
-        if (!ec) {
-            fs::create_directories(cache_dir, ec);
-            set_or_replace(L"RESTIC_CACHE_DIR", cache_dir.wstring());
+        bool cache_set = false;
+        if (is_running_as_service() || is_service_installed()) {
+            fs::path svc_cache = Store::service_db_path().parent_path() / L"cache";
+            fs::create_directories(svc_cache, ec);
+            if (!ec) {
+                set_or_replace(L"RESTIC_CACHE_DIR", svc_cache.wstring());
+                cache_set = true;
+            }
+        }
+        if (!cache_set) {
+            ec.clear();
+            fs::path cache_dir = fs::temp_directory_path(ec) / L"AoniBackup-Cache";
+            if (!ec) {
+                fs::create_directories(cache_dir, ec);
+                set_or_replace(L"RESTIC_CACHE_DIR", cache_dir.wstring());
+            }
         }
     }
 
@@ -284,63 +299,43 @@ EngineExecResult run_engine_raw(
         CloseHandle(err_r);
     });
 
-    bool cancelled = false;
+    std::atomic<bool> child_done{false};
+    std::atomic<bool> cancelled{false};
+    std::thread cancel_thread;
+    if (cancel_flag) {
+        cancel_thread = std::thread([proc = pi.hProcess, cancel_flag, &child_done, &cancelled]() {
+            while (!child_done.load(std::memory_order_relaxed)) {
+                if (cancel_flag->load(std::memory_order_relaxed)) {
+                    cancelled.store(true, std::memory_order_relaxed);
+                    TerminateProcess(proc, 130);
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+    }
+
     bool aborted = false;
     std::vector<char> buf(65536);
 
     for (;;) {
-        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
-            cancelled = true;
-            TerminateProcess(pi.hProcess, 130);
+        DWORD n = 0;
+        if (!ReadFile(out_r, buf.data(), static_cast<DWORD>(buf.size()), &n, nullptr) || n == 0) {
             break;
         }
-
-        DWORD avail = 0;
-        if (PeekNamedPipe(out_r, nullptr, 0, nullptr, &avail, nullptr)) {
-            if (avail > 0) {
-                DWORD want = static_cast<DWORD>(std::min<size_t>(buf.size(), avail));
-                DWORD n = 0;
-                if (ReadFile(out_r, buf.data(), want, &n, nullptr) && n > 0) {
-                    if (on_stdout_chunk) {
-                        if (!on_stdout_chunk(buf.data(), static_cast<size_t>(n))) {
-                            aborted = true;
-                            TerminateProcess(pi.hProcess, 0);
-                            break;
-                        }
-                    } else {
-                        res.stdout_data.append(buf.data(), n);
-                    }
-                    continue;
-                }
-            }
-        } else {
-            DWORD perr = GetLastError();
-            if (perr == ERROR_BROKEN_PIPE || perr == ERROR_PIPE_NOT_CONNECTED) {
+        if (on_stdout_chunk) {
+            if (!on_stdout_chunk(buf.data(), static_cast<size_t>(n))) {
+                aborted = true;
+                TerminateProcess(pi.hProcess, 0);
                 break;
             }
-        }
-
-        DWORD wait_res = WaitForSingleObject(pi.hProcess, 35);
-        if (wait_res == WAIT_OBJECT_0) {
-            // Drain any remaining buffered stdout bytes after process exit.
-            for (;;) {
-                DWORD rem = 0;
-                if (!PeekNamedPipe(out_r, nullptr, 0, nullptr, &rem, nullptr) || rem == 0) break;
-                DWORD want = static_cast<DWORD>(std::min<size_t>(buf.size(), rem));
-                DWORD n = 0;
-                if (!ReadFile(out_r, buf.data(), want, &n, nullptr) || n == 0) break;
-                if (on_stdout_chunk) {
-                    if (!on_stdout_chunk(buf.data(), static_cast<size_t>(n))) {
-                        aborted = true;
-                        break;
-                    }
-                } else {
-                    res.stdout_data.append(buf.data(), n);
-                }
-            }
-            break;
+        } else {
+            res.stdout_data.append(buf.data(), n);
         }
     }
+
+    child_done.store(true, std::memory_order_relaxed);
+    if (cancel_thread.joinable()) cancel_thread.join();
 
     CloseHandle(out_r);
     WaitForSingleObject(pi.hProcess, 5000);
@@ -349,7 +344,7 @@ EngineExecResult run_engine_raw(
     CloseHandle(pi.hProcess);
     if (err_thread.joinable()) err_thread.join();
 
-    if (cancelled) {
+    if (cancelled.load(std::memory_order_relaxed)) {
         throw BackupCancelledError();
     }
 
@@ -1024,7 +1019,7 @@ std::string AoniRepo::change_snapshot_tag(const std::string& id, const std::stri
 }
 
 std::vector<SnapshotSummary> AoniRepo::list_snapshots(const std::string& filter_task_id) const {
-    std::vector<std::string> args = {"snapshots", "--json"};
+    std::vector<std::string> args = {"snapshots", "--no-lock", "--json"};
     if (!filter_task_id.empty()) {
         args.push_back("--tag");
         args.push_back("task:" + filter_task_id);
@@ -1055,22 +1050,20 @@ std::vector<SnapshotSummary> AoniRepo::list_snapshots(const std::string& filter_
 
 SnapshotFull AoniRepo::load_snapshot(const std::string& snapshot_id) const {
     SnapshotFull out;
-    auto sres = run_engine_raw(repo_path_, password_, {"snapshots", snapshot_id, "--json"});
-    if (sres.exit_code != 0) {
-        throw std::runtime_error("Error leyendo snapshot " + snapshot_id + ": " + sres.stderr_data);
-    }
-    auto sarr = nlohmann::json::parse(sres.stdout_data, nullptr, false);
-    if (sarr.is_discarded() || !sarr.is_array() || sarr.empty()) {
-        throw std::runtime_error("Snapshot no encontrado: " + snapshot_id);
-    }
-    out.summary = parse_snapshot_summary_json(sarr[0]);
+    bool saw_snapshot = false;
 
     auto ls_res = run_engine_lines(
-        repo_path_, password_, {"ls", out.summary.id, "--json"},
+        repo_path_, password_, {"ls", "--no-lock", snapshot_id, "--json"},
         [&](const std::string& line) {
             auto j = nlohmann::json::parse(line, nullptr, false);
             if (j.is_discarded() || !j.is_object()) return;
-            if (j.value("message_type", "") != "node") return;
+            std::string mtype = j.value("message_type", "");
+            if (mtype == "snapshot") {
+                out.summary = parse_snapshot_summary_json(j);
+                saw_snapshot = true;
+                return;
+            }
+            if (mtype != "node") return;
             FileEntry fe;
             fe.path = strip_leading_slash(j.value("path", ""));
             if (fe.path.empty()) return;
@@ -1083,6 +1076,50 @@ SnapshotFull AoniRepo::load_snapshot(const std::string& snapshot_id) const {
     if (ls_res.exit_code != 0) {
         throw std::runtime_error("Error listando archivos del snapshot " + snapshot_id + ": " + ls_res.stderr_data);
     }
+    if (!saw_snapshot) {
+        throw std::runtime_error("Snapshot no encontrado: " + snapshot_id);
+    }
+    return out;
+}
+
+std::vector<FileEntry> AoniRepo::list_directory(
+    const std::string& snapshot_id,
+    const std::string& dir_path) const {
+    const std::string target_norm = strip_leading_slash(dir_path);
+    const std::string target_arg = target_norm.empty() ? "/" : ("/" + target_norm);
+
+    std::vector<FileEntry> out;
+    auto ls_res = run_engine_lines(
+        repo_path_, password_, {"ls", "--no-lock", snapshot_id, "--json", target_arg},
+        [&](const std::string& line) {
+            auto j = nlohmann::json::parse(line, nullptr, false);
+            if (j.is_discarded() || !j.is_object()) return;
+            if (j.value("message_type", "") != "node") return;
+            FileEntry fe;
+            fe.path = strip_leading_slash(j.value("path", ""));
+            if (fe.path.empty() || fe.path == target_norm) return;
+
+            if (target_norm.empty()) {
+                if (fe.path.find('/') != std::string::npos) return;
+            } else {
+                if (fe.path.size() <= target_norm.size() + 1 ||
+                    fe.path.compare(0, target_norm.size(), target_norm) != 0 ||
+                    fe.path[target_norm.size()] != '/' ||
+                    fe.path.find('/', target_norm.size() + 1) != std::string::npos) {
+                    return;
+                }
+            }
+
+            std::string ntype = j.value("type", "file");
+            fe.is_dir = (ntype == "dir");
+            fe.size = fe.is_dir ? uint64_t{0} : j.value("size", uint64_t{0});
+            fe.mtime_ns = parse_rfc3339_to_ns(j.value("mtime", ""));
+            out.push_back(std::move(fe));
+        });
+    if (ls_res.exit_code != 0) {
+        throw std::runtime_error("Error listando carpeta del snapshot " + snapshot_id + ": " + ls_res.stderr_data);
+    }
+    sort_explorer_entries(out);
     return out;
 }
 
@@ -1099,7 +1136,7 @@ bool AoniRepo::stream_file_bytes(
 
     auto res = run_engine_raw(
         repo_path_, password_,
-        {"dump", snapshot_id, to_restic_path(file_path)},
+        {"dump", "--no-lock", snapshot_id, to_restic_path(file_path)},
         [&](const char* data, size_t len) -> bool {
             size_t pos = 0;
             if (skipped < offset) {
@@ -1138,7 +1175,7 @@ std::tuple<std::vector<uint8_t>, uint64_t, double> AoniRepo::read_file_bytes(
     uint64_t total_size = 0;
     std::string target_norm = strip_leading_slash(file_path);
     auto ls_res = run_engine_lines(
-        repo_path_, password_, {"ls", snapshot_id, "--json", to_restic_path(file_path)},
+        repo_path_, password_, {"ls", "--no-lock", snapshot_id, "--json", to_restic_path(file_path)},
         [&](const std::string& line) {
             auto j = nlohmann::json::parse(line, nullptr, false);
             if (j.is_discarded() || !j.is_object()) return;
@@ -1183,7 +1220,7 @@ std::tuple<fs::path, uint64_t, double> AoniRepo::extract_file_ephemeral(
         if (!os) throw std::runtime_error("Failed to create temp preview file");
         auto res = run_engine_raw(
             repo_path_, password_,
-            {"dump", snapshot_id, to_restic_path(file_path)},
+            {"dump", "--no-lock", snapshot_id, to_restic_path(file_path)},
             [&](const char* data, size_t len) -> bool {
                 os.write(data, static_cast<std::streamsize>(len));
                 written += len;
@@ -1269,7 +1306,7 @@ SnapshotDiffReport AoniRepo::diff_snapshots(
     rep.target_snapshot_id = target_snapshot_id;
 
     auto res = run_engine_lines(
-        repo_path_, password_, {"diff", "--json", base_snapshot_id, target_snapshot_id},
+        repo_path_, password_, {"diff", "--no-lock", "--json", base_snapshot_id, target_snapshot_id},
         [&](const std::string& line) {
             auto j = nlohmann::json::parse(line, nullptr, false);
             if (j.is_discarded() || !j.is_object()) return;
@@ -1316,7 +1353,7 @@ bool AoniRepo::snapshots_have_same_content(
     bool stats_clean = true;
 
     auto res = run_engine_lines(
-        repo_path_, password_, {"diff", "--json", base_snapshot_id, target_snapshot_id},
+        repo_path_, password_, {"diff", "--no-lock", "--json", base_snapshot_id, target_snapshot_id},
         [&](const std::string& line) {
             auto j = nlohmann::json::parse(line, nullptr, false);
             if (j.is_discarded() || !j.is_object()) return;
