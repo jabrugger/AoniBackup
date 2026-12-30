@@ -37,4 +37,17 @@ RetentionPlan plan_retention(
     bool current_run_clean,
     const SnapshotsContentEqualFn& content_equal = nullptr);
 
+/// Reading pack data back is expensive (on cloud destinations it downloads it), so it is done
+/// one part per week. `stored` is the value saved after the last successful data check.
+inline constexpr int DATA_CHECK_PARTS = 4;
+inline constexpr int64_t DATA_CHECK_INTERVAL_SECS = 7 * 24 * 3600;
+
+struct DataCheckPlan {
+    bool due = false;
+    int part = 1;       // 1..DATA_CHECK_PARTS
+    std::string record; // value to store once that part verifies
+};
+
+DataCheckPlan plan_data_check(const std::optional<std::string>& stored, int64_t now_unix);
+
 } // namespace aoni

@@ -37,10 +37,21 @@ struct NewRepoFormResult {
     int zstd_level = 3;
     std::optional<uint64_t> min_free_bytes;
     std::optional<std::string> existing_key;
+    std::string net_user;     // optional account for a \\server\share destination
+    std::string net_password;
 };
 
 /// Modal dialog to add a generic storage destination (Local/USB, SMB/UNC, Cloud mounted).
 std::optional<NewRepoFormResult> show_add_repo_dialog(HWND owner, HFONT font);
+
+struct NetworkAccount {
+    std::string user; // empty = use the Windows session's access
+    std::string password;
+};
+
+/// Asks for the account of an existing network destination.
+std::optional<NetworkAccount> show_network_account_dialog(
+    HWND owner, HFONT font, const std::string& repo_name, const std::string& current_user);
 
 /// Modal dialog displaying a destination's Recovery Key with Copy button.
 /// `newly_created` selects the text shown right after creating a destination vs. viewing it later.

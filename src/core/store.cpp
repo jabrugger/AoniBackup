@@ -234,6 +234,7 @@ void Store::migrate() {
     // Idempotent schema upgrades for databases created by earlier prototypes
     ensure_column("repositories", "zstd_level", "INTEGER NOT NULL DEFAULT 3");
     ensure_column("repositories", "min_free_bytes", "INTEGER");
+    ensure_column("repositories", "net_user", "TEXT");
     ensure_column("task_runs", "started_unix", "INTEGER NOT NULL DEFAULT 0");
     ensure_column("task_runs", "summary", "TEXT");
 
@@ -242,10 +243,10 @@ void Store::migrate() {
 
 void Store::upsert_repository(const RepositoryConfig& r) {
     Stmt st(db_,
-        "INSERT INTO repositories (id, name, path, zstd_level, min_free_bytes, created_at) "
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6) "
+        "INSERT INTO repositories (id, name, path, zstd_level, min_free_bytes, created_at, net_user) "
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) "
         "ON CONFLICT(id) DO UPDATE SET name=excluded.name, path=excluded.path, "
-        "zstd_level=excluded.zstd_level, min_free_bytes=excluded.min_free_bytes");
+        "zstd_level=excluded.zstd_level, min_free_bytes=excluded.min_free_bytes, net_user=excluded.net_user");
     st.bind_text(1, r.id);
     st.bind_text(2, r.name);
     st.bind_text(3, r.path);
@@ -253,13 +254,14 @@ void Store::upsert_repository(const RepositoryConfig& r) {
     if (r.min_free_bytes) st.bind_int64(5, static_cast<int64_t>(*r.min_free_bytes));
     else st.bind_null(5);
     st.bind_text(6, r.created_at);
+    st.bind_text(7, r.net_user);
     if (sqlite3_step(st.s) != SQLITE_DONE) {
         throw std::runtime_error(std::string("upsert_repository failed: ") + sqlite3_errmsg(db_));
     }
 }
 
 std::vector<RepositoryConfig> Store::list_repositories() const {
-    Stmt st(db_, "SELECT id, name, path, zstd_level, min_free_bytes, created_at FROM repositories ORDER BY name ASC");
+    Stmt st(db_, "SELECT id, name, path, zstd_level, min_free_bytes, created_at, net_user FROM repositories ORDER BY name ASC");
     std::vector<RepositoryConfig> out;
     while (sqlite3_step(st.s) == SQLITE_ROW) {
         RepositoryConfig r;
@@ -269,13 +271,14 @@ std::vector<RepositoryConfig> Store::list_repositories() const {
         r.zstd_level = static_cast<int>(sqlite3_column_int64(st.s, 3));
         if (!st.col_is_null(4)) r.min_free_bytes = static_cast<uint64_t>(sqlite3_column_int64(st.s, 4));
         r.created_at = st.col_text(5);
+        if (!st.col_is_null(6)) r.net_user = st.col_text(6);
         out.push_back(std::move(r));
     }
     return out;
 }
 
 std::optional<RepositoryConfig> Store::get_repository(const std::string& id_or_name) const {
-    Stmt st(db_, "SELECT id, name, path, zstd_level, min_free_bytes, created_at FROM repositories WHERE id=?1 OR name=?1");
+    Stmt st(db_, "SELECT id, name, path, zstd_level, min_free_bytes, created_at, net_user FROM repositories WHERE id=?1 OR name=?1");
     st.bind_text(1, id_or_name);
     if (sqlite3_step(st.s) != SQLITE_ROW) return std::nullopt;
     RepositoryConfig r;
@@ -285,6 +288,7 @@ std::optional<RepositoryConfig> Store::get_repository(const std::string& id_or_n
     r.zstd_level = static_cast<int>(sqlite3_column_int64(st.s, 3));
     if (!st.col_is_null(4)) r.min_free_bytes = static_cast<uint64_t>(sqlite3_column_int64(st.s, 4));
     r.created_at = st.col_text(5);
+    if (!st.col_is_null(6)) r.net_user = st.col_text(6);
     return r;
 }
 

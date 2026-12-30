@@ -1,5 +1,7 @@
 #include "test_helpers.hpp"
 
+#include "core/netshare.hpp"
+#include "core/destsync.hpp"
 #include "core/crypto.hpp"
 #include "core/models.hpp"
 #include "core/preflight.hpp"
@@ -197,6 +199,16 @@ TEST_CASE("multi_destination_e2e") {
     auto run1 = aoni::run_task(store, creds, "DemoE2E");
     REQUIRE(run1.status == aoni::RunStatus::Success);
     REQUIRE(run1.destination_results.size() == 2);
+    // The first run reads back part 1 of each destination and records it.
+    for (const auto& dest : run1.destination_results) {
+        const auto saved = store.get_setting("data_check:" + dest.repository_id);
+        REQUIRE(saved.has_value());
+        CHECK(saved->ends_with(" 1"));
+    }
+    task.retention.daily_min_days = 0;
+    task.retention.monthly_distinct_keep = 0;
+    task.verify_files = {"hello.txt"};
+    store.upsert_task(task);
 
     auto opened_a = aoni::open_repo_for_config(repo_a, creds);
     std::string sid = *run1.destination_results[0].snapshot_id;
@@ -235,6 +247,28 @@ TEST_CASE("multi_destination_e2e") {
     REQUIRE(run2.destination_results[0].status == aoni::RunStatus::Success);
     REQUIRE(run2.destination_results[1].status == aoni::RunStatus::Failed);
     REQUIRE(!fs::exists(repo_b_dir));
+    CHECK(run2.destination_results[0].pruned_snapshots == 0);
+    REQUIRE(aoni::pending_syncs(store, task.id).size() == 1);
+    CHECK(aoni::pending_syncs(store, task.id)[0].dest_id == repo_b.id);
+    auto after_failure = opened_a->list_snapshots(task.id);
+    CHECK(after_failure.size() == 2);
+    CHECK(std::any_of(after_failure.begin(), after_failure.end(), [&](const auto& s) { return s.id == sid; }));
+    task.repository_ids = {repo_a.id};
+    aoni::HookConfig hook;
+    hook.command = "C:\\Windows\\System32\\cmd.exe";
+    hook.args = {"/c", "exit", "2"};
+    task.post_hooks = {hook};
+    store.upsert_task(task);
+    const auto run3 = aoni::run_task(store, creds, task.id);
+    CHECK(run3.status == aoni::RunStatus::Partial);
+    CHECK(run3.destination_results[0].pruned_snapshots == 0);
+    CHECK(opened_a->list_snapshots(task.id).size() == 3);
+    task.post_hooks.clear();
+    task.verify_files = {"not-present.txt"};
+    store.upsert_task(task);
+    const auto run4 = aoni::run_task(store, creds, task.id);
+    CHECK(run4.status == aoni::RunStatus::Partial);
+    CHECK(run4.destination_results[0].pruned_snapshots == 0);
 
     fs::remove_all(tmp, ec);
 }
@@ -1133,6 +1167,78 @@ TEST_CASE("aoniignore works inside source paths with brackets and dollar env var
     auto rep = repo->restore(b.snapshot_id, dir_snap_path, restore_dir, aoni::RestoreOverwrite::Always);
     CHECK(rep.files_restored >= 2);
 
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+}
+
+TEST_CASE("a destination that was unavailable gets the missed run copied and confirmed") {
+    fs::path tmp = make_temp_dir("destsync");
+    fs::path src = tmp / "src";
+    fs::create_directories(src);
+    std::ofstream(src / "a.txt") << "contenido";
+
+    aoni::Store store(tmp / "db.sqlite");
+    disable_test_notifications(store);
+    aoni::MemoryCredentialStore creds;
+    auto [a, ka] = aoni::register_repository(store, creds, "A", aoni::wide_to_utf8((tmp / "a").wstring()), 1);
+    auto [b, kb] = aoni::register_repository(store, creds, "B", aoni::wide_to_utf8((tmp / "b").wstring()), 1);
+
+    aoni::TaskConfig task;
+    task.id = "sync-task";
+    task.name = "Sync";
+    task.sources = {aoni::wide_to_utf8(src.wstring())};
+    task.repository_ids = {a.id, b.id};
+    task.created_at = task.updated_at = aoni::now_utc_iso();
+    store.upsert_task(task);
+
+    fs::rename(tmp / "b", tmp / "b-offline");
+    const auto run = aoni::run_task(store, creds, task.id);
+    CHECK(run.status == aoni::RunStatus::Partial);
+    REQUIRE(aoni::pending_syncs(store, task.id).size() == 1);
+
+    // Still offline: nothing is copied and it stays pending.
+    CHECK(aoni::sync_pending_destinations(store, creds, task.id) == 0);
+    CHECK(aoni::pending_syncs(store, task.id).size() == 1);
+
+    fs::rename(tmp / "b-offline", tmp / "b");
+    CHECK(aoni::sync_pending_destinations(store, creds, task.id) == 1);
+    CHECK(aoni::pending_syncs(store, task.id).empty());
+
+    auto in_a = aoni::open_repo_for_config(a, creds)->list_snapshots(task.id);
+    auto in_b = aoni::open_repo_for_config(b, creds)->list_snapshots(task.id);
+    REQUIRE(in_a.size() == 1);
+    REQUIRE(in_b.size() == 1);
+    CHECK(in_a[0].tree_id == in_b[0].tree_id);
+    for (const auto* list : {&in_a, &in_b}) {
+        const auto& tags = (*list)[0].tags;
+        CHECK(std::find(tags.begin(), tags.end(), "pending") == tags.end());
+        CHECK(std::find(tags.begin(), tags.end(), "run:" + run.id) != tags.end());
+    }
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+}
+
+TEST_CASE("network share credentials: only UNC paths, account saved with the destination") {
+    CHECK(aoni::share_root("\\\\fileserver\\backups\\AoniBackup") == std::optional<std::string>("\\\\fileserver\\backups"));
+    CHECK(aoni::share_root("//nas/share") == std::optional<std::string>("\\\\nas\\share"));
+    CHECK_FALSE(aoni::share_root("D:\\Backups"));
+    CHECK_FALSE(aoni::share_root("\\\\fileserver"));
+    CHECK_FALSE(aoni::share_root("\\\\fileserver\\"));
+    CHECK_FALSE(aoni::share_root("\\\\?\\C:\\x"));
+
+    fs::path tmp = make_temp_dir("netcfg");
+    {
+        aoni::Store store(tmp / "db.sqlite");
+        aoni::RepositoryConfig cfg;
+        cfg.id = "r1";
+        cfg.name = "N";
+        cfg.path = "\\\\server\\share";
+        cfg.created_at = aoni::now_utc_iso();
+        cfg.net_user = "DOMINIO\\usuario";
+        store.upsert_repository(cfg);
+        CHECK(store.get_repository("r1")->net_user == cfg.net_user);
+        CHECK(store.list_repositories()[0].net_user == cfg.net_user);
+    }
     std::error_code ec;
     fs::remove_all(tmp, ec);
 }

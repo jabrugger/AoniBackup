@@ -107,3 +107,23 @@ TEST_CASE("retention year boundary, parked snapshots, and partial exclusion") {
     CHECK(!kept("2026-01-partial"));
     CHECK(!kept("2026-01"));
 }
+
+TEST_CASE("pack data is verified one part per week, covering every part in turn") {
+    const int64_t now = 1'800'000'000;
+    auto first = aoni::plan_data_check(std::nullopt, now);
+    CHECK(first.due);
+    CHECK(first.part == 1);
+    CHECK_FALSE(aoni::plan_data_check(first.record, now + 3600).due);
+
+    std::string saved = first.record;
+    int64_t t = now;
+    for (int expected : {2, 3, 4, 1}) {
+        t += aoni::DATA_CHECK_INTERVAL_SECS;
+        const auto next = aoni::plan_data_check(saved, t);
+        CHECK(next.due);
+        CHECK(next.part == expected);
+        saved = next.record;
+    }
+    CHECK(aoni::plan_data_check(saved, t - 10).due); // clock set back
+    CHECK(aoni::plan_data_check(std::string("garbage"), now).part == 1);
+}

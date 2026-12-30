@@ -1,3 +1,5 @@
+#include "core/destsync.hpp"
+#include "core/netshare.hpp"
 #include "core/autostart.hpp"
 #include "core/crypto.hpp"
 #include "core/dashboard.hpp"
@@ -43,6 +45,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
+constexpr int ID_BTN_DEST_NET = 1408;
 constexpr UINT WM_APP_TRAY = WM_APP + 1;
 constexpr UINT WM_APP_UI_CALLBACK = WM_APP + 2;
 
@@ -286,6 +289,7 @@ struct MainApp {
     // Destinations view
     HWND btn_dest_new = nullptr, btn_dest_check = nullptr, btn_dest_check_sample = nullptr, btn_dest_compact = nullptr, btn_dest_del = nullptr;
     HWND btn_dest_key = nullptr;
+    HWND btn_dest_net = nullptr;
     HWND lv_dests = nullptr;
 
     ViewMode view_mode = ViewMode::Dashboard;
@@ -933,6 +937,32 @@ struct MainApp {
 
     // Asks Windows for administrator consent before revealing a secret. This protects against
     // casual access to an open session; it is not a boundary against code running as this user.
+    void edit_destination_account() {
+        int sel = ListView_GetNextItem(lv_dests, -1, LVNI_SELECTED);
+        if (sel < 0 || static_cast<size_t>(sel) >= repos.size()) {
+            set_status("Seleccioná un destino para configurar su usuario de red.");
+            return;
+        }
+        auto cfg = repos[static_cast<size_t>(sel)];
+        auto account = aoni::gui::show_network_account_dialog(hwnd, font_ui, cfg.name, cfg.net_user);
+        if (!account) return;
+        try {
+            aoni::Store store(aoni::Store::default_db_path());
+            auto creds = aoni::create_default_credential_store();
+            if (!account->user.empty()) {
+                aoni::connect_share(cfg.path, account->user, account->password); // fail before saving
+                creds->set_repo_key(aoni::net_password_id(cfg.id), account->password);
+            }
+            cfg.net_user = account->user;
+            store.upsert_repository(cfg);
+            SecureZeroMemory(account->password.data(), account->password.size());
+            reload_db();
+            set_status("Usuario de red de \"" + cfg.name + "\" guardado.");
+        } catch (const std::exception& ex) {
+            MessageBoxW(hwnd, aoni::utf8_to_wide(ex.what()).c_str(), L"Usuario de red", MB_ICONERROR);
+        }
+    }
+
     bool confirm_admin_consent() {
         if (aoni::is_process_elevated()) {
             return MessageBoxW(
@@ -992,7 +1022,8 @@ struct MainApp {
             aoni::Store store(aoni::Store::default_db_path());
             auto creds = aoni::create_default_credential_store();
             auto [cfg, key] = aoni::register_repository(
-                store, *creds, form->name, form->path, form->zstd_level, form->min_free_bytes, form->existing_key);
+                store, *creds, form->name, form->path, form->zstd_level, form->min_free_bytes, form->existing_key,
+                form->net_user, form->net_password);
             reload_db();
             aoni::gui::show_recovery_key_dialog(parent_win, font_ui, cfg.name, key);
             set_status("Destino \"" + cfg.name + "\" listo y cifrado.");
@@ -1058,7 +1089,7 @@ struct MainApp {
         show(lv_exp_snaps, m_exp); show(edit_exp_search, m_exp); show(lv_exp_files, m_exp); show(edit_exp_preview, m_exp);
 
         show(btn_dest_new, m_dst); show(btn_dest_check, m_dst); show(btn_dest_check_sample, m_dst);
-        show(btn_dest_compact, m_dst); show(btn_dest_del, m_dst); show(btn_dest_key, m_dst); show(lv_dests, m_dst);
+        show(btn_dest_compact, m_dst); show(btn_dest_del, m_dst); show(btn_dest_key, m_dst); show(btn_dest_net, m_dst); show(lv_dests, m_dst);
 
         if (m_exp) {
             if (const auto* t = find_selected_task(); t && !t->repository_ids.empty()) {
@@ -1191,6 +1222,7 @@ struct MainApp {
         MoveWindow(btn_dest_compact, rx + 458, ry, 108, 30, TRUE);
         MoveWindow(btn_dest_key, rx + 574, ry, 140, 30, TRUE);
         MoveWindow(btn_dest_del, rx + 722, ry, 84, 30, TRUE);
+        MoveWindow(btn_dest_net, rx + 814, ry, 120, 30, TRUE);
         MoveWindow(lv_dests, rx, ry + 38, rw, rh - 38, TRUE);
 
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1305,6 +1337,21 @@ struct MainApp {
                     continue;
                 }
 
+                static std::atomic<bool> syncing{false};
+                static int sync_ticks = 0;
+                if (!svc_running && ++sync_ticks >= 300 && !syncing.exchange(true)) {
+                    sync_ticks = 0;
+                    ++busy_operations;
+                    std::thread([this]() {
+                        try {
+                            aoni::Store store(aoni::Store::default_db_path());
+                            auto creds = aoni::create_default_credential_store();
+                            aoni::sync_all_pending(store, *creds, &stop_scheduler);
+                        } catch (...) {}
+                        --busy_operations;
+                        syncing = false;
+                    }).detach();
+                }
                 if (ticks_since_local_sched >= 30) {
                     ticks_since_local_sched = 0;
                     try {
@@ -1883,6 +1930,8 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         --app->busy_operations;
                     }).detach();
                 }
+            } else if (id == ID_BTN_DEST_NET) {
+                app->edit_destination_account();
             } else if (id == ID_BTN_DEST_KEY) {
                 app->show_destination_key();
             } else if (id == ID_BTN_DEST_COMPACT) {
@@ -2392,6 +2441,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.btn_dest_compact = make_btn(L"Compactar", ID_BTN_DEST_COMPACT);
     app.btn_dest_del = make_btn(L"Quitar", ID_BTN_DEST_DEL);
     app.btn_dest_key = make_btn(L"Ver Recovery Key", ID_BTN_DEST_KEY);
+    app.btn_dest_net = make_btn(L"Usuario de red", ID_BTN_DEST_NET);
     app.lv_dests = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_DESTS), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_dests, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     lv_add_col(app.lv_dests, 0, L"Nombre", 150);

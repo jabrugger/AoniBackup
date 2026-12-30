@@ -614,7 +614,8 @@ SchTimer=0
     const auto& t2 = res.tasks[2];
     CHECK(t2.task.name == "MariaDB");
     CHECK(t2.task.use_vss == false);
-    CHECK(t2.task.sources.empty());
+    CHECK(t2.task.sources == std::vector<std::string>{"sftp://192.168.1.7/MariaDB"});
+    CHECK_FALSE(t2.task.enabled);
     CHECK(t2.task.schedule.kind == aoni::ScheduleKind::Daily);
     CHECK(t2.task.schedule.hour == 3);
     CHECK(t2.task.schedule.minute == 0);

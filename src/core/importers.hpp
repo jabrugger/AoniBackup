@@ -13,6 +13,7 @@ namespace aoni {
 /// One backup task parsed from an external backup tool (or AoniBackup JSON export).
 struct ImportedTask {
     TaskConfig task;
+    std::string original_task_id;
     /// Original destination paths/descriptions from the source tool so the user can map them
     /// to existing or newly created encrypted AoniBackup repositories.
     std::vector<std::string> original_destinations;

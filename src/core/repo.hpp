@@ -188,6 +188,12 @@ public:
     CompactReport compact(double min_dead_ratio = 0.35);
     /// Verify snapshot metadata and optionally verify `sample_percent` (1..100) of pack data.
     CheckReport check(bool read_data, int sample_percent = 100) const;
+    /// Verify structure plus part `part` of `total` of the pack data (all parts cover everything).
+    CheckReport check_data_part(int part, int total) const;
+    /// Copy one snapshot of another repository into this one.
+    std::string change_snapshot_tag(const std::string& id, const std::string& tag, bool add) const;
+    void copy_snapshot_from(const AoniRepo& source, const std::string& snapshot_id,
+                            std::atomic<bool>* cancel_flag = nullptr);
 
     static uint64_t dir_size_bytes(const std::filesystem::path& dir);
 

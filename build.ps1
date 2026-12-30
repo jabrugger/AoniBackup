@@ -25,6 +25,8 @@ New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
 $lines = @(
     "@echo off",
     "set VSLANG=1033",
+    # ninja reads header dependencies from cl output: without UTF-8 a localized MSVC records none
+    "chcp 65001 >nul",
     "call `"$vcvars`" >nul || exit /b 1"
 )
 if (-not $BuildOnly) {

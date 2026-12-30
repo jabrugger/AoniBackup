@@ -19,7 +19,9 @@ std::pair<RepositoryConfig, std::string> register_repository(
     const std::string& path,
     int zstd_level = 3,
     std::optional<uint64_t> min_free_bytes = std::nullopt,
-    std::optional<std::string> existing_recovery_key = std::nullopt);
+    std::optional<std::string> existing_recovery_key = std::nullopt,
+    const std::string& net_user = "",
+    const std::string& net_password = "");
 
 std::unique_ptr<AoniRepo> open_repo_for_config(
     const RepositoryConfig& cfg,

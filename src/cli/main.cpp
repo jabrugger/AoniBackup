@@ -40,7 +40,7 @@ int main(int argc, char** argv) {
                       << "  aoni compact <repo_dir> <password> [min_dead_pct]\n"
                       << "  aoni append-only <repo_dir> <password> <on|off>\n"
                       << "  aoni diff <repo_dir> <password> <base_snap_id> <target_snap_id>\n"
-                      << "  aoni import-preview <file>\n"
+                      << "  aoni import-preview <file> [--json]\n"
                       << "  aoni import-discover\n"
                       << "  aoni service-install [account] [password]\n"
                       << "  aoni service-uninstall\n"
@@ -203,6 +203,17 @@ int main(int argc, char** argv) {
         if (cmd == "import-preview" && argc >= 3) {
             auto res = aoni::ImporterRegistry::default_registry().import_file(
                 fs::path(aoni::utf8_to_wide(argv[2])));
+            if (argc == 4 && std::string(argv[3]) == "--json") {
+                auto tasks = nlohmann::json::array();
+                for (const auto& it : res.tasks) {
+                    tasks.push_back({{"task", aoni::to_json_task(it.task)},
+                                     {"original_task_id", it.original_task_id},
+                                     {"destinations", it.original_destinations},
+                                     {"warnings", it.warnings}});
+                }
+                std::cout << tasks.dump() << "\n";
+                return 0;
+            }
             std::cout << "Provider: " << res.provider_name << " (" << res.provider_id << ")\n"
                       << "Tasks: " << res.tasks.size() << "\n";
             for (const auto& w : res.warnings) {

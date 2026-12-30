@@ -139,6 +139,7 @@ nlohmann::json to_json_task(const TaskConfig& t) {
         {"enabled", t.enabled},
         {"sources", t.sources},
         {"excludes", t.excludes},
+        {"verify_files", t.verify_files},
         {"use_vss", t.use_vss},
         {"repository_ids", t.repository_ids},
         {"schedule", to_json_schedule(t.schedule)},
@@ -161,6 +162,7 @@ TaskConfig from_json_task(const nlohmann::json& j) {
     t.enabled = j.value("enabled", true);
     if (j.contains("sources")) t.sources = j["sources"].get<std::vector<std::string>>();
     if (j.contains("excludes")) t.excludes = j["excludes"].get<std::vector<std::string>>();
+    if (j.contains("verify_files")) t.verify_files = j["verify_files"].get<std::vector<std::string>>();
     t.use_vss = j.value("use_vss", false);
     if (j.contains("repository_ids")) t.repository_ids = j["repository_ids"].get<std::vector<std::string>>();
     if (j.contains("schedule")) t.schedule = from_json_schedule(j["schedule"]);
@@ -188,6 +190,7 @@ nlohmann::json to_json_repo(const RepositoryConfig& r) {
         {"path", r.path},
         {"zstd_level", r.zstd_level},
         {"created_at", r.created_at},
+        {"net_user", r.net_user},
     };
     if (r.min_free_bytes) j["min_free_bytes"] = *r.min_free_bytes;
     else j["min_free_bytes"] = nullptr;

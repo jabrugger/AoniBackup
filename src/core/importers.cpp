@@ -612,7 +612,7 @@ void parse_cobian_source_entry(const std::string& raw, ImportedTask& it) {
             it.warnings.push_back("Origen remoto/FTP omitido: " + path);
             return;
         }
-        if (!path.empty()) push_unique(it.task.sources, path);
+            if (!path.empty()) push_unique(it.task.sources, path);
         return;
     }
 
@@ -775,8 +775,7 @@ public:
                 std::string rname = jr.value("name", "");
                 std::string rpath = jr.value("path", "");
                 if (!rid.empty()) {
-                    if (!rname.empty() && !rpath.empty()) repo_labels[rid] = rname + " (" + rpath + ")";
-                    else repo_labels[rid] = !rpath.empty() ? rpath : rname;
+                    repo_labels[rid] = !rpath.empty() ? rpath : rname;
                 }
             }
         }
@@ -1225,6 +1224,7 @@ private:
                     ? build_remote_uri("ftp", fit->second.first_val("ftphost"), fit->second.first_val("ftpinitialdirectory"))
                     : "ftp://<sin-datos>";
                 if (is_source) {
+                    it.task.enabled = false;
                     it.warnings.push_back("Origen remoto/FTP omitido: " + uri);
                 } else {
                     push_unique(it.original_destinations, uri);
@@ -1239,7 +1239,11 @@ private:
                     ? build_remote_uri("sftp", fit->second.first_val("sftphost"), fit->second.first_val("sftpinitialdirectory"))
                     : "sftp://<sin-datos>";
                 if (is_source) {
-                    it.warnings.push_back("Origen remoto/SFTP omitido: " + uri);
+                    const auto port = fit == sections.end() ? "" : fit->second.first_val("sftpport");
+                    if (!port.empty() && port != "22") uri.insert(uri.find('/', 7), ":" + port);
+                    push_unique(it.task.sources, uri);
+                    it.task.enabled = false;
+                    it.warnings.push_back("SFTP requiere preparación local y credenciales antes de activar: " + uri);
                 } else {
                     push_unique(it.original_destinations, uri);
                     it.warnings.push_back("Destino SFTP/remoto detectado (asigná un destino AoniBackup): " + uri);
@@ -1248,8 +1252,15 @@ private:
             }
 
             if (!path.empty()) {
-                if (is_source) push_unique(it.task.sources, path);
-                else push_unique(it.original_destinations, path);
+                if (is_source) {
+                    push_unique(it.task.sources, path);
+                    if (path.starts_with("\\\\") || path.starts_with("//")) {
+                        it.task.enabled = false;
+                        it.warnings.push_back("El origen UNC requiere una copia local antes de activar: " + path);
+                    }
+                } else {
+                    push_unique(it.original_destinations, path);
+                }
             }
         };
 
@@ -1288,6 +1299,14 @@ private:
             const auto& tsec = sections[tid];
             ImportedTask it;
             it.task.name = tsec.first_val("taskname");
+            it.original_task_id = tsec.first_val("taskid");
+            it.task.schedule.run_if_missed = false;
+            const int copies = parse_int_or(tsec.first_val("taskfullcopiestokeep"), 0);
+            if (copies > 0) {
+                // Reflector counts full sets, not distinct months.
+                const int days = tsec.first_val("taskbackuptype") == "0" ? copies : (std::min(copies, 10000) - 1) * 7;
+                it.task.retention.daily_min_days = std::max(1, days);
+            }
             it.task.enabled = parse_bool_str(tsec.first_val("taskenabled"), true);
             it.task.use_vss = parse_bool_str(tsec.first_val("taskusevolumeshadowcopies"), false);
             bool cancel_pre = parse_bool_str(tsec.first_val("taskcancelifpreeventfails"), false);
@@ -1372,6 +1391,14 @@ private:
 
             resolve_events(tsec, "taskprebackupevents", true, cancel_pre, false, it);
             resolve_events(tsec, "taskpostbackupevents", false, false, skip_post, it);
+            for (const auto& hook : it.task.post_hooks) {
+                for (const auto& arg : hook.args) {
+                    if (contains_ci(arg, "Complete-Backup.ps1")) {
+                        it.task.enabled = false;
+                        it.warnings.push_back("Reemplazá el postevento de Cobian que requiere archivos 7z antes de activar.");
+                    }
+                }
+            }
 
             finalize_task(it.task, stem);
             res.tasks.push_back(std::move(it));

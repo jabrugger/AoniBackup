@@ -68,6 +68,8 @@ add_library(aoni_core STATIC
     src/core/dashboard.cpp
     src/core/monitor.cpp
     src/core/autostart.cpp
+    src/core/netshare.cpp
+    src/core/destsync.cpp
 )
 target_include_directories(aoni_core PUBLIC src)
 target_link_libraries(aoni_core PUBLIC
@@ -81,6 +83,7 @@ target_link_libraries(aoni_core PUBLIC
     ws2_32
     crypt32
     winhttp
+    mpr
 )
 
 # ---- CLI + Benchmark executable (aoni.exe) ----

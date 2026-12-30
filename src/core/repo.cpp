@@ -87,7 +87,7 @@ std::wstring to_lower_w(std::wstring s) {
 
 std::vector<wchar_t> build_engine_env(
     const std::string& repo_path,
-    const std::string& password) {
+    const std::string& password, const std::string& from_password = "") {
     std::vector<std::pair<std::wstring, std::wstring>> vars;
 
     auto set_or_replace = [&](const std::wstring& k, const std::wstring& v) {
@@ -126,6 +126,7 @@ std::vector<wchar_t> build_engine_env(
     set_or_replace(L"RESTIC_REPOSITORY", utf8_to_wide(repo_path));
     set_or_replace(L"RESTIC_PASSWORD", utf8_to_wide(password));
     set_or_replace(L"RESTIC_PROGRESS_FPS", L"4");
+    if (!from_password.empty()) set_or_replace(L"RESTIC_FROM_PASSWORD", utf8_to_wide(from_password));
     if (!has_cache_dir) {
         std::error_code ec;
         fs::path cache_dir = fs::temp_directory_path(ec) / L"AoniBackup-Cache";
@@ -163,7 +164,8 @@ EngineExecResult run_engine_raw(
     const std::string& password,
     const std::vector<std::string>& args,
     const std::function<bool(const char*, size_t)>& on_stdout_chunk = nullptr,
-    std::atomic<bool>* cancel_flag = nullptr) {
+    std::atomic<bool>* cancel_flag = nullptr,
+    const std::string& from_password = "") {
     fs::path exe = AoniRepo::engine_exe_path();
     std::wstring cmdline = quote_win_arg(exe.wstring());
     for (const auto& a : args) {
@@ -193,7 +195,7 @@ EngineExecResult run_engine_raw(
         L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
         &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 
-    auto env_block = build_engine_env(repo_path, password);
+    auto env_block = build_engine_env(repo_path, password, from_password);
     ProcessJobGuard job;
     PROCESS_INFORMATION pi{};
     BOOL ok = FALSE;
@@ -856,6 +858,11 @@ BackupReport AoniRepo::backup(
     if (sources.empty()) {
         throw std::runtime_error("No source paths provided for backup");
     }
+    for (const auto& source : sources) {
+        if (source.starts_with("\\\\") || source.starts_with("//")) {
+            throw std::runtime_error("El motor de Windows no puede restaurar una raíz UNC. Prepará una copia local del origen.");
+        }
+    }
 
     auto start_tp = std::chrono::steady_clock::now();
     std::vector<std::string> args = {
@@ -980,24 +987,8 @@ BackupReport AoniRepo::backup(
         report.files_failed = std::max<uint64_t>(1, error_events);
         // CRITICAL: Always tag partial snapshots on disk so retention never treats them as clean!
         // `restic tag` replaces the snapshot and produces a NEW snapshot ID; capture it before reading tree_id.
-        auto tag_res = run_engine_raw(
-            repo_path_, password_,
-            {"tag", "--add", "partial", "--json", report.snapshot_id});
-        if (tag_res.exit_code != 0) {
-            throw std::runtime_error(
-                "No se pudo etiquetar snapshot parcial " + report.snapshot_id + ": " + tag_res.stderr_data);
-        }
-        std::istringstream tiss(tag_res.stdout_data);
-        std::string tline;
-        while (std::getline(tiss, tline)) {
-            auto tj = nlohmann::json::parse(tline, nullptr, false);
-            if (!tj.is_discarded() && tj.is_object() && tj.value("message_type", "") == "changed") {
-                std::string new_id = tj.value("new_snapshot_id", "");
-                if (!new_id.empty()) {
-                    report.snapshot_id = std::move(new_id);
-                }
-            }
-        }
+        if (std::find(tags.begin(), tags.end(), "partial") == tags.end())
+            report.snapshot_id = change_snapshot_tag(report.snapshot_id, "partial", true);
     }
 
     // Fetch exact Merkle tree ID from snapshot metadata.
@@ -1015,6 +1006,21 @@ BackupReport AoniRepo::backup(
     }
     report.repo_size_bytes = dir_size_bytes(fs::path(utf8_to_wide(repo_path_)));
     return report;
+}
+
+std::string AoniRepo::change_snapshot_tag(const std::string& id, const std::string& tag, bool add) const {
+    auto result = run_engine_raw(repo_path_, password_, {"tag", add ? "--add" : "--remove", tag, "--json", id});
+    if (result.exit_code != 0) throw std::runtime_error("Error al etiquetar snapshot: " + result.stderr_data);
+    std::istringstream lines(result.stdout_data);
+    std::string line;
+    while (std::getline(lines, line)) {
+        auto j = nlohmann::json::parse(line, nullptr, false);
+        if (j.is_object() && j.value("message_type", "") == "changed") {
+            auto updated = j.value("new_snapshot_id", "");
+            if (!updated.empty()) return updated;
+        }
+    }
+    throw std::runtime_error("El motor no confirmó el cambio de etiqueta");
 }
 
 std::vector<SnapshotSummary> AoniRepo::list_snapshots(const std::string& filter_task_id) const {
@@ -1115,13 +1121,11 @@ bool AoniRepo::stream_file_bytes(
                 }
                 sent += take;
             }
-            return sent < length;
+            // Let dump release its repository lock even when the requested range is complete.
+            return true;
         });
 
-    if (!sink_ok) return false;
-    if (sent == length) return true;
-    if (res.aborted_by_callback) return true;
-    return res.exit_code == 0;
+    return sink_ok && sent == length && res.exit_code == 0;
 }
 
 std::tuple<std::vector<uint8_t>, uint64_t, double> AoniRepo::read_file_bytes(
@@ -1142,12 +1146,13 @@ std::tuple<std::vector<uint8_t>, uint64_t, double> AoniRepo::read_file_bytes(
                 total_size = j.value("size", uint64_t{0});
             }
         });
-    (void)ls_res;
+    if (ls_res.exit_code != 0) throw std::runtime_error("No se pudo consultar el archivo: " + file_path);
 
     std::vector<uint8_t> out;
     out.reserve(std::min<size_t>(max_bytes, 128 * 1024));
     bool ok = stream_file_bytes(
-        snapshot_id, file_path, offset, static_cast<uint64_t>(max_bytes),
+        snapshot_id, file_path, offset,
+        offset >= total_size ? 0 : std::min<uint64_t>(max_bytes, total_size - offset),
         [&](const uint8_t* ptr, size_t len) -> bool {
             out.insert(out.end(), ptr, ptr + len);
             return true;
@@ -1213,6 +1218,7 @@ RestoreReport AoniRepo::restore(
         snapshot_id,
         "--target", wide_to_utf8(destination.wstring()),
         "--overwrite", ow_flag,
+        "--verify",
         "--json",
     };
     if (!subpath.empty()) {
@@ -1434,6 +1440,30 @@ CheckReport AoniRepo::check(bool read_data, int sample_percent) const {
         rep.details = os.str();
         if (rep.details.empty()) rep.details = "Error de integridad (exit " + std::to_string(res.exit_code) + ")";
     }
+    return rep;
+}
+
+void AoniRepo::copy_snapshot_from(
+    const AoniRepo& source, const std::string& snapshot_id, std::atomic<bool>* cancel_flag) {
+    auto res = run_engine_raw(
+        repo_path_, password_, {"copy", "--from-repo", source.repo_path_, snapshot_id},
+        nullptr, cancel_flag, source.password_);
+    if (res.exit_code != 0 || res.aborted_by_callback) {
+        throw std::runtime_error("No se pudo copiar el snapshot: " + res.stderr_data);
+    }
+}
+
+CheckReport AoniRepo::check_data_part(int part, int total) const {
+    if (total < 1 || part < 1 || part > total) throw std::invalid_argument("Parte de verificación inválida");
+    auto start_tp = std::chrono::steady_clock::now();
+    auto res = run_engine_raw(
+        repo_path_, password_,
+        {"check", "--read-data-subset=" + std::to_string(part) + "/" + std::to_string(total)});
+    CheckReport rep;
+    rep.read_data = true;
+    rep.ok = (res.exit_code == 0);
+    rep.duration_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_tp).count());
     return rep;
 }
 

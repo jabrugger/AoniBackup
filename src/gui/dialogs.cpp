@@ -297,6 +297,8 @@ struct AddRepoState {
     HWND edit_zstd = nullptr;
     HWND edit_minfree = nullptr;
     HWND edit_key = nullptr;
+    HWND edit_user = nullptr;
+    HWND edit_pass = nullptr;
 };
 
 const wchar_t* storage_hint(int idx) {
@@ -342,6 +344,14 @@ LRESULT CALLBACK add_repo_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 } catch (...) {}
                 std::string k = get_win_text(st->edit_key);
                 if (!k.empty()) st->res.existing_key = k;
+                st->res.net_user = get_win_text(st->edit_user);
+                if (!st->res.net_user.empty()) {
+                    if (!path.starts_with("\\\\") && !path.starts_with("//")) {
+                        MessageBoxW(hwnd, L"El usuario de red solo se usa con rutas \\\\servidor\\recurso.", L"AoniBackup", MB_ICONWARNING);
+                        return 0;
+                    }
+                    st->res.net_password = get_win_text(st->edit_pass);
+                }
                 st->accepted = true;
                 st->running = false;
             } else if (id == IDCANCEL) {
@@ -374,7 +384,7 @@ std::optional<NewRepoFormResult> show_add_repo_dialog(HWND owner, HFONT font) {
     HWND dlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME, L"AoniAddRepoDlg", L"Nuevo destino de almacenamiento",
         WS_POPUP | WS_CAPTION | WS_SYSMENU,
-        0, 0, 560, 385, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+        0, 0, 560, 445, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
     SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
 
     int y = 14;
@@ -410,6 +420,13 @@ std::optional<NewRepoFormResult> show_add_repo_dialog(HWND owner, HFONT font) {
     CreateWindowW(L"STATIC", L"Recovery Key existente (opcional — solo para conectar un backup ya creado):", WS_CHILD | WS_VISIBLE, 16, y, 512, 18, dlg, nullptr, nullptr, nullptr);
     y += 20;
     st.edit_key = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 16, y, 512, 24, dlg, nullptr, nullptr, nullptr);
+    y += 34;
+
+    CreateWindowW(L"STATIC", L"Usuario de red (opcional):", WS_CHILD | WS_VISIBLE, 16, y, 250, 18, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"STATIC", L"Contraseña de red:", WS_CHILD | WS_VISIBLE, 278, y, 250, 18, dlg, nullptr, nullptr, nullptr);
+    y += 20;
+    st.edit_user = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 16, y, 250, 24, dlg, nullptr, nullptr, nullptr);
+    st.edit_pass = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP, 278, y, 250, 24, dlg, nullptr, nullptr, nullptr);
     y += 38;
 
     CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 318, y, 96, 28, dlg, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
@@ -419,6 +436,73 @@ std::optional<NewRepoFormResult> show_add_repo_dialog(HWND owner, HFONT font) {
     center_window(dlg, owner);
     run_modal_loop(dlg, owner, st.running);
 
+    if (st.accepted) return st.res;
+    return std::nullopt;
+}
+
+namespace {
+struct NetAccountState {
+    bool running = true;
+    bool accepted = false;
+    NetworkAccount res;
+    HWND edit_user = nullptr;
+    HWND edit_pass = nullptr;
+};
+
+LRESULT CALLBACK net_account_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<NetAccountState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_COMMAND && st) {
+        if (LOWORD(wp) == IDOK) {
+            st->res.user = get_win_text(st->edit_user);
+            st->res.password = get_win_text(st->edit_pass);
+            st->accepted = true;
+            st->running = false;
+        } else if (LOWORD(wp) == IDCANCEL) {
+            st->running = false;
+        }
+        return 0;
+    }
+    if (msg == WM_CLOSE && st) {
+        st->running = false;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+} // namespace
+
+std::optional<NetworkAccount> show_network_account_dialog(
+    HWND owner, HFONT font, const std::string& repo_name, const std::string& current_user) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = net_account_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"AoniNetAccountDlg";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+    NetAccountState st;
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"AoniNetAccountDlg", L"Usuario de red del destino",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        0, 0, 560, 250, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
+
+    std::wstring msg = L"Cuenta para acceder a \"" + utf8_to_wide(repo_name) +
+        L"\". Dejá el usuario vacío para usar el acceso de la sesión de Windows.";
+    CreateWindowW(L"STATIC", msg.c_str(), WS_CHILD | WS_VISIBLE, 16, 14, 512, 36, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"STATIC", L"Usuario (ej: DOMINIO\\usuario):", WS_CHILD | WS_VISIBLE, 16, 58, 512, 18, dlg, nullptr, nullptr, nullptr);
+    st.edit_user = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", utf8_to_wide(current_user).c_str(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 16, 78, 512, 24, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"STATIC", L"Contraseña:", WS_CHILD | WS_VISIBLE, 16, 110, 512, 18, dlg, nullptr, nullptr, nullptr);
+    st.edit_pass = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP, 16, 130, 512, 24, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 318, 168, 96, 28, dlg, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Guardar", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, 424, 168, 104, 28, dlg, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
+
+    set_font_all(dlg, font);
+    center_window(dlg, owner);
+    run_modal_loop(dlg, owner, st.running);
     if (st.accepted) return st.res;
     return std::nullopt;
 }
@@ -900,13 +984,16 @@ LRESULT CALLBACK task_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 try { t.schedule.minute = std::clamp(std::stoi(get_win_text(st->edit_min)), 0, 59); } catch (...) {}
                 try { t.schedule.interval_minutes = std::max(5, std::stoi(get_win_text(st->edit_interval))); } catch (...) {}
                 if (sk == 0) t.schedule.kind = ScheduleKind::Daily;
-                else if (sk == 1) { t.schedule.kind = ScheduleKind::Weekly; t.schedule.days = {1,2,3,4,5}; }
+                else if (sk == 1) {
+                    t.schedule.kind = ScheduleKind::Weekly;
+                    t.schedule.days = st->existing && st->existing->schedule.kind == ScheduleKind::Weekly
+                        ? st->existing->schedule.days : std::vector<int>{1,2,3,4,5};
+                }
                 else if (sk == 2) t.schedule.kind = ScheduleKind::Interval;
                 else t.schedule.kind = ScheduleKind::Manual;
 
                 try { t.retention.daily_min_days = std::max(1u, static_cast<uint32_t>(std::stoul(get_win_text(st->edit_daily)))); } catch (...) {}
                 try { t.retention.monthly_distinct_keep = static_cast<uint32_t>(std::stoul(get_win_text(st->edit_monthly))); } catch (...) {}
-                t.retention.auto_prune = true;
 
                 t.excludes.clear();
                 std::istringstream iss(get_win_text(st->edit_excludes));
@@ -1121,6 +1208,8 @@ struct ImportDlgState {
     HWND lv_tasks = nullptr;
     HWND edit_detail = nullptr;
     HWND lv_dests = nullptr;
+    int current_task = -1;
+    std::vector<std::vector<std::string>> assignments;
 };
 
 void refresh_import_dest_checklist(ImportDlgState* st, const std::vector<std::string>& selected_ids) {
@@ -1197,6 +1286,11 @@ LRESULT CALLBACK import_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (hdr->hwndFrom == st->lv_tasks && hdr->code == LVN_ITEMCHANGED) {
                 auto* nm = reinterpret_cast<NMLISTVIEW*>(lp);
                 if ((nm->uNewState & LVIS_SELECTED) && nm->iItem >= 0) {
+                    if (st->current_task >= 0) {
+                        st->assignments[st->current_task] = get_checked_import_dest_ids(st);
+                    }
+                    st->current_task = nm->iItem;
+                    refresh_import_dest_checklist(st, st->assignments[st->current_task]);
                     update_import_detail(st, nm->iItem);
                 }
             }
@@ -1215,21 +1309,25 @@ LRESULT CALLBACK import_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             } else if (id == IDOK) {
                 std::vector<TaskConfig> selected;
+                if (st->current_task >= 0) {
+                    st->assignments[st->current_task] = get_checked_import_dest_ids(st);
+                }
                 for (size_t i = 0; i < st->imported->tasks.size(); ++i) {
                     if (ListView_GetCheckState(st->lv_tasks, static_cast<int>(i))) {
-                        selected.push_back(st->imported->tasks[i].task);
+                        auto task = st->imported->tasks[i].task;
+                        task.repository_ids = st->assignments[i];
+                        if (task.repository_ids.empty()) {
+                            ListView_SetItemState(st->lv_tasks, static_cast<int>(i), LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                            MessageBoxW(hwnd, L"Asigná los destinos de la tarea seleccionada.", L"AoniBackup", MB_ICONWARNING);
+                            return 0;
+                        }
+                        selected.push_back(std::move(task));
                     }
                 }
                 if (selected.empty()) {
                     MessageBoxW(hwnd, L"Marcá al menos una tarea para importar.", L"AoniBackup", MB_ICONWARNING);
                     return 0;
                 }
-                auto dest_ids = get_checked_import_dest_ids(st);
-                if (dest_ids.empty()) {
-                    MessageBoxW(hwnd, L"Marcá o creá al menos un destino de AoniBackup.", L"AoniBackup", MB_ICONWARNING);
-                    return 0;
-                }
-                for (auto& t : selected) t.repository_ids = dest_ids;
                 st->result = std::move(selected);
                 st->accepted = true;
                 st->running = false;
@@ -1342,7 +1440,7 @@ std::optional<std::vector<TaskConfig>> show_import_tasks_dialog(
         16, y, 672, 118, dlg, nullptr, nullptr, nullptr);
     y += 126;
 
-    CreateWindowW(L"STATIC", L"Asignar destino(s) cifrado(s) de AoniBackup para las tareas importadas:", WS_CHILD | WS_VISIBLE, 16, y + 3, 520, 18, dlg, nullptr, nullptr, nullptr);
+    CreateWindowW(L"STATIC", L"Destinos cifrados de la tarea seleccionada:", WS_CHILD | WS_VISIBLE, 16, y + 3, 520, 18, dlg, nullptr, nullptr, nullptr);
     CreateWindowW(L"BUTTON", L"+ Nuevo destino", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 558, y, 130, 24, dlg, reinterpret_cast<HMENU>(401), nullptr, nullptr);
     y += 28;
 
@@ -1356,27 +1454,20 @@ std::optional<std::vector<TaskConfig>> show_import_tasks_dialog(
     dcol.cx = 640;
     ListView_InsertColumn(st.lv_dests, 0, &dcol);
 
-    // Auto-match existing repos against imported original_destinations paths (case-insensitive)
-    std::vector<std::string> init_dests;
-    for (const auto& r : repos) {
-        std::string rpl = lower_ascii_copy(r.path);
-        if (rpl.empty()) continue;
-        bool matched = false;
-        for (const auto& it : imported.tasks) {
-            for (const auto& od : it.original_destinations) {
-                if (lower_ascii_copy(od).find(rpl) != std::string::npos) {
-                    matched = true;
-                    break;
+    st.assignments.resize(imported.tasks.size());
+    for (size_t i = 0; i < imported.tasks.size(); ++i) {
+        for (const auto& path : imported.tasks[i].original_destinations) {
+            const auto original = std::filesystem::path(utf8_to_wide(path)).lexically_normal();
+            for (const auto& repo : repos) {
+                const auto candidate = std::filesystem::path(utf8_to_wide(repo.path)).lexically_normal();
+                if (_wcsicmp(original.c_str(), candidate.c_str()) == 0 ||
+                    (_wcsicmp(candidate.filename().c_str(), L"AoniBackup") == 0 &&
+                     _wcsicmp(original.c_str(), candidate.parent_path().c_str()) == 0)) {
+                    st.assignments[i].push_back(repo.id);
                 }
             }
-            if (matched) break;
         }
-        if (matched) init_dests.push_back(r.id);
     }
-    if (init_dests.empty() && !repos.empty()) {
-        init_dests.push_back(repos.front().id);
-    }
-    refresh_import_dest_checklist(&st, init_dests);
     y += 96;
 
     CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 424, y, 100, 28, dlg, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);

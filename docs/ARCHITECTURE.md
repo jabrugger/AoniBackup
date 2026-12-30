@@ -99,7 +99,9 @@ Formato abierto, auditado, atómico y recuperable incluso fuera de AoniBackup:
    * Los archivos inaccesibles se contabilizan en `files_failed` y marcan la ejecución como **`partial`**.
 6. **Multidestino independiente:** verificación previa (preflight) y aislamiento de fallos por destino (un destino offline no impide completar los demás ni crea carpetas fantasma).
 7. **Hooks Pre/Post-Backup:** comandos/scripts externos con timeout; código `0` = OK, `2` = Parcial, cualquier otro = error configurable (`cancel_on_error` / `skip_on_error`).
-8. **Retención inteligente:** cobertura diaria mínima + *N* versiones mensuales distintas por contenido real (compara `tree_id` y, cuando difiere, confirma vía `diff` sin metadatos para ignorar cambios que solo alteren fechas), sin rotar nunca ante ejecuciones `Partial` o `Failed`. Los enlaces simbólicos se guardan como enlaces sin desreferenciar su destino.
+8. **Retención inteligente:** cobertura diaria mínima + *N* versiones mensuales distintas por contenido real (compara `tree_id` y, cuando difiere, confirma vía `diff` sin metadatos para ignorar cambios que solo alteren fechas), sin rotar nunca ante ejecuciones `Partial` o `Failed`. Los enlaces simbólicos se guardan como enlaces sin desreferenciar su destino. La purga requiere que todos los destinos hayan terminado bien y verifica antes la estructura de cada repositorio; además, una vez por semana relee una de 4 partes de los datos de cada destino (cobertura completa cada ~4 semanas de ejecuciones).
+   * **Destinos no disponibles:** el respaldo sigue en los demás y la corrida queda anotada como pendiente (`destsync`). Cuando el destino vuelve, se copia con `restic copy` desde otro (antes del siguiente respaldo o cada ~10 min). La etiqueta `pending` se quita recién cuando todos la tienen, salvo en tareas con post-hooks o verificación de archivos.
+   * **Recursos compartidos:** cada destino `\\servidor\recurso` admite usuario y contraseña propios (`netshare`); la contraseña se guarda en la bóveda de credenciales, no en la configuración.
 
 ---
 

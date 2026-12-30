@@ -1,3 +1,5 @@
+#include "core/destsync.hpp"
+#include "core/netshare.hpp"
 #include "core/service.hpp"
 #include "core/models.hpp"
 #include "core/runner.hpp"
@@ -49,6 +51,9 @@ void migrate_user_data_to_service_if_needed() {
             try {
                 std::string key = usr_creds.get_repo_key(r.id);
                 svc_creds.set_repo_key(r.id, key);
+                if (!r.net_user.empty()) {
+                    svc_creds.set_repo_key(net_password_id(r.id), usr_creds.get_repo_key(net_password_id(r.id)));
+                }
             } catch (...) {
                 // Keep going if a legacy key is missing; user can re-enter recovery key later.
             }
@@ -684,7 +689,18 @@ void ServiceEngine::scheduler_loop() {
     for (int i = 0; i < 10 && !stop_flag_.load(std::memory_order_relaxed); ++i) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
     }
+    int rounds = 0;
     while (!stop_flag_.load(std::memory_order_relaxed)) {
+        // Every ~10 minutes: bring destinations that were unavailable up to date.
+        if (++rounds % 20 == 0) {
+            std::unique_lock<std::mutex> serial(backup_serial_mu_, std::try_to_lock);
+            if (serial.owns_lock()) {
+                try {
+                    Store store(db_path_);
+                    sync_all_pending(store, *creds_, &stop_flag_);
+                } catch (...) {}
+            }
+        }
         try {
             Store store(db_path_);
             auto all_tasks = store.list_tasks();

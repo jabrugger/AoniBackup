@@ -24,6 +24,7 @@ struct RepositoryConfig {
     int zstd_level = 3;
     std::optional<uint64_t> min_free_bytes;
     std::string created_at;
+    std::string net_user; // network share account; its password lives in the credential store
 };
 
 enum class ScheduleKind { Manual, Daily, Weekly, Interval };
@@ -58,6 +59,8 @@ struct TaskConfig {
     bool enabled = true;
     std::vector<std::string> sources;
     std::vector<std::string> excludes;
+    // Files relative to a single source directory, compared byte-for-byte before post-hooks.
+    std::vector<std::string> verify_files;
     bool use_vss = false;
     std::vector<std::string> repository_ids;
     ScheduleConfig schedule;

@@ -1,5 +1,6 @@
 #include "core/retention.hpp"
 
+#include <sstream>
 #include <map>
 #include <unordered_set>
 
@@ -82,6 +83,22 @@ RetentionPlan plan_retention(
         if (keep.count(c.id)) plan.keep_ids.push_back(c.id);
         else plan.delete_ids.push_back(c.id);
     }
+    return plan;
+}
+
+DataCheckPlan plan_data_check(const std::optional<std::string>& stored, int64_t now_unix) {
+    long long last = 0;
+    int last_part = 0;
+    bool known = false;
+    if (stored) {
+        std::istringstream in(*stored);
+        known = static_cast<bool>(in >> last >> last_part) && last_part >= 1 && last_part <= DATA_CHECK_PARTS;
+    }
+    DataCheckPlan plan;
+    // A clock set back must not postpone the check indefinitely.
+    plan.due = !known || now_unix < last || now_unix - last >= DATA_CHECK_INTERVAL_SECS;
+    plan.part = known ? last_part % DATA_CHECK_PARTS + 1 : 1;
+    plan.record = std::to_string(now_unix) + " " + std::to_string(plan.part);
     return plan;
 }
 
