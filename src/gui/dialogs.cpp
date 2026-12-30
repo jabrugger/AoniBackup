@@ -281,6 +281,34 @@ void set_dark_mode(bool dark) {
     }
 }
 
+std::pair<int, int> get_explorer_pane_widths() {
+    HKEY hk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\AoniBackup", 0, KEY_READ, &hk) != ERROR_SUCCESS) {
+        return {0, 0};
+    }
+    DWORD snap = 0, prev = 0, sz = sizeof(DWORD);
+    if (RegQueryValueExW(hk, L"ExplorerSnapWidth", nullptr, nullptr, reinterpret_cast<LPBYTE>(&snap), &sz) != ERROR_SUCCESS) {
+        snap = 0;
+    }
+    sz = sizeof(DWORD);
+    if (RegQueryValueExW(hk, L"ExplorerPreviewWidth", nullptr, nullptr, reinterpret_cast<LPBYTE>(&prev), &sz) != ERROR_SUCCESS) {
+        prev = 0;
+    }
+    RegCloseKey(hk);
+    return {static_cast<int>(snap), static_cast<int>(prev)};
+}
+
+void set_explorer_pane_widths(int snap_w, int prev_w) {
+    HKEY hk = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\AoniBackup", 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+        DWORD s = static_cast<DWORD>(std::max(0, snap_w));
+        DWORD p = static_cast<DWORD>(std::max(0, prev_w));
+        RegSetValueExW(hk, L"ExplorerSnapWidth", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&s), sizeof(s));
+        RegSetValueExW(hk, L"ExplorerPreviewWidth", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&p), sizeof(p));
+        RegCloseKey(hk);
+    }
+}
+
 // ============================================================================
 // Modal 1: Add Destination Repository (generic storage types)
 // ============================================================================

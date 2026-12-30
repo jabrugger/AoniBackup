@@ -11,6 +11,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace aoni::gui {
@@ -30,6 +31,8 @@ bool get_autostart();
 bool set_autostart(bool enabled);
 bool get_dark_mode();
 void set_dark_mode(bool dark);
+std::pair<int, int> get_explorer_pane_widths();
+void set_explorer_pane_widths(int snap_w, int prev_w);
 
 struct NewRepoFormResult {
     std::string name;

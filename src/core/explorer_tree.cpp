@@ -61,4 +61,56 @@ std::vector<size_t> filter_explorer_entries(
     return out;
 }
 
+ExplorerSplitLayout compute_explorer_split_layout(
+    int total_w,
+    int snap_w_pref,
+    int prev_w_pref,
+    int split_w) {
+    ExplorerSplitLayout out;
+    out.split_w = std::max(0, split_w);
+
+    constexpr int kMinSnap = 140;
+    constexpr int kMinMid = 180;
+    constexpr int kMinPrev = 180;
+
+    const int avail = std::max(0, total_w - 2 * out.split_w);
+    if (avail < kMinSnap + kMinMid + kMinPrev) {
+        out.snap_w = std::max(60, avail / 4);
+        out.prev_w = std::max(80, avail / 3);
+        out.mid_w = std::max(60, avail - out.snap_w - out.prev_w);
+        return out;
+    }
+
+    int snap_w = (snap_w_pref > 0) ? snap_w_pref : std::min(250, total_w / 4);
+    int prev_w = (prev_w_pref > 0) ? prev_w_pref : std::min(340, total_w / 3);
+
+    const int max_snap = std::max(kMinSnap, avail - kMinMid - kMinPrev);
+    snap_w = std::clamp(snap_w, kMinSnap, max_snap);
+
+    const int max_prev = std::max(kMinPrev, avail - snap_w - kMinMid);
+    prev_w = std::clamp(prev_w, kMinPrev, max_prev);
+
+    out.snap_w = snap_w;
+    out.prev_w = prev_w;
+    out.mid_w = std::max(kMinMid, avail - snap_w - prev_w);
+    return out;
+}
+
+std::string explorer_entry_windows_path(const std::string& path) {
+    size_t start = 0;
+    while (start < path.size() && (path[start] == '/' || path[start] == '\\')) ++start;
+    if (start >= path.size()) return {};
+
+    std::string s = path.substr(start);
+    std::replace(s.begin(), s.end(), '/', '\\');
+    if (std::isalpha(static_cast<unsigned char>(s[0]))) {
+        if (s.size() == 1) {
+            s += ":\\";
+        } else if (s[1] == '\\') {
+            s.insert(1, 1, ':');
+        }
+    }
+    return s;
+}
+
 } // namespace aoni

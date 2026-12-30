@@ -57,3 +57,39 @@ TEST_CASE("explorer_tree filter matches case-insensitive substring against path"
     CHECK(aoni::filter_explorer_entries(entries, "INFORME") == std::vector<size_t>{1});
     CHECK(aoni::filter_explorer_entries(entries, "no-match").empty());
 }
+
+TEST_CASE("explorer_tree split layout clamps widths across defaults, drag, and narrow windows") {
+    // Responsive defaults on a 1000 px container (split_w = 8 -> avail = 984)
+    auto def = aoni::compute_explorer_split_layout(1000, 0, 0, 8);
+    CHECK(def.snap_w == 250);
+    CHECK(def.prev_w == 333);
+    CHECK(def.mid_w == 984 - 250 - 333);
+    CHECK(def.snap_w + def.mid_w + def.prev_w + 2 * def.split_w == 1000);
+
+    // Widening preview pane keeps middle tree at least 180 px wide
+    auto wide_prev = aoni::compute_explorer_split_layout(1000, 0, 600, 8);
+    CHECK(wide_prev.mid_w >= 180);
+    CHECK(wide_prev.prev_w == 984 - wide_prev.snap_w - 180);
+    CHECK(wide_prev.snap_w + wide_prev.mid_w + wide_prev.prev_w + 2 * wide_prev.split_w == 1000);
+
+    // Shrinking snapshots pane gives more room to preview
+    auto small_snap = aoni::compute_explorer_split_layout(1000, 150, 600, 8);
+    CHECK(small_snap.snap_w == 150);
+    CHECK(small_snap.prev_w == 600);
+    CHECK(small_snap.mid_w == 984 - 150 - 600);
+
+    // Very narrow window (480 px) avoids negative widths and does not overflow
+    auto narrow = aoni::compute_explorer_split_layout(480, 300, 400, 8);
+    CHECK(narrow.snap_w >= 60);
+    CHECK(narrow.prev_w >= 80);
+    CHECK(narrow.mid_w >= 60);
+    CHECK(narrow.snap_w + narrow.mid_w + narrow.prev_w + 2 * narrow.split_w <= 480);
+}
+
+TEST_CASE("explorer_tree formats snapshot paths as Windows paths") {
+    CHECK(aoni::explorer_entry_windows_path("C") == "C:\\");
+    CHECK(aoni::explorer_entry_windows_path("C/Clarion11/AppBroker.exe") == "C:\\Clarion11\\AppBroker.exe");
+    CHECK(aoni::explorer_entry_windows_path("/D/Fotos [2024]/a.jpg") == "D:\\Fotos [2024]\\a.jpg");
+    CHECK(aoni::explorer_entry_windows_path("relativo/archivo.txt") == "relativo\\archivo.txt");
+    CHECK(aoni::explorer_entry_windows_path("").empty());
+}
