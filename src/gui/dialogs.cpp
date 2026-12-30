@@ -839,7 +839,7 @@ struct TaskDlgState {
     HFONT font = nullptr;
 
     HWND edit_name = nullptr;
-    HWND chk_enabled = nullptr;
+    HWND chk_paused = nullptr;
     HWND edit_new_src = nullptr;
     HWND list_sources = nullptr;
     HWND list_dests = nullptr;
@@ -970,7 +970,7 @@ LRESULT CALLBACK task_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     t.updated_at = now;
                 }
                 t.name = name;
-                t.enabled = (SendMessageW(st->chk_enabled, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                t.enabled = (SendMessageW(st->chk_paused, BM_GETCHECK, 0, 0) == BST_UNCHECKED);
                 t.use_vss = (SendMessageW(st->chk_vss, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 t.pre_hooks = st->pre_hooks;
                 t.post_hooks = st->post_hooks;
@@ -1058,8 +1058,8 @@ std::optional<TaskEditorOutcome> show_task_editor_dialog(
     int y = 12;
     CreateWindowW(L"STATIC", L"Nombre:", WS_CHILD | WS_VISIBLE, 16, y + 3, 60, 18, dlg, nullptr, nullptr, nullptr);
     st.edit_name = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", existing ? utf8_to_wide(existing->name).c_str() : L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 80, y, 420, 24, dlg, nullptr, nullptr, nullptr);
-    st.chk_enabled = CreateWindowW(L"BUTTON", L"Activa", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 512, y + 2, 80, 20, dlg, nullptr, nullptr, nullptr);
-    SendMessageW(st.chk_enabled, BM_SETCHECK, (!existing || existing->enabled) ? BST_CHECKED : BST_UNCHECKED, 0);
+    st.chk_paused = CreateWindowW(L"BUTTON", L"Pausada", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP, 512, y + 2, 90, 20, dlg, nullptr, nullptr, nullptr);
+    SendMessageW(st.chk_paused, BM_SETCHECK, (existing && !existing->enabled) ? BST_CHECKED : BST_UNCHECKED, 0);
     y += 34;
 
     CreateWindowW(L"STATIC", L"Qué respaldar (carpetas locales o rutas \\\\servidor\\carpeta):", WS_CHILD | WS_VISIBLE, 16, y, 570, 18, dlg, nullptr, nullptr, nullptr);
