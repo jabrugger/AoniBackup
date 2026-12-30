@@ -3,6 +3,7 @@
 #include "core/autostart.hpp"
 #include "core/crypto.hpp"
 #include "core/dashboard.hpp"
+#include "core/explorer_tree.hpp"
 #include "core/importers.hpp"
 #include "core/models.hpp"
 #include "core/notify.hpp"
@@ -104,6 +105,7 @@ enum ControlIds : int {
     ID_LV_EXP_SNAPS = 1307,
     ID_EDIT_EXP_SEARCH = 1308,
     ID_LV_EXP_FILES = 1309,
+    ID_TV_EXP_TREE = 1313,
     ID_EDIT_EXP_PREVIEW = 1310,
 
     // Destinations view
@@ -283,7 +285,8 @@ struct MainApp {
     // Explorer view
     HWND cb_exp_repo = nullptr, btn_exp_refresh = nullptr, btn_exp_newrepo = nullptr;
     HWND btn_exp_diff = nullptr, btn_exp_mount = nullptr, btn_exp_open = nullptr, btn_exp_restore_sel = nullptr, btn_exp_restore_all = nullptr;
-    HWND lv_exp_snaps = nullptr, edit_exp_search = nullptr, lv_exp_files = nullptr, edit_exp_preview = nullptr;
+    HWND lv_exp_snaps = nullptr, edit_exp_search = nullptr, lv_exp_files = nullptr, tv_exp_tree = nullptr, edit_exp_preview = nullptr;
+    HIMAGELIST exp_tree_icons = nullptr;
     std::unique_ptr<aoni::WebDavMount> webdav_mount;
 
     // Destinations view
@@ -319,9 +322,22 @@ struct MainApp {
     // Explorer view state
     std::string exp_repo_id;
     std::vector<aoni::SnapshotSummary> exp_snaps;
+    struct ExpTreeNode {
+        aoni::FileEntry entry;
+        bool loaded = false;
+        bool loading = false;
+        bool is_root = false;
+        HTREEITEM hitem = nullptr;
+    };
+
     std::string exp_snap_id;
     std::vector<aoni::FileEntry> exp_files;
     std::vector<size_t> exp_filtered;
+    std::vector<std::unique_ptr<ExpTreeNode>> exp_tree_nodes;
+    std::unordered_map<std::string, std::vector<aoni::FileEntry>> exp_dir_cache;
+    bool exp_search_mode = false;
+    bool exp_full_loaded = false;
+    bool exp_full_loading = false;
     std::wstring exp_cache_text;
 
     void set_status(const std::string& msg) {
@@ -607,23 +623,252 @@ struct MainApp {
         }
     }
 
-    void rebuild_exp_filter() {
-        int len = GetWindowTextLengthW(edit_exp_search);
-        std::wstring wq(static_cast<size_t>(std::max(0, len)), L'\0');
-        if (len > 0) GetWindowTextW(edit_exp_search, wq.data(), len + 1);
-        std::string q = to_lower_str(aoni::wide_to_utf8(wq));
+    void update_explorer_list_visibility() {
+        bool m_exp = (view_mode == ViewMode::Explorer);
+        if (tv_exp_tree) ShowWindow(tv_exp_tree, (m_exp && !exp_search_mode) ? SW_SHOW : SW_HIDE);
+        if (lv_exp_files) ShowWindow(lv_exp_files, (m_exp && exp_search_mode) ? SW_SHOW : SW_HIDE);
+    }
 
-        exp_filtered.clear();
-        exp_filtered.reserve(exp_files.size());
-        for (size_t i = 0; i < exp_files.size(); ++i) {
-            if (q.empty()) {
-                exp_filtered.push_back(i);
-            } else {
-                if (to_lower_str(exp_files[i].path).find(q) != std::string::npos) {
-                    exp_filtered.push_back(i);
-                }
+    std::string dir_cache_key(const std::string& repo_id, const std::string& snap_id, const std::string& dir_path) const {
+        return repo_id + "\n" + snap_id + "\n" + dir_path;
+    }
+
+    void clear_explorer_tree() {
+        if (tv_exp_tree) TreeView_DeleteAllItems(tv_exp_tree);
+        exp_tree_nodes.clear();
+    }
+
+    bool tree_node_alive(const ExpTreeNode* raw) const {
+        if (!raw) return false;
+        for (const auto& up : exp_tree_nodes) {
+            if (up.get() == raw) return true;
+        }
+        return false;
+    }
+
+    void insert_tree_children(HTREEITEM parent, const std::vector<aoni::FileEntry>& entries, bool is_root_level) {
+        if (!tv_exp_tree) return;
+        for (const auto& entry : entries) {
+            auto node = std::make_unique<ExpTreeNode>();
+            node->entry = entry;
+            node->is_root = is_root_level;
+            std::string base = aoni::explorer_entry_basename(entry.path);
+            std::string disp = aoni::explorer_entry_display_name(entry, is_root_level);
+            if (!entry.is_dir) {
+                disp += "   (" + fmt_bytes(entry.size) + ")";
+            }
+            std::wstring wdisp = aoni::utf8_to_wide(disp);
+
+            int img = 3;
+            int sel_img = 3;
+            if (is_root_level && entry.is_dir && base.size() == 1 &&
+                std::isalpha(static_cast<unsigned char>(base[0]))) {
+                img = 0;
+                sel_img = 0;
+            } else if (entry.is_dir) {
+                img = 1;
+                sel_img = 2;
+            }
+
+            TVINSERTSTRUCTW tvis{};
+            tvis.hParent = parent;
+            tvis.hInsertAfter = TVI_LAST;
+            tvis.item.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_CHILDREN | TVIF_PARAM;
+            tvis.item.pszText = wdisp.data();
+            tvis.item.iImage = img;
+            tvis.item.iSelectedImage = sel_img;
+            tvis.item.cChildren = entry.is_dir ? 1 : 0;
+            tvis.item.lParam = reinterpret_cast<LPARAM>(node.get());
+
+            HTREEITEM hitem = TreeView_InsertItem(tv_exp_tree, &tvis);
+            if (hitem) {
+                node->hitem = hitem;
+                exp_tree_nodes.push_back(std::move(node));
             }
         }
+    }
+
+    void set_tree_node_children_count(HTREEITEM hitem, int count) {
+        if (!tv_exp_tree || !hitem) return;
+        TVITEMW tvi{};
+        tvi.mask = TVIF_HANDLE | TVIF_CHILDREN;
+        tvi.hItem = hitem;
+        tvi.cChildren = count;
+        TreeView_SetItem(tv_exp_tree, &tvi);
+    }
+
+    void remove_loading_placeholder(HTREEITEM parent) {
+        if (!tv_exp_tree || !parent) return;
+        HTREEITEM ch = TreeView_GetChild(tv_exp_tree, parent);
+        while (ch) {
+            HTREEITEM next = TreeView_GetNextSibling(tv_exp_tree, ch);
+            TVITEMW tvi{};
+            tvi.mask = TVIF_HANDLE | TVIF_PARAM;
+            tvi.hItem = ch;
+            if (TreeView_GetItem(tv_exp_tree, &tvi) && tvi.lParam == 0) {
+                TreeView_DeleteItem(tv_exp_tree, ch);
+            }
+            ch = next;
+        }
+    }
+
+    std::optional<aoni::FileEntry> selected_explorer_entry() const {
+        if (exp_search_mode) {
+            int sel = ListView_GetNextItem(lv_exp_files, -1, LVNI_SELECTED);
+            if (sel >= 0 && static_cast<size_t>(sel) < exp_filtered.size()) {
+                return exp_files[exp_filtered[static_cast<size_t>(sel)]];
+            }
+            return std::nullopt;
+        }
+        if (!tv_exp_tree) return std::nullopt;
+        HTREEITEM hitem = TreeView_GetSelection(tv_exp_tree);
+        if (!hitem) return std::nullopt;
+        TVITEMW tvi{};
+        tvi.mask = TVIF_HANDLE | TVIF_PARAM;
+        tvi.hItem = hitem;
+        if (!TreeView_GetItem(tv_exp_tree, &tvi) || tvi.lParam == 0) return std::nullopt;
+        auto* node = reinterpret_cast<const ExpTreeNode*>(tvi.lParam);
+        if (!tree_node_alive(node)) return std::nullopt;
+        return node->entry;
+    }
+
+    void expand_tree_node_async(ExpTreeNode* node, int auto_expand_depth = 0) {
+        if (!node || !node->entry.is_dir || node->loaded || node->loading) return;
+        if (exp_repo_id.empty() || exp_snap_id.empty()) return;
+
+        const std::string rid = exp_repo_id;
+        const std::string sid = exp_snap_id;
+        const std::string dpath = node->entry.path;
+        const std::string key = dir_cache_key(rid, sid, dpath);
+
+        auto cit = exp_dir_cache.find(key);
+        if (cit != exp_dir_cache.end()) {
+            const auto& cached = cit->second;
+            insert_tree_children(node->hitem, cached, false);
+            node->loaded = true;
+            if (cached.empty()) {
+                set_tree_node_children_count(node->hitem, 0);
+            } else if (auto_expand_depth > 0 && cached.size() == 1 && cached[0].is_dir) {
+                HTREEITEM first_ch = TreeView_GetChild(tv_exp_tree, node->hitem);
+                if (first_ch) {
+                    TVITEMW tvi{};
+                    tvi.mask = TVIF_HANDLE | TVIF_PARAM;
+                    tvi.hItem = first_ch;
+                    if (TreeView_GetItem(tv_exp_tree, &tvi) && tvi.lParam != 0) {
+                        auto* cn = reinterpret_cast<ExpTreeNode*>(tvi.lParam);
+                        if (tree_node_alive(cn)) {
+                            expand_tree_node_async(cn, auto_expand_depth - 1);
+                            TreeView_Expand(tv_exp_tree, first_ch, TVE_EXPAND);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        node->loading = true;
+        TVINSERTSTRUCTW ph{};
+        ph.hParent = node->hitem;
+        ph.hInsertAfter = TVI_LAST;
+        ph.item.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_PARAM;
+        std::wstring loading_txt = L"Cargando...";
+        ph.item.pszText = loading_txt.data();
+        ph.item.iImage = 3;
+        ph.item.iSelectedImage = 3;
+        ph.item.lParam = 0;
+        TreeView_InsertItem(tv_exp_tree, &ph);
+
+        set_status("Cargando carpeta " + aoni::explorer_entry_basename(dpath) + "...");
+        HWND h = hwnd;
+        std::thread([this, h, rid, sid, dpath, key, node, auto_expand_depth]() {
+            try {
+                auto t0 = std::chrono::steady_clock::now();
+                auto repo = get_or_open_repo_cached(rid, false);
+                auto entries = repo->list_directory(sid, dpath);
+                double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                post_ui(h, [this, sid, key, node, entries = std::move(entries), ms, auto_expand_depth]() mutable {
+                    if (exp_snap_id != sid || !tree_node_alive(node)) return;
+                    remove_loading_placeholder(node->hitem);
+                    exp_dir_cache[key] = entries;
+                    insert_tree_children(node->hitem, entries, false);
+                    node->loaded = true;
+                    node->loading = false;
+                    if (entries.empty()) {
+                        set_tree_node_children_count(node->hitem, 0);
+                    }
+                    set_status("Cargados " + std::to_string(entries.size()) + " elementos en " + fmt_ms(ms));
+                    if (auto_expand_depth > 0 && entries.size() == 1 && entries[0].is_dir) {
+                        HTREEITEM first_ch = TreeView_GetChild(tv_exp_tree, node->hitem);
+                        if (first_ch) {
+                            TreeView_Expand(tv_exp_tree, first_ch, TVE_EXPAND);
+                        }
+                    }
+                });
+            } catch (const std::exception& ex) {
+                std::string err = ex.what();
+                post_ui(h, [this, sid, node, err]() {
+                    if (exp_snap_id != sid || !tree_node_alive(node)) return;
+                    remove_loading_placeholder(node->hitem);
+                    node->loading = false;
+                    set_status("Error al leer carpeta: " + err);
+                });
+            }
+        }).detach();
+    }
+
+    void load_explorer_full_for_search_async(const std::string& repo_id, const std::string& snap_id) {
+        if (repo_id.empty() || snap_id.empty() || exp_full_loaded || exp_full_loading) return;
+        exp_full_loading = true;
+        set_status("Cargando índice completo para buscar...");
+        HWND h = hwnd;
+        std::thread([this, h, repo_id, snap_id]() {
+            try {
+                auto t0 = std::chrono::steady_clock::now();
+                auto repo = get_or_open_repo_cached(repo_id, false);
+                auto full = repo->load_snapshot(snap_id);
+                double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                post_ui(h, [this, snap_id, entries = std::move(full.entries), ms]() mutable {
+                    if (exp_snap_id != snap_id) return;
+                    exp_files = std::move(entries);
+                    exp_full_loaded = true;
+                    exp_full_loading = false;
+                    rebuild_exp_filter();
+                    set_status("Índice listo (" + std::to_string(exp_files.size()) + " elementos en " + fmt_ms(ms) + ")");
+                });
+            } catch (const std::exception& ex) {
+                std::string err = ex.what();
+                post_ui(h, [this, snap_id, err]() {
+                    if (exp_snap_id != snap_id) return;
+                    exp_full_loading = false;
+                    set_status("Error al cargar índice de búsqueda: " + err);
+                });
+            }
+        }).detach();
+    }
+
+    void rebuild_exp_filter() {
+        int len = edit_exp_search ? GetWindowTextLengthW(edit_exp_search) : 0;
+        std::wstring wq(static_cast<size_t>(std::max(0, len)), L'\0');
+        if (len > 0) GetWindowTextW(edit_exp_search, wq.data(), len + 1);
+        std::string q = aoni::wide_to_utf8(wq);
+
+        if (q.empty()) {
+            exp_search_mode = false;
+            update_explorer_list_visibility();
+            return;
+        }
+
+        exp_search_mode = true;
+        update_explorer_list_visibility();
+        if (!exp_full_loaded) {
+            ListView_SetItemCountEx(lv_exp_files, 0, LVSICF_NOSCROLL);
+            if (!exp_full_loading) {
+                load_explorer_full_for_search_async(exp_repo_id, exp_snap_id);
+            }
+            return;
+        }
+
+        exp_filtered = aoni::filter_explorer_entries(exp_files, q);
         ListView_SetItemCountEx(lv_exp_files, static_cast<int>(exp_filtered.size()), LVSICF_NOSCROLL);
         InvalidateRect(lv_exp_files, nullptr, TRUE);
     }
@@ -631,6 +876,7 @@ struct MainApp {
     void load_explorer_snapshots_async(const std::string& repo_id, bool force_reopen = false) {
         if (repo_id.empty()) return;
         exp_repo_id = repo_id;
+        if (force_reopen) exp_dir_cache.clear();
         set_status("Cargando snapshots...");
         HWND h = hwnd;
         std::thread([this, h, repo_id, force_reopen]() {
@@ -657,7 +903,11 @@ struct MainApp {
                         load_explorer_files_async(repo_id, exp_snaps[0].id);
                     } else {
                         exp_snap_id.clear();
+                        clear_explorer_tree();
                         exp_files.clear();
+                        exp_filtered.clear();
+                        exp_full_loaded = false;
+                        exp_full_loading = false;
                         rebuild_exp_filter();
                         SetWindowTextW(edit_exp_preview, L"Este destino todavía no tiene snapshots.");
                     }
@@ -671,24 +921,54 @@ struct MainApp {
 
     void load_explorer_files_async(const std::string& repo_id, const std::string& snap_id) {
         exp_snap_id = snap_id;
-        set_status("Cargando árbol de archivos...");
+        clear_explorer_tree();
+        exp_files.clear();
+        exp_filtered.clear();
+        exp_full_loaded = false;
+        exp_full_loading = false;
+        if (edit_exp_search) SetWindowTextW(edit_exp_search, L"");
+        exp_search_mode = false;
+        update_explorer_list_visibility();
+
+        set_status("Cargando raíz del snapshot...");
+        const std::string key = dir_cache_key(repo_id, snap_id, "");
+        auto finish_root = [this](const std::vector<aoni::FileEntry>& entries, double ms) {
+            insert_tree_children(TVI_ROOT, entries, true);
+            set_status("Raíz cargada en " + fmt_ms(ms) + " · expandí carpetas para explorar");
+            SetWindowTextW(edit_exp_preview, L"Expandí una carpeta para explorar su contenido, hacé clic en un archivo para previsualizarlo en memoria (0 escrituras en disco), o doble clic para abrirlo.");
+            if (entries.size() == 1 && entries[0].is_dir && !exp_tree_nodes.empty()) {
+                HTREEITEM only_root = exp_tree_nodes[0]->hitem;
+                if (only_root) {
+                    expand_tree_node_async(exp_tree_nodes[0].get(), 1);
+                    TreeView_Expand(tv_exp_tree, only_root, TVE_EXPAND);
+                }
+            }
+        };
+
+        auto cit = exp_dir_cache.find(key);
+        if (cit != exp_dir_cache.end()) {
+            finish_root(cit->second, 0.0);
+            return;
+        }
+
         HWND h = hwnd;
-        std::thread([this, h, repo_id, snap_id]() {
+        std::thread([this, h, repo_id, snap_id, key, finish_root]() {
             try {
                 auto t0 = std::chrono::steady_clock::now();
                 auto repo = get_or_open_repo_cached(repo_id, false);
-                auto full = repo->load_snapshot(snap_id);
+                auto entries = repo->list_directory(snap_id, "");
                 double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                post_ui(h, [this, snap_id, entries = std::move(full.entries), ms]() mutable {
+                post_ui(h, [this, snap_id, key, entries = std::move(entries), ms, finish_root]() mutable {
                     if (exp_snap_id != snap_id) return;
-                    exp_files = std::move(entries);
-                    rebuild_exp_filter();
-                    set_status("Listados " + std::to_string(exp_files.size()) + " elementos en " + fmt_ms(ms) + " (doble clic para abrir sin extraer)");
-                    SetWindowTextW(edit_exp_preview, L"Hacé clic en un archivo para previsualizarlo en memoria (0 escrituras en disco), o doble clic para abrirlo con su programa asociado.");
+                    exp_dir_cache[key] = entries;
+                    finish_root(entries, ms);
                 });
             } catch (const std::exception& ex) {
                 std::string err = ex.what();
-                post_ui(h, [this, err]() { set_status("Error al listar archivos: " + err); });
+                post_ui(h, [this, snap_id, err]() {
+                    if (exp_snap_id != snap_id) return;
+                    set_status("Error al listar raíz del snapshot: " + err);
+                });
             }
         }).detach();
     }
@@ -1063,6 +1343,13 @@ struct MainApp {
             InvalidateRect(lv, nullptr, TRUE);
         }
         if (cb_exp_repo) SetWindowTheme(cb_exp_repo, dark ? L"DarkMode_CFD" : L"CFD", nullptr);
+        if (tv_exp_tree) {
+            SetWindowTheme(tv_exp_tree, lv_theme, nullptr);
+            TreeView_SetBkColor(tv_exp_tree, pal.surface);
+            TreeView_SetTextColor(tv_exp_tree, pal.ink);
+            TreeView_SetLineColor(tv_exp_tree, pal.border);
+            InvalidateRect(tv_exp_tree, nullptr, TRUE);
+        }
 
         recompute_dashboard_metrics();
         refresh_tasks_lv();
@@ -1086,7 +1373,8 @@ struct MainApp {
 
         show(cb_exp_repo, m_exp); show(btn_exp_refresh, m_exp); show(btn_exp_newrepo, m_exp);
         show(btn_exp_diff, m_exp); show(btn_exp_mount, m_exp); show(btn_exp_open, m_exp); show(btn_exp_restore_sel, m_exp); show(btn_exp_restore_all, m_exp);
-        show(lv_exp_snaps, m_exp); show(edit_exp_search, m_exp); show(lv_exp_files, m_exp); show(edit_exp_preview, m_exp);
+        show(lv_exp_snaps, m_exp); show(edit_exp_search, m_exp); show(edit_exp_preview, m_exp);
+        update_explorer_list_visibility();
 
         show(btn_dest_new, m_dst); show(btn_dest_check, m_dst); show(btn_dest_check_sample, m_dst);
         show(btn_dest_compact, m_dst); show(btn_dest_del, m_dst); show(btn_dest_key, m_dst); show(btn_dest_net, m_dst); show(lv_dests, m_dst);
@@ -1170,7 +1458,7 @@ struct MainApp {
         MoveWindow(btn_save_log, rx + rw - 98, lower_y - 23, 98, 21, TRUE);
 
         // ViewMode::Explorer (responsive: never overlaps at any window width)
-        const int w_ref = 74, w_new = 114, w_diff = 80, w_mnt = 98, w_open = 90, w_rsel = 122, w_rall = 122;
+        const int w_ref = 74, w_new = 128, w_diff = 80, w_mnt = 98, w_open = 90, w_rsel = 122, w_rall = 122;
         const int right_grp = w_diff + 6 + w_mnt + 6 + w_open + 6 + w_rsel + 6 + w_rall;
         const int left_btns = w_ref + 6 + w_new;
         int py = ry + 38;
@@ -1213,6 +1501,7 @@ struct MainApp {
         MoveWindow(lv_exp_snaps, rx, py, snap_w, ph, TRUE);
         MoveWindow(edit_exp_search, rx + snap_w + 8, py, mid_w, 26, TRUE);
         MoveWindow(lv_exp_files, rx + snap_w + 8, py + 32, mid_w, ph - 32, TRUE);
+        MoveWindow(tv_exp_tree, rx + snap_w + 8, py + 32, mid_w, ph - 32, TRUE);
         MoveWindow(edit_exp_preview, rx + snap_w + 8 + mid_w + 8, py, prev_w, ph, TRUE);
 
         // ViewMode::Destinations
@@ -1707,6 +1996,33 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     const auto& e = app->exp_files[app->exp_filtered[static_cast<size_t>(sel)]];
                     if (!e.is_dir) app->open_file_ephemeral_async(e.path);
                 }
+            } else if (hdr->idFrom == ID_TV_EXP_TREE && hdr->code == TVN_ITEMEXPANDINGW) {
+                auto* pnmtv = reinterpret_cast<NMTREEVIEWW*>(lp);
+                if (pnmtv->action == TVE_EXPAND && pnmtv->itemNew.lParam != 0) {
+                    auto* node = reinterpret_cast<MainApp::ExpTreeNode*>(pnmtv->itemNew.lParam);
+                    if (app->tree_node_alive(node)) {
+                        app->expand_tree_node_async(node, 0);
+                    }
+                }
+            } else if (hdr->idFrom == ID_TV_EXP_TREE && hdr->code == TVN_SELCHANGEDW) {
+                auto* pnmtv = reinterpret_cast<NMTREEVIEWW*>(lp);
+                if (pnmtv->itemNew.lParam != 0) {
+                    auto* node = reinterpret_cast<MainApp::ExpTreeNode*>(pnmtv->itemNew.lParam);
+                    if (app->tree_node_alive(node)) {
+                        if (!node->entry.is_dir) {
+                            app->preview_file_async(node->entry.path);
+                        } else {
+                            std::wstring info = L"Carpeta: " + aoni::utf8_to_wide(node->entry.path) +
+                                L"\r\n\r\nHacé clic en \"Restaurar selección\" para restaurar esta carpeta completa, "
+                                L"o expandila para navegar su contenido.";
+                            SetWindowTextW(app->edit_exp_preview, info.c_str());
+                        }
+                    }
+                }
+            } else if (hdr->idFrom == ID_TV_EXP_TREE && hdr->code == NM_DBLCLK) {
+                if (auto e = app->selected_explorer_entry(); e && !e->is_dir) {
+                    app->open_file_ephemeral_async(e->path);
+                }
             }
             return 0;
         }
@@ -2052,18 +2368,15 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     app->set_status("Seleccioná un destino y un snapshot para montar.");
                 }
             } else if (id == ID_BTN_EXP_OPEN) {
-                int sel = ListView_GetNextItem(app->lv_exp_files, -1, LVNI_SELECTED);
-                if (sel >= 0 && static_cast<size_t>(sel) < app->exp_filtered.size()) {
-                    const auto& e = app->exp_files[app->exp_filtered[static_cast<size_t>(sel)]];
-                    if (!e.is_dir) app->open_file_ephemeral_async(e.path);
+                if (auto e = app->selected_explorer_entry(); e && !e->is_dir) {
+                    app->open_file_ephemeral_async(e->path);
                 }
             } else if (id == ID_BTN_EXP_RESTORE_SEL || id == ID_BTN_EXP_RESTORE_ALL) {
                 if (!app->exp_repo_id.empty() && !app->exp_snap_id.empty()) {
                     std::string sub;
                     if (id == ID_BTN_EXP_RESTORE_SEL) {
-                        int sel = ListView_GetNextItem(app->lv_exp_files, -1, LVNI_SELECTED);
-                        if (sel >= 0 && static_cast<size_t>(sel) < app->exp_filtered.size()) {
-                            sub = app->exp_files[app->exp_filtered[static_cast<size_t>(sel)]].path;
+                        if (auto e = app->selected_explorer_entry()) {
+                            sub = e->path;
                         } else {
                             return 0;
                         }
@@ -2251,6 +2564,10 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 if (app->tray_added) Shell_NotifyIconW(NIM_DELETE, &app->nid);
                 if (app->scheduler_thread.joinable()) app->scheduler_thread.join();
+                if (app->exp_tree_icons) {
+                    ImageList_Destroy(app->exp_tree_icons);
+                    app->exp_tree_icons = nullptr;
+                }
             }
             PostQuitMessage(0);
             return 0;
@@ -2305,7 +2622,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     }
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
 
     ULONG_PTR gdiplus_token = 0;
@@ -2431,6 +2748,27 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     ListView_SetExtendedListViewStyle(app.lv_exp_files, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     lv_add_col(app.lv_exp_files, 0, L"Ruta", 320);
     lv_add_col(app.lv_exp_files, 1, L"Tamaño", 85);
+
+    app.tv_exp_tree = CreateWindowExW(
+        WS_EX_CLIENTEDGE, WC_TREEVIEWW, L"",
+        WS_CHILD | TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT,
+        0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_TV_EXP_TREE), hinst, nullptr);
+    app.exp_tree_icons = ImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK, 4, 1);
+    if (app.exp_tree_icons) {
+        const SHSTOCKICONID stock_ids[4] = {
+            SIID_DRIVEFIXED, SIID_FOLDER, SIID_FOLDEROPEN, SIID_DOCNOASSOC
+        };
+        for (SHSTOCKICONID sid : stock_ids) {
+            SHSTOCKICONINFO sii{sizeof(sii)};
+            if (SUCCEEDED(SHGetStockIconInfo(sid, SHGSI_ICON | SHGSI_SMALLICON, &sii)) && sii.hIcon) {
+                ImageList_AddIcon(app.exp_tree_icons, sii.hIcon);
+                DestroyIcon(sii.hIcon);
+            } else {
+                ImageList_AddIcon(app.exp_tree_icons, LoadIconW(nullptr, IDI_APPLICATION));
+            }
+        }
+        TreeView_SetImageList(app.tv_exp_tree, app.exp_tree_icons, TVSIL_NORMAL);
+    }
 
     app.edit_exp_preview = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_EXP_PREVIEW), hinst, nullptr);
 
