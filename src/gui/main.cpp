@@ -338,6 +338,9 @@ struct MainApp {
     bool exp_search_mode = false;
     bool exp_full_loaded = false;
     bool exp_full_loading = false;
+    uint64_t exp_repo_gen = 0;
+    uint64_t exp_snap_gen = 0;
+    bool suppress_exp_snap_sel = false;
     std::wstring exp_cache_text;
 
     void set_status(const std::string& msg) {
@@ -738,6 +741,7 @@ struct MainApp {
 
         const std::string rid = exp_repo_id;
         const std::string sid = exp_snap_id;
+        const uint64_t sgen = exp_snap_gen;
         const std::string dpath = node->entry.path;
         const std::string key = dir_cache_key(rid, sid, dpath);
 
@@ -780,14 +784,14 @@ struct MainApp {
 
         set_status("Cargando carpeta " + aoni::explorer_entry_basename(dpath) + "...");
         HWND h = hwnd;
-        std::thread([this, h, rid, sid, dpath, key, node, auto_expand_depth]() {
+        std::thread([this, h, rid, sid, sgen, dpath, key, node, auto_expand_depth]() {
             try {
                 auto t0 = std::chrono::steady_clock::now();
                 auto repo = get_or_open_repo_cached(rid, false);
                 auto entries = repo->list_directory(sid, dpath);
                 double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                post_ui(h, [this, sid, key, node, entries = std::move(entries), ms, auto_expand_depth]() mutable {
-                    if (exp_snap_id != sid || !tree_node_alive(node)) return;
+                post_ui(h, [this, sid, sgen, key, node, entries = std::move(entries), ms, auto_expand_depth]() mutable {
+                    if (sgen != exp_snap_gen || exp_snap_id != sid || !tree_node_alive(node)) return;
                     remove_loading_placeholder(node->hitem);
                     exp_dir_cache[key] = entries;
                     insert_tree_children(node->hitem, entries, false);
@@ -806,8 +810,8 @@ struct MainApp {
                 });
             } catch (const std::exception& ex) {
                 std::string err = ex.what();
-                post_ui(h, [this, sid, node, err]() {
-                    if (exp_snap_id != sid || !tree_node_alive(node)) return;
+                post_ui(h, [this, sid, sgen, node, err]() {
+                    if (sgen != exp_snap_gen || exp_snap_id != sid || !tree_node_alive(node)) return;
                     remove_loading_placeholder(node->hitem);
                     node->loading = false;
                     set_status("Error al leer carpeta: " + err);
@@ -819,16 +823,17 @@ struct MainApp {
     void load_explorer_full_for_search_async(const std::string& repo_id, const std::string& snap_id) {
         if (repo_id.empty() || snap_id.empty() || exp_full_loaded || exp_full_loading) return;
         exp_full_loading = true;
+        const uint64_t sgen = exp_snap_gen;
         set_status("Cargando índice completo para buscar...");
         HWND h = hwnd;
-        std::thread([this, h, repo_id, snap_id]() {
+        std::thread([this, h, repo_id, snap_id, sgen]() {
             try {
                 auto t0 = std::chrono::steady_clock::now();
                 auto repo = get_or_open_repo_cached(repo_id, false);
                 auto full = repo->load_snapshot(snap_id);
                 double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                post_ui(h, [this, snap_id, entries = std::move(full.entries), ms]() mutable {
-                    if (exp_snap_id != snap_id) return;
+                post_ui(h, [this, snap_id, sgen, entries = std::move(full.entries), ms]() mutable {
+                    if (sgen != exp_snap_gen || exp_snap_id != snap_id) return;
                     exp_files = std::move(entries);
                     exp_full_loaded = true;
                     exp_full_loading = false;
@@ -837,8 +842,8 @@ struct MainApp {
                 });
             } catch (const std::exception& ex) {
                 std::string err = ex.what();
-                post_ui(h, [this, snap_id, err]() {
-                    if (exp_snap_id != snap_id) return;
+                post_ui(h, [this, snap_id, sgen, err]() {
+                    if (sgen != exp_snap_gen || exp_snap_id != snap_id) return;
                     exp_full_loading = false;
                     set_status("Error al cargar índice de búsqueda: " + err);
                 });
@@ -876,15 +881,16 @@ struct MainApp {
     void load_explorer_snapshots_async(const std::string& repo_id, bool force_reopen = false) {
         if (repo_id.empty()) return;
         exp_repo_id = repo_id;
+        const uint64_t rgen = ++exp_repo_gen;
         if (force_reopen) exp_dir_cache.clear();
         set_status("Cargando snapshots...");
         HWND h = hwnd;
-        std::thread([this, h, repo_id, force_reopen]() {
+        std::thread([this, h, repo_id, rgen, force_reopen]() {
             try {
                 auto repo = get_or_open_repo_cached(repo_id, force_reopen);
                 auto snaps = repo->list_snapshots();
-                post_ui(h, [this, repo_id, snaps = std::move(snaps)]() mutable {
-                    if (exp_repo_id != repo_id) return;
+                post_ui(h, [this, repo_id, rgen, snaps = std::move(snaps)]() mutable {
+                    if (rgen != exp_repo_gen || exp_repo_id != repo_id) return;
                     exp_snaps = std::move(snaps);
                     ListView_DeleteAllItems(lv_exp_snaps);
                     for (size_t i = 0; i < exp_snaps.size(); ++i) {
@@ -899,9 +905,12 @@ struct MainApp {
                     }
                     set_status("Snapshots cargados: " + std::to_string(exp_snaps.size()));
                     if (!exp_snaps.empty()) {
+                        suppress_exp_snap_sel = true;
                         ListView_SetItemState(lv_exp_snaps, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                        suppress_exp_snap_sel = false;
                         load_explorer_files_async(repo_id, exp_snaps[0].id);
                     } else {
+                        ++exp_snap_gen;
                         exp_snap_id.clear();
                         clear_explorer_tree();
                         exp_files.clear();
@@ -914,12 +923,16 @@ struct MainApp {
                 });
             } catch (const std::exception& ex) {
                 std::string err = ex.what();
-                post_ui(h, [this, err]() { set_status("Error al abrir destino: " + err); });
+                post_ui(h, [this, rgen, err]() {
+                    if (rgen != exp_repo_gen) return;
+                    set_status("Error al abrir destino: " + err);
+                });
             }
         }).detach();
     }
 
     void load_explorer_files_async(const std::string& repo_id, const std::string& snap_id) {
+        const uint64_t sgen = ++exp_snap_gen;
         exp_snap_id = snap_id;
         clear_explorer_tree();
         exp_files.clear();
@@ -933,6 +946,7 @@ struct MainApp {
         set_status("Cargando raíz del snapshot...");
         const std::string key = dir_cache_key(repo_id, snap_id, "");
         auto finish_root = [this](const std::vector<aoni::FileEntry>& entries, double ms) {
+            clear_explorer_tree();
             insert_tree_children(TVI_ROOT, entries, true);
             set_status("Raíz cargada en " + fmt_ms(ms) + " · expandí carpetas para explorar");
             SetWindowTextW(edit_exp_preview, L"Expandí una carpeta para explorar su contenido, hacé clic en un archivo para previsualizarlo en memoria (0 escrituras en disco), o doble clic para abrirlo.");
@@ -952,21 +966,21 @@ struct MainApp {
         }
 
         HWND h = hwnd;
-        std::thread([this, h, repo_id, snap_id, key, finish_root]() {
+        std::thread([this, h, repo_id, snap_id, sgen, key, finish_root]() {
             try {
                 auto t0 = std::chrono::steady_clock::now();
                 auto repo = get_or_open_repo_cached(repo_id, false);
                 auto entries = repo->list_directory(snap_id, "");
                 double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                post_ui(h, [this, snap_id, key, entries = std::move(entries), ms, finish_root]() mutable {
-                    if (exp_snap_id != snap_id) return;
+                post_ui(h, [this, snap_id, sgen, key, entries = std::move(entries), ms, finish_root]() mutable {
+                    if (sgen != exp_snap_gen || exp_snap_id != snap_id) return;
                     exp_dir_cache[key] = entries;
                     finish_root(entries, ms);
                 });
             } catch (const std::exception& ex) {
                 std::string err = ex.what();
-                post_ui(h, [this, snap_id, err]() {
-                    if (exp_snap_id != snap_id) return;
+                post_ui(h, [this, snap_id, sgen, err]() {
+                    if (sgen != exp_snap_gen || exp_snap_id != snap_id) return;
                     set_status("Error al listar raíz del snapshot: " + err);
                 });
             }
@@ -1969,7 +1983,9 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             } else if (hdr->idFrom == ID_LV_EXP_SNAPS && hdr->code == LVN_ITEMCHANGED) {
                 auto* nm = reinterpret_cast<NMLISTVIEW*>(lp);
-                if ((nm->uNewState & LVIS_SELECTED) && nm->iItem >= 0 && static_cast<size_t>(nm->iItem) < app->exp_snaps.size()) {
+                if (!app->suppress_exp_snap_sel &&
+                    (nm->uNewState & LVIS_SELECTED) && !(nm->uOldState & LVIS_SELECTED) &&
+                    nm->iItem >= 0 && static_cast<size_t>(nm->iItem) < app->exp_snaps.size()) {
                     app->load_explorer_files_async(app->exp_repo_id, app->exp_snaps[static_cast<size_t>(nm->iItem)].id);
                 }
             } else if (hdr->idFrom == ID_LV_EXP_FILES && hdr->code == LVN_GETDISPINFOW) {
