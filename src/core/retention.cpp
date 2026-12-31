@@ -1,7 +1,8 @@
 #include "core/retention.hpp"
 
-#include <sstream>
+#include <algorithm>
 #include <map>
+#include <sstream>
 #include <unordered_set>
 
 namespace aoni {
@@ -41,12 +42,17 @@ RetentionPlan plan_retention(
         }
     }
     if (newest_verified) keep.insert(newest_verified->id);
+    const auto newest = std::max_element(candidates.begin(), candidates.end(),
+        [](const RetentionCandidate& a, const RetentionCandidate& b) { return a.time_unix < b.time_unix; });
+    if (newest != candidates.end()) keep.insert(newest->id);
 
     // 3. Distinct monthly versions (verified snapshots only)
-    if (policy.monthly_distinct_keep > 0) {
+    auto monthly_chain = [&](const std::function<bool(const RetentionCandidate&)>& eligible) {
+        std::vector<std::string> ids;
+        if (policy.monthly_distinct_keep == 0) return ids;
         std::map<std::string, const RetentionCandidate*> latest_per_month;
         for (const auto& c : candidates) {
-            if (c.is_partial) continue;
+            if (!eligible(c)) continue;
             auto it = latest_per_month.find(c.year_month);
             if (it == latest_per_month.end() || c.time_unix > it->second->time_unix) {
                 latest_per_month[c.year_month] = &c;
@@ -75,9 +81,17 @@ RetentionPlan plan_retention(
         size_t start = distinct_chain.size() > keep_n ? (distinct_chain.size() - keep_n) : 0;
         for (size_t i = start; i < distinct_chain.size(); ++i) {
             keep.insert(distinct_chain[i]->id);
-            plan.monthly_distinct_ids.push_back(distinct_chain[i]->id);
+            ids.push_back(distinct_chain[i]->id);
         }
-    }
+        return ids;
+    };
+    plan.monthly_distinct_ids = monthly_chain([](const RetentionCandidate& c) { return !c.is_partial; });
+
+    // 4. A task that always has some unreadable file never produces a verified snapshot. Its months
+    // since the last verified one are kept too, without taking the place of any verified version.
+    plan.monthly_unverified_ids = monthly_chain([&](const RetentionCandidate& c) {
+        return c.is_partial && (!newest_verified || c.time_unix > newest_verified->time_unix);
+    });
 
     for (const auto& c : candidates) {
         if (keep.count(c.id)) plan.keep_ids.push_back(c.id);

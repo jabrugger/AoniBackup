@@ -1,4 +1,5 @@
 #include "core/destsync.hpp"
+#include "core/modeswitch.hpp"
 #include "core/netshare.hpp"
 #include "core/service.hpp"
 #include "core/models.hpp"
@@ -33,37 +34,20 @@ PSECURITY_DESCRIPTOR create_pipe_sd() {
     return psd;
 }
 
-void migrate_user_data_to_service_if_needed() {
-    fs::path svc_db = Store::service_db_path();
-    if (fs::exists(svc_db)) return;
+std::string describe_moved(const std::vector<fs::path>& moved) {
+    if (moved.empty()) return "";
+    std::string out = "Por seguridad se apartaron archivos que no había creado un administrador y que el servicio "
+                      "habría usado con permisos de sistema. No se borró nada:";
+    for (const auto& p : moved) out += "\n- " + wide_to_utf8(p.wstring());
+    return out;
+}
 
-    fs::path usr_db = Store::user_db_path();
-    if (!fs::exists(usr_db)) return;
-
-    try {
-        Store src(usr_db);
-        Store dst(svc_db);
-        WindowsCredentialStore usr_creds;
-        MachineDpapiCredentialStore svc_creds(MachineDpapiCredentialStore::default_vault_dir());
-
-        for (const auto& r : src.list_repositories()) {
-            dst.upsert_repository(r);
-            try {
-                std::string key = usr_creds.get_repo_key(r.id);
-                svc_creds.set_repo_key(r.id, key);
-                if (!r.net_user.empty()) {
-                    svc_creds.set_repo_key(net_password_id(r.id), usr_creds.get_repo_key(net_password_id(r.id)));
-                }
-            } catch (...) {
-                // Keep going if a legacy key is missing; user can re-enter recovery key later.
-            }
-        }
-        for (const auto& t : src.list_tasks()) {
-            dst.upsert_task(t);
-        }
-    } catch (...) {
-        // Non-fatal: service still starts with a clean DB in %ProgramData%.
-    }
+/// Locks down the data folder before the service trusts anything in it.
+void prepare_service_data() {
+    const auto moved = Store::ensure_service_data_dir_acls();
+    if (moved.empty()) return; // the usual case: do not open the database twice
+    Store store(Store::service_db_path());
+    add_mode_notice(store, describe_moved(moved));
 }
 
 void wait_for_service_state(SC_HANDLE svc, DWORD target_state, DWORD timeout_ms) {
@@ -145,14 +129,27 @@ bool is_service_running() {
     return query_service_state() == ServiceState::Running;
 }
 
-void install_service(const fs::path& aoni_exe_path, const std::string& account, const std::string& password) {
+std::string install_service(const fs::path& aoni_exe_path, const std::string& account, const std::string& password) {
     fs::path abs_exe = fs::absolute(aoni_exe_path);
     if (!fs::exists(abs_exe)) {
         throw std::runtime_error("No se encontró el ejecutable del servicio: " + wide_to_utf8(abs_exe.wstring()));
     }
 
-    Store::ensure_service_data_dir_acls();
-    migrate_user_data_to_service_if_needed();
+    // Reinstalling over an existing service (every upgrade does) must not bring back the old user copy.
+    const bool entering_service_mode = !is_service_installed() || !fs::exists(Store::service_db_path());
+    std::string notice = describe_moved(Store::ensure_service_data_dir_acls());
+    if (entering_service_mode) {
+        WindowsCredentialStore user_creds;
+        MachineDpapiCredentialStore machine_creds(MachineDpapiCredentialStore::default_vault_dir());
+        const auto carried = describe_carry_over(carry_over_config(
+            Store::user_db_path(), user_creds, Store::service_db_path(), machine_creds));
+        if (!notice.empty() && !carried.empty()) notice += "\n\n";
+        notice += carried;
+    }
+    if (!notice.empty()) {
+        Store store(Store::service_db_path());
+        add_mode_notice(store, notice);
+    }
 
     std::wstring cmdline = L"\"" + abs_exe.wstring() + L"\" --service";
     std::wstring acct_w = utf8_to_wide(account);
@@ -229,6 +226,7 @@ void install_service(const fs::path& aoni_exe_path, const std::string& account, 
 
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
+    return notice;
 }
 
 void start_service() {
@@ -282,7 +280,7 @@ void stop_service() {
     CloseServiceHandle(scm);
 }
 
-void uninstall_service() {
+std::string uninstall_service() {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) throw std::runtime_error(format_win_err("OpenSCManagerW falló", GetLastError()));
 
@@ -290,13 +288,33 @@ void uninstall_service() {
     if (!svc) {
         DWORD err = GetLastError();
         CloseServiceHandle(scm);
-        if (err == ERROR_SERVICE_DOES_NOT_EXIST) return;
+        if (err == ERROR_SERVICE_DOES_NOT_EXIST) return "";
         throw std::runtime_error(format_win_err("OpenServiceW falló", err));
     }
 
     SERVICE_STATUS ss{};
     if (ControlService(svc, SERVICE_CONTROL_STOP, &ss)) {
         wait_for_service_state(svc, SERVICE_STOPPED, 15000);
+    }
+
+    // The application mode goes on with what the service had. A failure here does not keep the
+    // service: nothing is lost, because its own copy stays in %ProgramData%.
+    std::string notice;
+    try {
+        HybridCredentialStore service_creds;
+        WindowsCredentialStore user_creds;
+        notice = describe_carry_over(carry_over_config(
+            Store::service_db_path(), service_creds, Store::user_db_path(), user_creds));
+    } catch (const std::exception& ex) {
+        notice = "No se pudo traer la configuración del servicio al modo aplicación: " + std::string(ex.what()) +
+                 "\nSigue guardada en " + wide_to_utf8(Store::service_db_path().parent_path().wstring()) +
+                 "; si reinstalás el servicio la vas a recuperar.";
+    }
+    try {
+        Store store(Store::user_db_path());
+        add_mode_notice(store, notice);
+    } catch (const std::exception&) {
+        // The caller still gets it.
     }
 
     if (!DeleteService(svc)) {
@@ -310,6 +328,7 @@ void uninstall_service() {
 
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
+    return notice;
 }
 
 // ---- ServiceEngine (Named Pipe IPC + Background Scheduler) ----
@@ -337,6 +356,11 @@ void ServiceEngine::start() {
     }
     monitor_ = MonitorStatus{};
     monitor_.instance = generate_uuid_v4();
+    try {
+        Store(db_path_).fail_interrupted_runs(INTERRUPTED_BY_CRASH);
+    } catch (const std::exception& ex) {
+        report_problem("Base de datos", ex.what());
+    }
     pipe_thread_ = std::thread(&ServiceEngine::pipe_loop, this);
     monitor_thread_ = std::thread(&ServiceEngine::monitor_loop, this);
     if (enable_scheduler_) {
@@ -347,7 +371,10 @@ void ServiceEngine::start() {
 void ServiceEngine::stop() noexcept {
     bool was_stopping = stop_flag_.exchange(true, std::memory_order_relaxed);
     if (was_stopping) return;
-    cancel_active_.store(true, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        for (auto& [id, run] : runs_) run.cancel->store(true);
+    }
 
     if (stop_event_) {
         SetEvent(static_cast<HANDLE>(stop_event_));
@@ -356,6 +383,11 @@ void ServiceEngine::stop() noexcept {
     if (pipe_thread_.joinable()) pipe_thread_.join();
     if (monitor_thread_.joinable()) monitor_thread_.join();
     if (sched_thread_.joinable()) sched_thread_.join();
+    // Nothing starts a run any more, so the map no longer changes: the runs use this object until they end.
+    for (auto& [id, run] : runs_) {
+        if (run.thread.joinable()) run.thread.join();
+    }
+    runs_.clear();
 
     if (stop_event_) {
         CloseHandle(static_cast<HANDLE>(stop_event_));
@@ -363,76 +395,113 @@ void ServiceEngine::stop() noexcept {
     }
 }
 
-void ServiceEngine::dispatch_task(const std::string& task_id) {
-    {
-        std::lock_guard<std::mutex> lk(state_mu_);
-        if (!active_task_ids_.insert(task_id).second) return;
+void ServiceEngine::publish_result(const std::string& task, const std::string& status, const std::string& message) {
+    ++last_finished_seq_;
+    monitor_.last_seq = last_finished_seq_;
+    monitor_.last_task = task;
+    monitor_.last_status = status;
+    if (status == "failed" || status == "partial") {
+        monitor_.problem_seq = last_finished_seq_;
+        monitor_.problem_task = task;
+        monitor_.problem_status = status;
     }
-    cancel_active_.store(false, std::memory_order_relaxed);
+    last_finished_msg_ = message;
+    last_finished_status_ = status;
+    last_finished_task_ = task;
+}
 
-    std::thread([this, task_id]() {
-        std::string final_msg;
-        std::string final_status = "failed";
-        std::string final_task = task_id;
-        try {
-            std::lock_guard<std::mutex> serial(backup_serial_mu_);
-            Store store(db_path_);
-            {
-                auto task = store.get_task(task_id);
-                if (task) final_task = task->name;
-                std::lock_guard<std::mutex> lk(state_mu_);
-                monitor_.running_task = task ? task->name : std::string();
-                monitor_.pct = 0;
-            }
-            auto on_prog = [this, task_id](const BackupProgress& p) {
-                int pct = 0;
-                if (p.bytes_total > 0) {
-                    pct = static_cast<int>(std::min<uint64_t>(100, (p.bytes_done * 100) / p.bytes_total));
-                } else if (p.files_total > 0) {
-                    pct = static_cast<int>(std::min<uint64_t>(100, (p.files_done * 100) / p.files_total));
-                }
-                std::lock_guard<std::mutex> lk(state_mu_);
-                progress_.running = true;
-                progress_.task_id = task_id;
-                progress_.destination_name = p.destination_name;
-                progress_.pct = pct;
-                progress_.files_done = p.files_done;
-                progress_.files_total = p.files_total;
-                progress_.bytes_done = p.bytes_done;
-                progress_.bytes_total = p.bytes_total;
-                progress_.elapsed_ms = p.elapsed_ms;
-                progress_.current_file = p.current_file;
-                monitor_.pct = pct;
-            };
-            auto run = run_task(store, *creds_, task_id, on_prog, &cancel_active_);
-            final_status = run_status_str(run.status);
-            final_task = run.task_name;
-            final_msg = "Tarea \"" + run.task_name + "\" finalizada: " +
-                        run.summary.value_or(final_status);
-        } catch (const std::exception& ex) {
-            final_msg = std::string("Error en servicio: ") + ex.what();
+void ServiceEngine::report_problem(const std::string& subject, const std::string& message) {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    const std::string text = subject + ": " + message;
+    if (text == last_problem_) return;
+    last_problem_ = text;
+    publish_result(subject, "failed", text);
+}
+
+void ServiceEngine::dispatch_task(const std::string& task_id) {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    if (stop_flag_.load() || active_task_ids_.count(task_id)) return;
+    for (auto it = runs_.begin(); it != runs_.end();) {
+        if (it->second.finished) {
+            it->second.thread.join(); // it already released state_mu_ for the last time
+            it = runs_.erase(it);
+        } else {
+            ++it;
         }
-
-        std::lock_guard<std::mutex> lk(state_mu_);
+    }
+    auto& run = runs_[task_id];
+    active_task_ids_.insert(task_id);
+    try {
+        run.thread = std::thread([this, task_id, cancel = run.cancel]() { execute_task(task_id, *cancel); });
+    } catch (const std::exception&) {
         active_task_ids_.erase(task_id);
-        if (active_task_ids_.empty()) {
-            progress_ = ServiceProgressInfo{};
-            monitor_.running_task.clear();
+        runs_.erase(task_id);
+        throw;
+    }
+}
+
+void ServiceEngine::execute_task(const std::string& task_id, std::atomic<bool>& cancel) {
+    std::string final_msg;
+    std::string final_status = "failed";
+    std::string final_task = task_id;
+    bool started = false;
+    try {
+        std::lock_guard<std::mutex> serial(backup_serial_mu_);
+        Store store(db_path_);
+        {
+            auto task = store.get_task(task_id);
+            if (task) final_task = task->name;
+            std::lock_guard<std::mutex> lk(state_mu_);
+            monitor_.running_task = task ? task->name : std::string();
             monitor_.pct = 0;
         }
-        ++last_finished_seq_;
-        monitor_.last_seq = last_finished_seq_;
-        monitor_.last_task = final_task;
-        monitor_.last_status = final_status;
-        if (final_status == "failed" || final_status == "partial") {
-            monitor_.problem_seq = last_finished_seq_;
-            monitor_.problem_task = final_task;
-            monitor_.problem_status = final_status;
+        auto on_prog = [this, task_id](const BackupProgress& p) {
+            int pct = 0;
+            if (p.bytes_total > 0) {
+                pct = static_cast<int>(std::min<uint64_t>(100, (p.bytes_done * 100) / p.bytes_total));
+            } else if (p.files_total > 0) {
+                pct = static_cast<int>(std::min<uint64_t>(100, (p.files_done * 100) / p.files_total));
+            }
+            std::lock_guard<std::mutex> lk(state_mu_);
+            progress_.running = true;
+            progress_.task_id = task_id;
+            progress_.destination_name = p.destination_name;
+            progress_.pct = pct;
+            progress_.files_done = p.files_done;
+            progress_.files_total = p.files_total;
+            progress_.bytes_done = p.bytes_done;
+            progress_.bytes_total = p.bytes_total;
+            progress_.elapsed_ms = p.elapsed_ms;
+            progress_.current_file = p.current_file;
+            monitor_.pct = pct;
+        };
+        auto run = run_task(store, *creds_, task_id, on_prog, &cancel);
+        started = true;
+        if (run.status == RunStatus::Cancelled && stop_flag_.load()) {
+            // Nobody cancelled it: as a failure it is retried when the service comes back.
+            run.status = RunStatus::Failed;
+            run.summary = INTERRUPTED_BY_STOP;
+            store.update_run(run);
         }
-        last_finished_msg_ = std::move(final_msg);
-        last_finished_status_ = std::move(final_status);
-        last_finished_task_ = std::move(final_task);
-    }).detach();
+        final_status = run_status_str(run.status);
+        final_task = run.task_name;
+        final_msg = "Tarea \"" + run.task_name + "\" finalizada: " + run.summary.value_or(final_status);
+    } catch (const std::exception& ex) {
+        final_msg = std::string("Error en servicio: ") + ex.what();
+    }
+
+    std::lock_guard<std::mutex> lk(state_mu_);
+    active_task_ids_.erase(task_id);
+    if (active_task_ids_.empty()) {
+        progress_ = ServiceProgressInfo{};
+        monitor_.running_task.clear();
+        monitor_.pct = 0;
+    }
+    // Without a record of the run the scheduler would start it again every 30 seconds.
+    if (started) not_before_.erase(task_id);
+    else not_before_[task_id] = now_unix_secs() + 15 * 60;
+    publish_result(final_task, final_status, final_msg);
+    runs_.at(task_id).finished = true;
 }
 
 // Serves a sanitized status snapshot to unprivileged monitors. The pipe is outbound only:
@@ -557,7 +626,8 @@ std::string ServiceEngine::handle_request(const std::string& json_line) {
         return R"({"ok":true})" "\n";
     }
     if (cmd == "cancel") {
-        cancel_active_.store(true, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(state_mu_);
+        for (auto& [id, run] : runs_) run.cancel->store(true);
         return R"({"ok":true})" "\n";
     }
     return R"({"ok":false,"error":"unknown_cmd"})" "\n";
@@ -698,22 +768,31 @@ void ServiceEngine::scheduler_loop() {
                 try {
                     Store store(db_path_);
                     sync_all_pending(store, *creds_, &stop_flag_);
-                } catch (...) {}
+                } catch (const std::exception& ex) {
+                    if (!stop_flag_.load()) report_problem("Sincronización", ex.what());
+                }
             }
         }
         try {
             Store store(db_path_);
-            auto all_tasks = store.list_tasks();
-            int64_t now = now_unix_secs();
-            for (const auto& t : all_tasks) {
-                if (!t.enabled) continue;
-                auto rlist = store.list_runs(t.id, 1);
-                std::optional<int64_t> last_u = rlist.empty() ? std::nullopt : std::optional<int64_t>(rlist[0].started_unix);
-                if (schedule_is_due(t.schedule, last_u, 0, now)) {
-                    dispatch_task(t.id);
+            const int64_t now = now_unix_secs();
+            const auto pass = find_due_tasks(store, now);
+            for (const auto& p : pass.problems) report_problem(p.task, p.message);
+            for (const auto& id : pass.due) {
+                {
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    const auto wait = not_before_.find(id);
+                    if (wait != not_before_.end() && now < wait->second) continue;
                 }
+                dispatch_task(id);
             }
-        } catch (...) {}
+            if (pass.problems.empty()) {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                last_problem_.clear();
+            }
+        } catch (const std::exception& ex) {
+            report_problem("Planificador", ex.what());
+        }
 
         for (int i = 0; i < 30 && !stop_flag_.load(std::memory_order_relaxed); ++i) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -863,7 +942,7 @@ void WINAPI service_main(DWORD, LPWSTR*) {
     }
 
     try {
-        Store::ensure_service_data_dir_acls();
+        prepare_service_data();
         ServiceEngine engine(
             Store::service_db_path(),
             std::make_unique<HybridCredentialStore>(),
@@ -874,8 +953,18 @@ void WINAPI service_main(DWORD, LPWSTR*) {
 
         WaitForSingleObject(g_svc_stop_event, INFINITE);
 
+        // Windows must keep seeing progress while the running backup is cancelled.
         report_svc_status(SERVICE_STOP_PENDING, NO_ERROR, 5000);
-        engine.stop();
+        std::atomic<bool> stopped{false};
+        std::thread stopper([&]() {
+            engine.stop();
+            stopped.store(true);
+        });
+        for (int i = 1; !stopped.load(); ++i) {
+            Sleep(100);
+            if (i % 10 == 0) report_svc_status(SERVICE_STOP_PENDING, NO_ERROR, 5000);
+        }
+        stopper.join();
     } catch (...) {
         CloseHandle(g_svc_stop_event);
         g_svc_stop_event = nullptr;
@@ -911,7 +1000,7 @@ int run_service_console() {
     set_running_as_service(true);
     g_svc_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
-    Store::ensure_service_data_dir_acls();
+    prepare_service_data();
     ServiceEngine engine(
         Store::service_db_path(),
         std::make_unique<HybridCredentialStore>(),

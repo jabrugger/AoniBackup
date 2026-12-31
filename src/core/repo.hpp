@@ -26,7 +26,7 @@ struct BackupProgress {
     uint64_t bytes_total = 0;
     uint64_t bytes_packed = 0;
     uint64_t elapsed_ms = 0;
-    std::string current_file;
+    std::string current_file; // or what is being done, when there are no files to count
 };
 
 using ProgressCallback = std::function<void(const BackupProgress&)>;
@@ -115,11 +115,16 @@ public:
     static std::filesystem::path engine_exe_path();
     static EngineProcessIsolationInfo process_isolation_info();
 
-    static void init(const std::string& repo_path, const std::string& password, int zstd_level = 3);
+    /// With `same_chunks_as`, both repositories split files alike, so snapshots copied between
+    /// them share their data with the ones backed up directly instead of taking up to twice the space.
+    static void init(
+        const std::string& repo_path, const std::string& password, int zstd_level = 3,
+        const AoniRepo* same_chunks_as = nullptr);
     static std::unique_ptr<AoniRepo> open(const std::string& repo_path, const std::string& password, int zstd_level = 3);
 
     const std::string& path() const { return repo_path_; }
     const std::string& repo_id() const { return repo_id_; }
+    bool shares_chunks_with(const AoniRepo& other) const { return chunker_polynomial_ == other.chunker_polynomial_; }
     int zstd_level() const { return zstd_level_; }
     /// Client-side guard persisted in `.aoni-policy.json` to prevent accidental prune/compact from AoniBackup.
     /// NOTE: This does NOT protect against ransomware or attackers with direct disk access.
@@ -189,13 +194,15 @@ public:
         const std::string& base_snapshot_id,
         const std::string& target_snapshot_id) const;
 
-    size_t delete_snapshots_and_prune(const std::vector<std::string>& snapshot_ids);
+    size_t delete_snapshots_and_prune(
+        const std::vector<std::string>& snapshot_ids, std::atomic<bool>* cancel_flag = nullptr);
     /// Repack fragmented packs whose unused ratio exceeds `min_dead_ratio`.
     CompactReport compact(double min_dead_ratio = 0.35);
     /// Verify snapshot metadata and optionally verify `sample_percent` (1..100) of pack data.
-    CheckReport check(bool read_data, int sample_percent = 100) const;
+    CheckReport check(
+        bool read_data, int sample_percent = 100, std::atomic<bool>* cancel_flag = nullptr) const;
     /// Verify structure plus part `part` of `total` of the pack data (all parts cover everything).
-    CheckReport check_data_part(int part, int total) const;
+    CheckReport check_data_part(int part, int total, std::atomic<bool>* cancel_flag = nullptr) const;
     /// Copy one snapshot of another repository into this one.
     std::string change_snapshot_tag(const std::string& id, const std::string& tag, bool add) const;
     void copy_snapshot_from(const AoniRepo& source, const std::string& snapshot_id,
@@ -206,6 +213,7 @@ public:
 private:
     std::string repo_path_;
     std::string repo_id_;
+    std::string chunker_polynomial_;
     std::string password_;
     int zstd_level_ = 3;
     bool append_only_ = false;

@@ -108,6 +108,63 @@ TEST_CASE("retention year boundary, parked snapshots, and partial exclusion") {
     CHECK(!kept("2026-01"));
 }
 
+TEST_CASE("a task that is always partial keeps one version per month and never its newest one") {
+    const int64_t now = 1796126400; // 2026-12-01
+    auto mk = [&](const char* id, const char* ym, int days_ago, bool partial) {
+        return aoni::RetentionCandidate{id, std::string("tree-") + id, now - days_ago * 86400LL, ym, partial, false};
+    };
+    const std::vector<aoni::RetentionCandidate> snaps = {
+        mk("clean-may", "2026-05", 200, false),
+        mk("clean-jun", "2026-06", 170, false),
+        mk("jul-a", "2026-07", 140, true),
+        mk("jul-b", "2026-07", 130, true),
+        mk("aug", "2026-08", 100, true),
+        mk("sep", "2026-09", 70, true),
+        mk("today", "2026-12", 0, true),
+    };
+    const auto plan = aoni::plan_retention(snaps, {35, 2, true}, now, true);
+    CHECK(plan.monthly_distinct_ids == std::vector<std::string>{"clean-may", "clean-jun"}); // not displaced
+    CHECK(plan.monthly_unverified_ids == std::vector<std::string>{"sep", "today"});
+    CHECK(plan.delete_ids == std::vector<std::string>{"jul-a", "jul-b", "aug"});
+
+    // Even the strictest policy leaves the newest one.
+    const auto strict = aoni::plan_retention({mk("old", "2026-07", 140, true), mk("new", "2026-12", 0, true)}, {0, 0, true}, now + 10, true);
+    CHECK(strict.keep_ids == std::vector<std::string>{"new"});
+}
+
+TEST_CASE("failed scheduled runs are retried with growing delays") {
+    aoni::ScheduleConfig daily;
+    daily.kind = aoni::ScheduleKind::Daily;
+    const int64_t t0 = 1'800'000'000;
+    auto run = [](aoni::RunStatus status, int64_t at) {
+        aoni::TaskRunRecord r;
+        r.status = status;
+        r.started_unix = at;
+        return r;
+    };
+    using S = aoni::RunStatus;
+    std::vector<aoni::TaskRunRecord> runs = {run(S::Failed, t0), run(S::Success, t0 - 86400)};
+    CHECK_FALSE(aoni::retry_is_due(daily, runs, t0 + 4 * 60));
+    CHECK(aoni::retry_is_due(daily, runs, t0 + 5 * 60));
+
+    runs.insert(runs.begin(), run(S::Failed, t0 + 300));
+    CHECK_FALSE(aoni::retry_is_due(daily, runs, t0 + 300 + 14 * 60));
+    CHECK(aoni::retry_is_due(daily, runs, t0 + 300 + 15 * 60));
+    for (int i = 2; i < 5; ++i) runs.insert(runs.begin(), run(S::Failed, t0 + 300 * i));
+    CHECK_FALSE(aoni::retry_is_due(daily, runs, t0 + 23 * 3600)); // gives up until the next slot
+    runs.insert(runs.begin(), run(S::Failed, t0 + 86400));
+    CHECK(aoni::retry_is_due(daily, runs, t0 + 86400 + 5 * 60)); // which has its own retries
+
+    for (auto status : {S::Success, S::Partial, S::Cancelled, S::Running}) {
+        CHECK_FALSE(aoni::retry_is_due(daily, {run(status, t0)}, t0 + 86400));
+    }
+    CHECK_FALSE(aoni::retry_is_due(daily, {}, t0));
+    const std::vector<aoni::TaskRunRecord> one = {run(S::Failed, t0)};
+    daily.run_if_missed = false;
+    CHECK_FALSE(aoni::retry_is_due(daily, one, t0 + 3600));
+    CHECK_FALSE(aoni::retry_is_due(aoni::ScheduleConfig{}, one, t0 + 3600)); // manual
+}
+
 TEST_CASE("pack data is verified one part per week, covering every part in turn") {
     const int64_t now = 1'800'000'000;
     auto first = aoni::plan_data_check(std::nullopt, now);

@@ -48,13 +48,13 @@
 | `store.hpp/.cpp` | Persistencia SQLite3 (modo WAL, `busy_timeout`, foreign keys) para repositorios, tareas, historial de ejecuciones, logs, ajustes (`app_settings`) y exportación sin secretos con SHA-256; migraciones idempotentes vía `ensure_column`. |
 | `preflight.hpp/.cpp` | Verificaciones previas por destino (accesibilidad, escritura, repositorio inicializado y espacio libre mínimo). |
 | `hooks.hpp/.cpp` | Ejecución de hooks Pre/Post-Backup con timeout y soporte de códigos de salida (`0` OK, `2` Parcial, otro error). |
-| `retention.hpp/.cpp` | Cálculo de retención: días mínimos diarios + *N* versiones mensuales distintas por `tree_id` real. |
+| `retention.hpp/.cpp` | Cálculo de retención: días mínimos diarios + *N* versiones mensuales distintas por `tree_id` real. El snapshot más nuevo nunca se borra, y una tarea que siempre queda parcial conserva además una versión por mes desde la última completa. |
 | `scheduler.hpp/.cpp` | Evaluación de programación (`Manual`, `Daily`, `Weekly` con días ISO 1..7, `Interval` en minutos) y ejecución pendiente opcional (`run_if_missed` / *catch-up*). |
 | `power.hpp/.cpp` | Guardia RAII `KeepAwake` mediante `SetThreadExecutionState`. |
-| `runner.hpp/.cpp` | Orquestador de ejecución de tareas multidestino: hooks pre/post, VSS opcional, aislamiento de fallos por destino, registro de logs, resumen y retención automática. |
+| `runner.hpp/.cpp` | Orquestador de ejecución de tareas multidestino: hooks pre/post, VSS opcional, aislamiento de fallos por destino, registro de logs, resumen y retención automática. Cada destino se verifica y se purga por separado: uno caído o un archivo bloqueado no frenan a los demás; un post-hook fallido sí suspende la purga de todos. `find_due_tasks` decide qué ejecutar en cada ronda del planificador, incluidos los reintentos de tareas fallidas (5 min, 15 min, 1 h y 3 h). |
 | `webdav.hpp/.cpp` | `WebDavMount`: servidor WebDAV RFC 4918 estrictamente solo lectura en `127.0.0.1` (puerto efímero) con árbol `VNode` en memoria y streaming directo de a 2 MiB desde los chunks cifrados. |
 | `importers.hpp/.cpp` | Interfaz extensible `ImportProvider`, `ImporterRegistry` con autodetección por contenido/extensión, lector de archivos con autodetección de encoding (UTF-8, UTF-16 LE/BE BOM, CP_ACP) y parser XML liviano propio. |
-| `service.hpp/.cpp` | Modo **Servicio de Windows** (`AoniBackupService`): ciclo de vida SCM, migración inicial a `%ProgramData%\AoniBackup`, `ServiceEngine` (scheduler + ejecutor + Named Pipe JSON `\\.\pipe\AoniBackupService`) y `ServiceIpcClient`. |
+| `service.hpp/.cpp` | Modo **Servicio de Windows** (`AoniBackupService`): ciclo de vida SCM, traspaso de configuración al cambiar de modo, `ServiceEngine` (scheduler + ejecutor + Named Pipe JSON `\\.\pipe\AoniBackupService`) y `ServiceIpcClient`. |
 | `monitor.hpp/.cpp` | Canal de estado de solo lectura para el monitor de bandeja (formato, lectura y decisión de avisos). La ventana está en `src/gui/monitor.cpp`. |
 | `notify.hpp/.cpp` | Filtrado por nivel (`Never`, `ErrorsOnly`, `ErrorsAndPartial`, `Always`), persistencia en `app_settings` y envío de webhooks HTTP/JSON vía WinHTTP nativo. |
 
@@ -158,7 +158,8 @@ Arquitectura pensada para sumar migraciones desde otros programas de backup sin 
 
 AoniBackup puede correr como **aplicación en bandeja** o como **Servicio de Windows nativo**:
 
-* **Base de datos y claves endurecidas (solo `SYSTEM` + `Administrators`):** en modo servicio usa `%ProgramData%\AoniBackup\aoni.db` (SQLite WAL) y **`MachineDpapiCredentialStore`** (`CRYPTPROTECT_LOCAL_MACHINE` en `%ProgramData%\AoniBackup\keys`), con ACLs protegidas **`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`** aplicadas tanto a las carpetas como a los archivos existentes en cada arranque del servicio.
+* **Base de datos y claves endurecidas (solo `SYSTEM` + `Administrators`):** en modo servicio usa `%ProgramData%\AoniBackup\aoni.db` (SQLite WAL) y **`MachineDpapiCredentialStore`** (`CRYPTPROTECT_LOCAL_MACHINE` en `%ProgramData%\AoniBackup\keys`), con ACLs protegidas **`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;OW)`** y propietario `Administrators`, aplicadas tanto a las carpetas como a los archivos existentes en cada arranque del servicio. Lo que no haya creado un administrador (o sea un enlace) se renombra a `*.no-confiable-*` y nunca se usa.
+* **Cambio de modo en ambos sentidos (`modeswitch.hpp/.cpp`):** al instalar o desinstalar el servicio, el modo que entra recibe configuración, historial y claves del que sale. Si la copia del otro lado no cambió desde el último traspaso se reemplaza; si las dos cambiaron se combinan sin borrar nada y la GUI lo avisa.
 * **Control seguro por Named Pipe:** la pipe local (`\\.\pipe\AoniBackupService`) restringe acceso exclusivamente a `SYSTEM` + `Administrators` (`D:(A;;GA;;;SY)(A;;GA;;;BA)`). Cuando el servicio está instalado, la GUI solicita elevación automáticamente (evita que usuarios sin privilegios manipulen tareas/hooks o lean claves DPAPI).
 * **Monitor en la bandeja sin privilegios (`AoniBackup.exe --monitor`):** lee el estado por un segundo pipe (`\\.\pipe\AoniBackupService.status`) que es de **solo salida** y da lectura a los usuarios interactivos (`D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;FR;;;IU)`). No acepta comandos y publica solo nombres de tareas, porcentaje y resultado: sin rutas, nombres de archivo, claves ni textos de error. Avisa de respaldos fallidos o parciales y de un servicio que deja de responder. "Abrir AoniBackup" pide elevación.
 * **Ventana administrativa en modo servicio:** no crea icono de bandeja y al cerrarla el proceso termina. "Abrir archivo" está bloqueado cuando la app corre elevada (hay que restaurar a una carpeta). "Inicio automático" controla el monitor (`HKLM\...\Run\AoniBackupMonitor`) en modo servicio y la app (`HKCU\...\Run\AoniBackup`) en modo aplicación.
@@ -171,7 +172,7 @@ AoniBackup puede correr como **aplicación en bandeja** o como **Servicio de Win
 ### Comandos CLI
 
 ```text
-aoni bench <repo_dir> <source_dir> [zstd_level]
+aoni bench <carpeta_nueva_o_vacia> <source_dir> [zstd_level]
 aoni check <repo_dir> <password> [--read-data] [--sample <1..100>]
 aoni compact <repo_dir> <password> [min_dead_pct]
 aoni append-only <repo_dir> <password> <on|off>

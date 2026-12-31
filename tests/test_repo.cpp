@@ -247,12 +247,13 @@ TEST_CASE("multi_destination_e2e") {
     REQUIRE(run2.destination_results[0].status == aoni::RunStatus::Success);
     REQUIRE(run2.destination_results[1].status == aoni::RunStatus::Failed);
     REQUIRE(!fs::exists(repo_b_dir));
-    CHECK(run2.destination_results[0].pruned_snapshots == 0);
+    // The destination that did work is verified and pruned on its own.
+    CHECK(run2.destination_results[0].pruned_snapshots == 1);
     REQUIRE(aoni::pending_syncs(store, task.id).size() == 1);
     CHECK(aoni::pending_syncs(store, task.id)[0].dest_id == repo_b.id);
     auto after_failure = opened_a->list_snapshots(task.id);
-    CHECK(after_failure.size() == 2);
-    CHECK(std::any_of(after_failure.begin(), after_failure.end(), [&](const auto& s) { return s.id == sid; }));
+    REQUIRE(after_failure.size() == 1);
+    CHECK(after_failure[0].id == *run2.destination_results[0].snapshot_id);
     task.repository_ids = {repo_a.id};
     aoni::HookConfig hook;
     hook.command = "C:\\Windows\\System32\\cmd.exe";
@@ -262,7 +263,7 @@ TEST_CASE("multi_destination_e2e") {
     const auto run3 = aoni::run_task(store, creds, task.id);
     CHECK(run3.status == aoni::RunStatus::Partial);
     CHECK(run3.destination_results[0].pruned_snapshots == 0);
-    CHECK(opened_a->list_snapshots(task.id).size() == 3);
+    CHECK(opened_a->list_snapshots(task.id).size() == 2);
     task.post_hooks.clear();
     task.verify_files = {"not-present.txt"};
     store.upsert_task(task);
@@ -1312,6 +1313,83 @@ TEST_CASE("network share credentials: only UNC paths, account saved with the des
         CHECK(store.get_repository("r1")->net_user == cfg.net_user);
         CHECK(store.list_repositories()[0].net_user == cfg.net_user);
     }
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+}
+
+// Copies the lock files that appear while `op` runs. Once `op` ends its process is gone, so
+// putting them back reproduces what a power cut or a killed service leaves behind.
+template <typename Op>
+static std::vector<fs::path> capture_locks(const fs::path& repo_dir, const fs::path& keep_dir, Op op) {
+    fs::create_directories(keep_dir);
+    std::atomic<bool> stop{false};
+    std::thread watcher([&]() {
+        while (!stop.load()) {
+            std::error_code ec;
+            for (fs::directory_iterator it(repo_dir / L"locks", ec), end; !ec && it != end; it.increment(ec)) {
+                const auto name = it->path().filename();
+                std::error_code cec;
+                if (name.wstring().size() == 64) fs::copy_file(it->path(), keep_dir / name, fs::copy_options::skip_existing, cec);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    });
+    op();
+    stop.store(true);
+    watcher.join();
+    std::vector<fs::path> out;
+    for (const auto& e : fs::directory_iterator(keep_dir)) {
+        if (e.file_size() > 0) out.push_back(e.path());
+    }
+    return out;
+}
+
+TEST_CASE("a lock left by a killed process does not stop later runs") {
+    fs::path tmp = make_temp_dir("stale_lock");
+    fs::path src = tmp / L"src";
+    fs::path repo_dir = tmp / L"repo";
+    fs::create_directories(src);
+    std::ofstream(src / L"a.txt", std::ios::binary) << "contenido";
+
+    auto store = aoni::Store::open_in_memory();
+    disable_test_notifications(store);
+    aoni::MemoryCredentialStore creds;
+    auto [cfg, key] = aoni::register_repository(store, creds, "Locks", aoni::wide_to_utf8(repo_dir.wstring()), 1);
+    aoni::TaskConfig task;
+    task.id = "task-locks";
+    task.name = "Locks";
+    task.sources = {aoni::wide_to_utf8(src.wstring())};
+    task.repository_ids = {cfg.id};
+    task.created_at = task.updated_at = aoni::now_utc_iso();
+    store.upsert_task(task);
+    REQUIRE(aoni::run_task(store, creds, task.id).status == aoni::RunStatus::Success);
+
+    auto repo = aoni::open_repo_for_config(cfg, creds);
+    const auto shared = capture_locks(repo_dir, tmp / L"shared", [&]() {
+        (void)repo->backup(task.sources, {}, {}, "other", "Other");
+    });
+    const auto exclusive = capture_locks(repo_dir, tmp / L"exclusive", [&]() { REQUIRE(repo->check(true).ok); });
+    REQUIRE(!shared.empty());
+    REQUIRE(!exclusive.empty());
+
+    auto leave_lock = [&](const fs::path& lock) {
+        fs::copy_file(lock, repo_dir / L"locks" / lock.filename(), fs::copy_options::overwrite_existing);
+    };
+
+    for (const auto* locks : {&shared, &exclusive}) {
+        leave_lock(locks->front());
+        CAPTURE(locks == &exclusive);
+        CHECK(repo->check(false).ok);
+
+        leave_lock(locks->front());
+        store.set_setting("data_check:" + cfg.id, ""); // the weekly verification is due
+        const auto run = aoni::run_task(store, creds, task.id);
+        INFO("error: " << (run.destination_results.empty() ? "" : run.destination_results[0].error_message.value_or("")));
+        CHECK(run.status == aoni::RunStatus::Success);
+        std::error_code ec;
+        for (const auto& l : *locks) fs::remove(repo_dir / L"locks" / l.filename(), ec);
+    }
+
     std::error_code ec;
     fs::remove_all(tmp, ec);
 }

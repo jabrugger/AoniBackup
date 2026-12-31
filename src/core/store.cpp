@@ -1,8 +1,11 @@
 #include "core/store.hpp"
 #include "core/crypto.hpp"
 #include "core/service.hpp"
+#include "core/vss.hpp"
 
+#include <windows.h>
 #include <aclapi.h>
+#include <lm.h>
 #include <sddl.h>
 #include <shlobj.h>
 #include <sqlite3.h>
@@ -26,6 +29,11 @@ struct Stmt {
     }
     void bind_text(int idx, const std::string& v) {
         sqlite3_bind_text(s, idx, v.c_str(), static_cast<int>(v.size()), SQLITE_TRANSIENT);
+    }
+    void run(const char* what) {
+        if (sqlite3_step(s) != SQLITE_DONE) {
+            throw std::runtime_error(std::string(what) + " failed: " + sqlite3_errmsg(sqlite3_db_handle(s)));
+        }
     }
     void bind_int64(int idx, int64_t v) { sqlite3_bind_int64(s, idx, v); }
     void bind_null(int idx) { sqlite3_bind_null(s, idx); }
@@ -97,52 +105,199 @@ fs::path Store::default_db_path() {
 const wchar_t* Store::service_data_dir_sddl() {
     // Strictly SYSTEM + Administrators ONLY: prevents non-admin local users from
     // tampering with scheduled hooks in aoni.db (LPE to SYSTEM) or reading machine-DPAPI keys.
-    return L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+    // OW: files made by an elevated admin belong to that user, whose unelevated programs could
+    // otherwise rewrite this very list.
+    return L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;OW)";
 }
 
-void Store::ensure_service_data_dir_acls() {
-    fs::path root = service_db_path().parent_path();
-    fs::path keys = root / L"keys";
+namespace {
 
-    const wchar_t* sddl = service_data_dir_sddl();
-    PSECURITY_DESCRIPTOR psd = nullptr;
-    SECURITY_ATTRIBUTES sa{};
-    SECURITY_ATTRIBUTES* psa = nullptr;
-    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &psd, nullptr)) {
-        sa.nLength = sizeof(sa);
-        sa.lpSecurityDescriptor = psd;
-        sa.bInheritHandle = FALSE;
-        psa = &sa;
+constexpr const wchar_t* QUARANTINE_MARK = L".no-confiable-";
+
+struct LocalMem {
+    void* p = nullptr;
+    ~LocalMem() { if (p) LocalFree(p); }
+};
+
+struct FileHandle {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    ~FileHandle() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+};
+
+bool is_admin_side_sid(PSID sid) {
+    return IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinBuiltinAdministratorsSid);
+}
+
+bool is_current_user(PSID sid) {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    alignas(TOKEN_USER) BYTE buf[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    DWORD len = 0;
+    const bool same = GetTokenInformation(token, TokenUser, buf, sizeof(buf), &len) &&
+                      EqualSid(sid, reinterpret_cast<TOKEN_USER*>(buf)->User.Sid);
+    CloseHandle(token);
+    return same;
+}
+
+bool is_administrator_account(PSID sid) {
+    BYTE admins[SECURITY_MAX_SID_SIZE];
+    DWORD admins_len = sizeof(admins);
+    wchar_t group[256]{}, domain[256]{};
+    DWORD group_len = 256, domain_len = 256;
+    SID_NAME_USE use{};
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admins, &admins_len) ||
+        !LookupAccountSidW(nullptr, admins, group, &group_len, domain, &domain_len, &use)) {
+        return false;
     }
 
-    CreateDirectoryW(root.c_str(), psa);
-    CreateDirectoryW(keys.c_str(), psa);
+    bool found = false;
+    LPBYTE data = nullptr;
+    DWORD count = 0, total = 0;
+    if (NetLocalGroupGetMembers(nullptr, group, 0, &data, MAX_PREFERRED_LENGTH, &count, &total, nullptr) == NERR_Success) {
+        const auto* members = reinterpret_cast<const LOCALGROUP_MEMBERS_INFO_0*>(data);
+        for (DWORD i = 0; i < count && !found; ++i) found = EqualSid(sid, members[i].lgrmi0_sid) != FALSE;
+    }
+    if (data) NetApiBufferFree(data);
+    if (found) return true;
 
-    if (psd) {
-        BOOL dacl_present = FALSE, dacl_defaulted = FALSE;
-        PACL dacl = nullptr;
-        if (GetSecurityDescriptorDacl(psd, &dacl_present, &dacl, &dacl_defaulted) && dacl_present) {
-            auto apply_acl = [&](const fs::path& target) {
-                SetNamedSecurityInfoW(
-                    const_cast<LPWSTR>(target.c_str()), SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    nullptr, nullptr, dacl, nullptr);
-            };
-            apply_acl(root);
-            apply_acl(keys);
+    // Administrators through a domain group.
+    wchar_t user[256]{};
+    DWORD user_len = 256;
+    domain_len = 256;
+    if (!LookupAccountSidW(nullptr, sid, user, &user_len, domain, &domain_len, &use) || use != SidTypeUser) return false;
+    const std::wstring account = std::wstring(domain) + L"\\" + user;
+    data = nullptr;
+    if (NetUserGetLocalGroups(nullptr, account.c_str(), 0, LG_INCLUDE_INDIRECT, &data, MAX_PREFERRED_LENGTH, &count, &total) == NERR_Success) {
+        const auto* groups = reinterpret_cast<const LOCALGROUP_USERS_INFO_0*>(data);
+        for (DWORD i = 0; i < count && !found; ++i) found = _wcsicmp(groups[i].lgrui0_name, group) == 0;
+    }
+    if (data) NetApiBufferFree(data);
+    return found;
+}
 
-            // Also lock down pre-existing DB/WAL/SHM and key files on upgrades.
-            std::error_code ec;
-            for (const auto& entry : fs::directory_iterator(root, fs::directory_options::skip_permission_denied, ec)) {
-                if (entry.is_regular_file(ec)) apply_acl(entry.path());
+/// True when only administrators could have written inside a folder with this DACL.
+bool is_private_dacl(PACL dacl) {
+    if (!dacl) return false; // no DACL: open to everyone
+    for (DWORD i = 0; i < dacl->AceCount; ++i) {
+        void* ace = nullptr;
+        if (!GetAce(dacl, i, &ace)) return false;
+        const auto* header = static_cast<const ACE_HEADER*>(ace);
+        if (header->AceType == ACCESS_DENIED_ACE_TYPE) continue;
+        if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) return false;
+        PSID sid = &static_cast<ACCESS_ALLOWED_ACE*>(ace)->SidStart;
+        if (!is_admin_side_sid(sid) && !IsWellKnownSid(sid, WinCreatorOwnerRightsSid)) return false;
+    }
+    return true;
+}
+
+enum class Origin { Private, Trusted, Untrusted };
+
+/// Opens the object itself (never what a link points to), decides who controlled it until now
+/// and, unless untrusted, leaves it owned by Administrators with the service ACL.
+Origin take_over(const fs::path& path, bool directory, bool inside_private_dir, PSECURITY_DESCRIPTOR sd) {
+    FileHandle file;
+    file.h = CreateFileW(
+        path.c_str(), READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file.h == INVALID_HANDLE_VALUE) return Origin::Untrusted; // it denies access to administrators
+
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(file.h, &info)) return Origin::Untrusted;
+    const bool is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || is_dir != directory) return Origin::Untrusted;
+    if (!directory && info.nNumberOfLinks > 1) return Origin::Untrusted;
+
+    PSID owner = nullptr;
+    PACL dacl = nullptr;
+    LocalMem current;
+    if (GetSecurityInfo(file.h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                        &owner, nullptr, &dacl, nullptr, &current.p) != ERROR_SUCCESS) {
+        return Origin::Untrusted;
+    }
+    if (!inside_private_dir && !is_admin_side_sid(owner) && !is_current_user(owner) && !is_administrator_account(owner)) {
+        return Origin::Untrusted;
+    }
+    const Origin origin = is_private_dacl(dacl) ? Origin::Private : Origin::Trusted;
+
+    // Not SetNamedSecurityInfo: it would also rewrite the children, through links if there are any.
+    if (!SetKernelObjectSecurity(
+            file.h, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd)) {
+        throw std::runtime_error("No se pudo proteger " + wide_to_utf8(path.wstring()) +
+                                 " (error " + std::to_string(GetLastError()) + ")");
+    }
+    return origin;
+}
+
+fs::path move_aside(const fs::path& path) {
+    fs::path dest = path;
+    dest += QUARANTINE_MARK + utf8_to_wide(generate_uuid_v4().substr(0, 8));
+    if (!MoveFileExW(path.c_str(), dest.c_str(), 0)) {
+        throw std::runtime_error(
+            wide_to_utf8(path.wstring()) + " no fue creado por un administrador y no se pudo apartar (error " +
+            std::to_string(GetLastError()) + "). Revisalo y eliminalo antes de usar el modo servicio.");
+    }
+    return dest;
+}
+
+} // namespace
+
+std::vector<fs::path> Store::ensure_service_data_dir_acls() {
+    return secure_data_dir(service_db_path().parent_path());
+}
+
+std::vector<fs::path> Store::secure_data_dir(const fs::path& root) {
+    if (!is_process_elevated()) {
+        throw std::runtime_error("Se necesitan permisos de administrador para preparar " + wide_to_utf8(root.wstring()));
+    }
+    LocalMem dir_sd, full_sd;
+    const std::wstring with_owner = std::wstring(L"O:BA") + service_data_dir_sddl();
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(service_data_dir_sddl(), SDDL_REVISION_1, &dir_sd.p, nullptr) ||
+        !ConvertStringSecurityDescriptorToSecurityDescriptorW(with_owner.c_str(), SDDL_REVISION_1, &full_sd.p, nullptr)) {
+        throw std::runtime_error("No se pudo preparar la seguridad de la carpeta del servicio");
+    }
+    std::vector<fs::path> moved;
+
+    auto prepare_dir = [&](const fs::path& dir, bool inside_private_dir) {
+        SECURITY_ATTRIBUTES sa{sizeof(sa), dir_sd.p, FALSE};
+        auto create = [&]() { return CreateDirectoryW(dir.c_str(), &sa) != FALSE; };
+        if (!create()) {
+            if (GetLastError() != ERROR_ALREADY_EXISTS) {
+                throw std::runtime_error("No se pudo crear " + wide_to_utf8(dir.wstring()) +
+                                         " (error " + std::to_string(GetLastError()) + ")");
             }
-            ec.clear();
-            for (const auto& entry : fs::directory_iterator(keys, fs::directory_options::skip_permission_denied, ec)) {
-                if (entry.is_regular_file(ec)) apply_acl(entry.path());
+            const Origin origin = take_over(dir, true, inside_private_dir, full_sd.p);
+            if (origin != Origin::Untrusted) return origin == Origin::Private;
+            moved.push_back(move_aside(dir));
+            if (!create()) throw std::runtime_error("Otro programa está interfiriendo con " + wide_to_utf8(dir.wstring()));
+        }
+        if (take_over(dir, true, true, full_sd.p) == Origin::Untrusted) {
+            throw std::runtime_error("No se pudo proteger " + wide_to_utf8(dir.wstring()));
+        }
+        return true;
+    };
+    auto secure_files = [&](const fs::path& dir, bool was_private) {
+        std::vector<fs::path> files;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            const bool real_dir = entry.is_directory() && !entry.is_symlink();
+            if (!real_dir && entry.path().filename().wstring().find(QUARANTINE_MARK) == std::wstring::npos) {
+                files.push_back(entry.path());
             }
         }
-        LocalFree(psd);
-    }
+        for (const auto& f : files) {
+            if (take_over(f, false, was_private, full_sd.p) == Origin::Untrusted && fs::exists(fs::symlink_status(f))) {
+                moved.push_back(move_aside(f));
+            }
+        }
+    };
+
+    // The folder first: from then on nobody else can add anything while its contents are reviewed.
+    const fs::path keys = root / L"keys";
+    const bool root_private = prepare_dir(root, false);
+    const bool keys_private = prepare_dir(keys, root_private);
+    secure_files(root, root_private);
+    secure_files(keys, keys_private);
+    return moved;
 }
 
 Store::~Store() {
@@ -295,7 +450,7 @@ std::optional<RepositoryConfig> Store::get_repository(const std::string& id_or_n
 bool Store::delete_repository(const std::string& id) {
     Stmt st(db_, "DELETE FROM repositories WHERE id=?1");
     st.bind_text(1, id);
-    sqlite3_step(st.s);
+    st.run("delete_repository");
     return sqlite3_changes(db_) > 0;
 }
 
@@ -317,13 +472,18 @@ void Store::upsert_task(const TaskConfig& t) {
     }
 }
 
-std::vector<TaskConfig> Store::list_tasks() const {
-    Stmt st(db_, "SELECT config_json FROM tasks ORDER BY name ASC");
+std::vector<TaskConfig> Store::list_tasks(std::vector<BrokenTask>* broken) const {
+    Stmt st(db_, "SELECT config_json, id, name, enabled FROM tasks ORDER BY name ASC");
     std::vector<TaskConfig> out;
-    while (sqlite3_step(st.s) == SQLITE_ROW) {
-        auto j = nlohmann::json::parse(st.col_text(0));
-        out.push_back(from_json_task(j));
+    int rc = SQLITE_ROW;
+    while ((rc = sqlite3_step(st.s)) == SQLITE_ROW) {
+        try {
+            out.push_back(from_json_task(nlohmann::json::parse(st.col_text(0))));
+        } catch (const std::exception& ex) {
+            if (broken) broken->push_back({st.col_text(1), st.col_text(2), sqlite3_column_int(st.s, 3) != 0, ex.what()});
+        }
     }
+    if (rc != SQLITE_DONE) throw std::runtime_error(std::string("list_tasks failed: ") + sqlite3_errmsg(db_));
     return out;
 }
 
@@ -337,7 +497,7 @@ std::optional<TaskConfig> Store::get_task(const std::string& id_or_name) const {
 bool Store::delete_task(const std::string& id) {
     Stmt st(db_, "DELETE FROM tasks WHERE id=?1");
     st.bind_text(1, id);
-    sqlite3_step(st.s);
+    st.run("delete_task");
     return sqlite3_changes(db_) > 0;
 }
 
@@ -370,7 +530,15 @@ void Store::update_run(const TaskRunRecord& run) {
     st.bind_text(3, run_status_str(run.status));
     st.bind_text(4, arr.dump());
     if (run.summary) st.bind_text(5, *run.summary); else st.bind_null(5);
-    sqlite3_step(st.s);
+    st.run("update_run");
+}
+
+size_t Store::fail_interrupted_runs(const std::string& reason) {
+    Stmt st(db_, "UPDATE task_runs SET status='failed', finished_at=?1, summary=?2 WHERE status='running'");
+    st.bind_text(1, now_utc_iso());
+    st.bind_text(2, reason);
+    st.run("fail_interrupted_runs");
+    return static_cast<size_t>(sqlite3_changes(db_));
 }
 
 std::vector<TaskRunRecord> Store::list_runs(const std::string& task_id, int limit) const {
@@ -410,7 +578,7 @@ void Store::append_log(const std::string& run_id, const std::string& level, cons
     st.bind_text(2, now_utc_iso());
     st.bind_text(3, level);
     st.bind_text(4, message);
-    sqlite3_step(st.s);
+    st.run("append_log");
 }
 
 std::vector<LogEntry> Store::list_logs(const std::string& run_id) const {
@@ -444,7 +612,7 @@ void Store::set_setting(const std::string& key, const std::string& value) {
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
     st.bind_text(1, key);
     st.bind_text(2, value);
-    sqlite3_step(st.s);
+    st.run("set_setting");
 }
 
 ConfigExportBundle Store::export_config() const {
@@ -461,6 +629,64 @@ ConfigExportBundle Store::export_config() const {
     nlohmann::json payload = {{"schema_version", 1}, {"repositories", jr}, {"tasks", jt}};
     b.sha256 = sha256_hex(payload.dump());
     return b;
+}
+
+void Store::replace_with(const Store& other) {
+    sqlite3_backup* backup = sqlite3_backup_init(db_, "main", other.db_, "main");
+    if (!backup) throw std::runtime_error(std::string("No se pudo copiar la configuración: ") + sqlite3_errmsg(db_));
+    int rc = SQLITE_OK;
+    for (int i = 0; i < 100; ++i) { // up to 10 s while another process uses either database
+        rc = sqlite3_backup_step(backup, -1);
+        if (rc != SQLITE_BUSY && rc != SQLITE_LOCKED) break;
+        sqlite3_sleep(100);
+    }
+    sqlite3_backup_finish(backup);
+    if (rc != SQLITE_DONE) {
+        throw std::runtime_error(std::string("No se pudo copiar la configuración: ") + sqlite3_errstr(rc));
+    }
+}
+
+void Store::import_history(const fs::path& other_db, bool overwrite_settings) {
+    // A second read-only connection, because a database cannot be attached inside a transaction.
+    sqlite3* raw = nullptr;
+    const int rc = sqlite3_open_v2(wide_to_utf8(other_db.wstring()).c_str(), &raw, SQLITE_OPEN_READONLY, nullptr);
+    struct Closer { sqlite3* db; ~Closer() { sqlite3_close(db); } } closer{raw};
+    if (rc != SQLITE_OK) throw std::runtime_error("No se pudo leer el historial del otro modo");
+    sqlite3_busy_timeout(raw, 5000);
+
+    auto copy_rows = [&](const char* select, const char* insert) {
+        Stmt in(raw, select);
+        Stmt out(db_, insert);
+        int step = SQLITE_ROW;
+        while ((step = sqlite3_step(in.s)) == SQLITE_ROW) {
+            for (int c = 0; c < sqlite3_column_count(in.s); ++c) sqlite3_bind_value(out.s, c + 1, sqlite3_column_value(in.s, c));
+            if (sqlite3_step(out.s) != SQLITE_DONE) throw std::runtime_error(std::string("import_history failed: ") + sqlite3_errmsg(db_));
+            sqlite3_reset(out.s);
+        }
+        if (step != SQLITE_DONE) throw std::runtime_error(std::string("import_history failed: ") + sqlite3_errmsg(raw));
+    };
+    // Logs go first, while a run that is missing here can still be told apart.
+    exec("PRAGMA defer_foreign_keys = ON;");
+    copy_rows("SELECT run_id, timestamp, level, message FROM run_logs WHERE run_id IN (SELECT id FROM task_runs) ORDER BY id",
+              "INSERT INTO run_logs (run_id, timestamp, level, message) SELECT ?1, ?2, ?3, ?4 "
+              "WHERE NOT EXISTS (SELECT 1 FROM task_runs WHERE id=?1)");
+    copy_rows("SELECT id, task_id, task_name, started_at, started_unix, finished_at, status, results_json, summary FROM task_runs",
+              "INSERT OR IGNORE INTO task_runs (id, task_id, task_name, started_at, started_unix, finished_at, status, results_json, summary) "
+              "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)");
+    copy_rows("SELECT key, value FROM app_settings WHERE key NOT LIKE 'mode\\_%' ESCAPE '\\'",
+              overwrite_settings ? "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?1, ?2)"
+                                 : "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?1, ?2)");
+}
+
+void Store::transaction(const std::function<void()>& body) {
+    exec("BEGIN IMMEDIATE;");
+    try {
+        body();
+        exec("COMMIT;");
+    } catch (...) {
+        sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+        throw;
+    }
 }
 
 } // namespace aoni

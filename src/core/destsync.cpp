@@ -30,6 +30,16 @@ bool has_tag(const SnapshotSummary& s, const std::string& tag) {
     return std::find(s.tags.begin(), s.tags.end(), tag) != s.tags.end();
 }
 
+/// Adds a line to the run's log. Copies are retried every few minutes: the same line is not repeated.
+void note(Store& store, const std::string& run_id, const std::string& level, const std::string& message) {
+    try {
+        const auto logs = store.list_logs(run_id);
+        if (logs.empty() || logs.back().message != message) store.append_log(run_id, level, message);
+    } catch (const std::exception&) {
+        // The run may be gone from the history; the copy itself does not depend on it.
+    }
+}
+
 } // namespace
 
 std::vector<PendingSync> pending_syncs(const Store& store, const std::string& task_id) {
@@ -60,12 +70,20 @@ size_t sync_pending_destinations(
     if (!task) return 0;
 
     std::map<std::string, std::unique_ptr<AoniRepo>> repos; // only the reachable ones
+    std::map<std::string, std::string> names, open_errors;
     for (const auto& id : task->repository_ids) {
+        names[id] = id;
         try {
-            if (auto cfg = store.get_repository(id)) repos[id] = open_repo_for_config(*cfg, creds);
-        } catch (const std::exception&) {
+            if (auto cfg = store.get_repository(id)) {
+                names[id] = cfg->name;
+                repos[id] = open_repo_for_config(*cfg, creds);
+            }
+        } catch (const std::exception& ex) {
+            open_errors[id] = ex.what();
         }
     }
+    const bool all_reachable = repos.size() == task->repository_ids.size();
+    auto cancelled = [&]() { return cancel_flag && cancel_flag->load(); };
     auto find_run = [&](const std::string& repo_id, const std::string& run_tag) {
         for (const auto& s : repos.at(repo_id)->list_snapshots(task_id)) {
             if (has_tag(s, run_tag)) return std::optional<SnapshotSummary>(s);
@@ -85,19 +103,37 @@ size_t sync_pending_destinations(
             continue;
         }
         bool ok = false;
-        if (repos.count(item.dest_id) && !(cancel_flag && cancel_flag->load())) {
+        const std::string& dest_name = names[item.dest_id];
+        if (const auto err = open_errors.find(item.dest_id); err != open_errors.end()) {
+            note(store, item.run_id, "WARN", "'" + dest_name + "' sigue sin estar disponible: " + err->second);
+        }
+        if (repos.count(item.dest_id) && !cancelled()) {
             try {
                 ok = find_run(item.dest_id, tag).has_value();
                 for (const auto& [source_id, source] : repos) {
                     if (ok || source_id == item.dest_id) continue;
                     if (const auto snap = find_run(source_id, tag)) {
-                        repos.at(item.dest_id)->copy_snapshot_from(*source, snap->id, cancel_flag);
+                        auto& dest = *repos.at(item.dest_id);
+                        dest.copy_snapshot_from(*source, snap->id, cancel_flag);
                         ++copied;
                         ok = true;
+                        note(store, item.run_id, "INFO", "Copiado a '" + dest_name + "' desde '" + names[source_id] + "'" +
+                            (dest.shares_chunks_with(*source) ? "" :
+                             ". Estos destinos se crearon por separado, así que lo copiado puede ocupar hasta el doble; "
+                             "para evitarlo hay que volver a crear uno de los dos"));
                     }
                 }
-            } catch (const std::exception&) {
+                if (!ok && all_reachable && !cancelled()) {
+                    // Retention already removed it from every destination: there is nothing left to copy.
+                    done.insert(i);
+                    note(store, item.run_id, "INFO", "Ya no hace falta copiarlo a '" + dest_name + "': la retención lo eliminó");
+                    continue;
+                }
+            } catch (const std::exception& ex) {
                 ok = false;
+                if (!cancelled()) {
+                    note(store, item.run_id, "ERROR", "No se pudo copiar a '" + dest_name + "': " + ex.what());
+                }
             }
         }
         if (ok) done.insert(i);
@@ -129,12 +165,15 @@ size_t sync_pending_destinations(
 
 size_t sync_all_pending(Store& store, CredentialStore& creds, std::atomic<bool>* cancel_flag) {
     size_t copied = 0;
+    std::string errors;
     for (const auto& t : store.list_tasks()) {
         try {
             copied += sync_pending_destinations(store, creds, t.id, cancel_flag);
-        } catch (const std::exception&) {
+        } catch (const std::exception& ex) {
+            errors += (errors.empty() ? "" : "; ") + t.name + ": " + ex.what();
         }
     }
+    if (!errors.empty()) throw std::runtime_error("No se pudieron sincronizar destinos: " + errors);
     return copied;
 }
 

@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace aoni {
 
@@ -33,5 +34,22 @@ TaskRunRecord run_task(
     const std::string& task_id_or_name,
     const ProgressCallback& on_progress = nullptr,
     std::atomic<bool>* cancel_flag = nullptr);
+
+struct ScheduleProblem {
+    std::string task;
+    std::string message;
+};
+
+struct SchedulePass {
+    std::vector<std::string> due; // task ids: their slot has come, or a failed run must be retried
+    std::vector<ScheduleProblem> problems;
+};
+
+/// One round of the scheduler. A task that cannot be read is recorded as a failed run and does not
+/// stop the others.
+SchedulePass find_due_tasks(Store& store, int64_t now_unix);
+
+inline constexpr const char* INTERRUPTED_BY_CRASH = "Interrumpida: el equipo o el programa se cerró durante el respaldo";
+inline constexpr const char* INTERRUPTED_BY_STOP = "Interrumpida al detenerse el servicio";
 
 } // namespace aoni

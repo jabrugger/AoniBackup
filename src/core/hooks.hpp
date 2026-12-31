@@ -2,6 +2,7 @@
 
 #include "core/models.hpp"
 
+#include <atomic>
 #include <optional>
 #include <string>
 
@@ -14,7 +15,7 @@ struct HookContext {
     std::string status;
 };
 
-enum class HookStatus { Ok, Partial, Failed, TimedOut };
+enum class HookStatus { Ok, Partial, Failed, TimedOut, Cancelled };
 
 struct HookOutcome {
     std::string command;
@@ -23,6 +24,7 @@ struct HookOutcome {
     uint64_t duration_ms = 0;
 };
 
-HookOutcome run_hook(const HookConfig& hook, const HookContext& ctx);
+HookOutcome run_hook(
+    const HookConfig& hook, const HookContext& ctx, std::atomic<bool>* cancel_flag = nullptr);
 
 } // namespace aoni

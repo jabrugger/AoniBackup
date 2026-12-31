@@ -71,6 +71,7 @@ add_library(aoni_core STATIC
     src/core/autostart.cpp
     src/core/netshare.cpp
     src/core/destsync.cpp
+    src/core/modeswitch.cpp
 )
 target_include_directories(aoni_core PUBLIC src)
 target_link_libraries(aoni_core PUBLIC
@@ -85,6 +86,7 @@ target_link_libraries(aoni_core PUBLIC
     crypt32
     winhttp
     mpr
+    netapi32
 )
 
 # ---- CLI + Benchmark executable (aoni.exe) ----
@@ -125,6 +127,8 @@ add_executable(aoni_tests
     tests/test_explorer_tree.cpp
     tests/test_monitor.cpp
     tests/test_autostart.cpp
+    tests/test_modeswitch.cpp
+    tests/test_unattended.cpp
 )
 target_include_directories(aoni_tests PRIVATE tests)
 target_compile_definitions(aoni_tests PRIVATE AONI_SOURCE_DIR="${CMAKE_SOURCE_DIR}")

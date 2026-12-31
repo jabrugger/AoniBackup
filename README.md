@@ -28,7 +28,7 @@ Aplicación de respaldo nativa para Windows (x64), **muy rápida**, **liviana (~
 ## CLI (`aoni.exe`)
 
 ```text
-aoni bench <repo_dir> <source_dir> [zstd_level]
+aoni bench <carpeta_nueva_o_vacia> <source_dir> [zstd_level]
 aoni check <repo_dir> <password> [--read-data]
 aoni import-preview <file>
 aoni service-install [account] [password]
