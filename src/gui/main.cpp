@@ -17,6 +17,7 @@
 #include "gui/monitor.hpp"
 #include "gui/dashboard.hpp"
 #include "gui/dialogs.hpp"
+#include "gui/icons.hpp"
 #include "gui/resource.h"
 #include "gui/theme.hpp"
 
@@ -223,6 +224,9 @@ struct MainApp {
     HFONT font_bold = nullptr;
     HFONT font_brand = nullptr;
     HFONT font_mono = nullptr;
+    HFONT font_tb = nullptr;
+    HFONT font_tb_bold = nullptr;
+    HWND tooltip_hwnd = nullptr;
     HICON icon_app = nullptr;
     HICON icon_small = nullptr;
 
@@ -245,6 +249,17 @@ struct MainApp {
     static constexpr int SIDEBAR_W = 204;
     static constexpr int STATUS_H = 30;
     static constexpr int KPI_H = 158;
+    static constexpr int TOOLBAR_H = 54;
+
+    RECT dash_tb_rc{};
+    RECT exp_tb_rc{};
+    RECT dest_tb_rc{};
+    int dash_tb_div_x = 0;
+    int exp_tb_div_x = 0;
+    int dest_tb_divs[3]{};
+    int dash_lower_y = 0;
+    int dash_left_col_w = 0;
+    int dash_right_col_x = 0;
 
     // Top dark header controls
     HWND btn_service = nullptr;
@@ -1453,20 +1468,26 @@ struct MainApp {
 
         // ViewMode::Dashboard
         int act_y = ry + KPI_H + 12;
-        int ax = rx;
-        MoveWindow(btn_task_new, ax, act_y, 78, 28, TRUE); ax += 84;
-        MoveWindow(btn_task_run, ax, act_y, 98, 28, TRUE); ax += 104;
-        MoveWindow(btn_task_cancel, ax, act_y, 82, 28, TRUE); ax += 88;
-        MoveWindow(btn_task_edit, ax, act_y, 60, 28, TRUE); ax += 66;
-        MoveWindow(btn_task_dup, ax, act_y, 72, 28, TRUE); ax += 78;
-        MoveWindow(btn_task_del, ax, act_y, 68, 28, TRUE); ax += 76;
+        dash_tb_rc = RECT{rx, act_y, rx + rw, act_y + TOOLBAR_H};
+        int tb_y = act_y + 3;
+        int tb_h = 48;
+        int ax = rx + 6;
+        MoveWindow(btn_task_new, ax, tb_y, 62, tb_h, TRUE); ax += 64;
+        MoveWindow(btn_task_run, ax, tb_y, 72, tb_h, TRUE); ax += 74;
+        MoveWindow(btn_task_cancel, ax, tb_y, 68, tb_h, TRUE); ax += 70;
+        ax += 5;
+        dash_tb_div_x = ax;
+        ax += 6;
+        MoveWindow(btn_task_edit, ax, tb_y, 60, tb_h, TRUE); ax += 62;
+        MoveWindow(btn_task_dup, ax, tb_y, 64, tb_h, TRUE); ax += 66;
+        MoveWindow(btn_task_del, ax, tb_y, 66, tb_h, TRUE); ax += 68;
 
-        int btn_rst_w = 104;
-        int srch_w = std::clamp(rw - (ax - rx) - btn_rst_w - 16, 120, 260);
-        MoveWindow(btn_reset_filter, rx + rw - btn_rst_w, act_y, btn_rst_w, 28, TRUE);
-        MoveWindow(edit_task_search, rx + rw - btn_rst_w - 8 - srch_w, act_y + 1, srch_w, 26, TRUE);
+        int btn_rst_w = 64;
+        int srch_w = std::clamp(rw - (ax - rx) - btn_rst_w - 22, 120, 260);
+        MoveWindow(btn_reset_filter, rx + rw - 6 - btn_rst_w, tb_y, btn_rst_w, tb_h, TRUE);
+        MoveWindow(edit_task_search, rx + rw - 6 - btn_rst_w - 8 - srch_w, act_y + 14, srch_w, 26, TRUE);
 
-        int table_y = act_y + 36;
+        int table_y = act_y + TOOLBAR_H + 10;
         int rem_h = std::max(160, (ry + rh) - table_y);
         int table_h = std::max(120, (rem_h * 50) / 100);
         MoveWindow(lv_tasks, rx, table_y, rw, table_h, TRUE);
@@ -1478,46 +1499,52 @@ struct MainApp {
         int right_col_w = std::max(220, rw - left_col_w - 12);
         int det_h = std::min(92, std::max(64, lower_h / 2));
 
+        dash_lower_y = lower_y;
+        dash_left_col_w = left_col_w;
+        dash_right_col_x = right_col_x;
+
         MoveWindow(edit_task_detail, rx, lower_y, left_col_w, det_h, TRUE);
         MoveWindow(lv_runs, rx, lower_y + det_h + 8, left_col_w, std::max(44, lower_h - det_h - 8), TRUE);
         MoveWindow(edit_run_logs, right_col_x, lower_y, right_col_w, lower_h, TRUE);
-        MoveWindow(btn_save_log, rx + rw - 98, lower_y - 23, 98, 21, TRUE);
+        MoveWindow(btn_save_log, rx + rw - 104, lower_y - 24, 104, 22, TRUE);
 
-        // ViewMode::Explorer (responsive: never overlaps at any window width)
-        const int w_ref = 74, w_new = 128, w_diff = 80, w_mnt = 98, w_open = 90, w_rsel = 122, w_rall = 122;
-        const int right_grp = w_diff + 6 + w_mnt + 6 + w_open + 6 + w_rsel + 6 + w_rall;
-        const int left_btns = w_ref + 6 + w_new;
-        int py = ry + 38;
+        // ViewMode::Explorer (responsive flat toolbar strip)
+        const int w_ref = 68, w_new = 88, w_diff = 68, w_mnt = 74, w_open = 58, w_rsel = 72, w_rall = 88;
+        const int right_total = w_diff + 2 + w_mnt + 2 + w_open + 2 + w_rsel + 2 + w_rall;
+        int py = ry + TOOLBAR_H + 10;
 
-        if (rw >= left_btns + right_grp + 12 + 130) {
-            int cb_w = std::clamp(rw - left_btns - right_grp - 24, 130, 260);
-            MoveWindow(cb_exp_repo, rx, ry + 3, cb_w, 200, TRUE);
-            MoveWindow(btn_exp_refresh, rx + cb_w + 6, ry, w_ref, 30, TRUE);
-            MoveWindow(btn_exp_newrepo, rx + cb_w + 6 + w_ref + 6, ry, w_new, 30, TRUE);
+        if (rw >= 716) {
+            exp_tb_rc = RECT{rx, ry, rx + rw, ry + TOOLBAR_H};
+            int r_start = rx + rw - 8 - right_total;
+            exp_tb_div_x = r_start - 7;
+            int left_max_right = exp_tb_div_x - 6;
+            int cb_w = std::clamp(left_max_right - (rx + 10) - 8 - w_ref - 2 - w_new, 130, 260);
+            MoveWindow(cb_exp_repo, rx + 10, ry + 15, cb_w, 200, TRUE);
+            MoveWindow(btn_exp_refresh, rx + 10 + cb_w + 8, ry + 3, w_ref, 48, TRUE);
+            MoveWindow(btn_exp_newrepo, rx + 10 + cb_w + 8 + w_ref + 2, ry + 3, w_new, 48, TRUE);
 
-            int r5 = rx + rw - w_rall;
-            int r4 = r5 - 6 - w_rsel;
-            int r3 = r4 - 6 - w_open;
-            int r2 = r3 - 6 - w_mnt;
-            int r1 = r2 - 6 - w_diff;
-            MoveWindow(btn_exp_diff, r1, ry, w_diff, 30, TRUE);
-            MoveWindow(btn_exp_mount, r2, ry, w_mnt, 30, TRUE);
-            MoveWindow(btn_exp_open, r3, ry, w_open, 30, TRUE);
-            MoveWindow(btn_exp_restore_sel, r4, ry, w_rsel, 30, TRUE);
-            MoveWindow(btn_exp_restore_all, r5, ry, w_rall, 30, TRUE);
+            int ex = r_start;
+            MoveWindow(btn_exp_diff, ex, ry + 3, w_diff, 48, TRUE); ex += w_diff + 2;
+            MoveWindow(btn_exp_mount, ex, ry + 3, w_mnt, 48, TRUE); ex += w_mnt + 2;
+            MoveWindow(btn_exp_open, ex, ry + 3, w_open, 48, TRUE); ex += w_open + 2;
+            MoveWindow(btn_exp_restore_sel, ex, ry + 3, w_rsel, 48, TRUE); ex += w_rsel + 2;
+            MoveWindow(btn_exp_restore_all, ex, ry + 3, w_rall, 48, TRUE);
         } else {
-            int cb_w = std::max(120, rw - left_btns - 12);
-            MoveWindow(cb_exp_repo, rx, ry + 3, cb_w, 200, TRUE);
-            MoveWindow(btn_exp_refresh, rx + cb_w + 6, ry, w_ref, 30, TRUE);
-            MoveWindow(btn_exp_newrepo, rx + cb_w + 6 + w_ref + 6, ry, w_new, 30, TRUE);
+            exp_tb_rc = RECT{rx, ry, rx + rw, ry + 94};
+            exp_tb_div_x = 0;
+            int cb_w = std::max(120, rw - 20 - 8 - w_ref - 2 - w_new);
+            MoveWindow(cb_exp_repo, rx + 10, ry + 12, cb_w, 200, TRUE);
+            MoveWindow(btn_exp_refresh, rx + 10 + cb_w + 8, ry + 3, w_ref, 44, TRUE);
+            MoveWindow(btn_exp_newrepo, rx + 10 + cb_w + 8 + w_ref + 2, ry + 3, w_new, 44, TRUE);
 
-            int ry2 = ry + 36;
-            MoveWindow(btn_exp_diff, rx, ry2, w_diff, 28, TRUE);
-            MoveWindow(btn_exp_mount, rx + w_diff + 6, ry2, w_mnt, 28, TRUE);
-            MoveWindow(btn_exp_open, rx + w_diff + 6 + w_mnt + 6, ry2, w_open, 28, TRUE);
-            MoveWindow(btn_exp_restore_sel, rx + w_diff + 6 + w_mnt + 6 + w_open + 6, ry2, w_rsel, 28, TRUE);
-            MoveWindow(btn_exp_restore_all, rx + w_diff + 6 + w_mnt + 6 + w_open + 6 + w_rsel + 6, ry2, w_rall, 28, TRUE);
-            py = ry2 + 36;
+            int ex = rx + 6;
+            int ry2 = ry + 48;
+            MoveWindow(btn_exp_diff, ex, ry2, w_diff, 43, TRUE); ex += w_diff + 2;
+            MoveWindow(btn_exp_mount, ex, ry2, w_mnt, 43, TRUE); ex += w_mnt + 2;
+            MoveWindow(btn_exp_open, ex, ry2, w_open, 43, TRUE); ex += w_open + 2;
+            MoveWindow(btn_exp_restore_sel, ex, ry2, w_rsel, 43, TRUE); ex += w_rsel + 2;
+            MoveWindow(btn_exp_restore_all, ex, ry2, w_rall, 43, TRUE);
+            py = ry + 104;
         }
 
         int ph = std::max(100, (ry + rh) - py);
@@ -1528,14 +1555,21 @@ struct MainApp {
         layout_explorer_panes();
 
         // ViewMode::Destinations
-        MoveWindow(btn_dest_new, rx, ry, 134, 30, TRUE);
-        MoveWindow(btn_dest_check, rx + 142, ry, 148, 30, TRUE);
-        MoveWindow(btn_dest_check_sample, rx + 298, ry, 152, 30, TRUE);
-        MoveWindow(btn_dest_compact, rx + 458, ry, 108, 30, TRUE);
-        MoveWindow(btn_dest_key, rx + 574, ry, 140, 30, TRUE);
-        MoveWindow(btn_dest_del, rx + 722, ry, 84, 30, TRUE);
-        MoveWindow(btn_dest_net, rx + 814, ry, 120, 30, TRUE);
-        MoveWindow(lv_dests, rx, ry + 38, rw, rh - 38, TRUE);
+        dest_tb_rc = RECT{rx, ry, rx + rw, ry + TOOLBAR_H};
+        int dx = rx + 6;
+        int dy = ry + 3;
+        int dh = 48;
+        MoveWindow(btn_dest_new, dx, dy, 88, dh, TRUE); dx += 90;
+        dest_tb_divs[0] = dx + 5; dx += 11;
+        MoveWindow(btn_dest_check, dx, dy, 70, dh, TRUE); dx += 72;
+        MoveWindow(btn_dest_check_sample, dx, dy, 84, dh, TRUE); dx += 86;
+        MoveWindow(btn_dest_compact, dx, dy, 76, dh, TRUE); dx += 78;
+        dest_tb_divs[1] = dx + 5; dx += 11;
+        MoveWindow(btn_dest_key, dx, dy, 86, dh, TRUE); dx += 88;
+        MoveWindow(btn_dest_net, dx, dy, 78, dh, TRUE); dx += 80;
+        dest_tb_divs[2] = dx + 5; dx += 11;
+        MoveWindow(btn_dest_del, dx, dy, 64, dh, TRUE);
+        MoveWindow(lv_dests, rx, ry + TOOLBAR_H + 10, rw, rh - (TOOLBAR_H + 10), TRUE);
 
         InvalidateRect(hwnd, nullptr, FALSE);
     }
@@ -1909,31 +1943,31 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         const int rx = sb_w + 14;
                         const int ry = tb_h + 14;
                         const int rw = std::max(460, w - sb_w - 28);
-                        const int rh = std::max(260, h - tb_h - st_h - 26);
 
                         // 3 GDI+ antialiased Donut KPI cards
                         RECT kpi_rc{rx, ry, rx + rw, ry + MainApp::KPI_H};
                         aoni::gui::paint_dashboard_cards(dc, kpi_rc, app->pal, app->dash_metrics);
 
-                        // Section headers above lower Detail / Runs / Logs split pane
-                        int act_y = ry + MainApp::KPI_H + 12;
-                        int table_y = act_y + 36;
-                        int rem_h = std::max(160, (ry + rh) - table_y);
-                        int table_h = std::max(120, (rem_h * 50) / 100);
-                        int lower_y = table_y + table_h + 26;
-                        int left_col_w = std::max(260, (rw * 45) / 100);
-                        int right_col_x = rx + left_col_w + 12;
+                        // Modern flat icon toolbar strip
+                        aoni::gui::paint_toolbar_strip(dc, app->dash_tb_rc, app->pal, &app->dash_tb_div_x, 1);
 
+                        // Section headers above lower Detail / Runs / Logs split pane
                         SetTextColor(dc, app->pal.ink);
                         old_f = SelectObject(dc, app->font_bold);
-                        RECT lh1{rx, lower_y - 21, rx + left_col_w, lower_y - 2};
+                        RECT lh1{rx, app->dash_lower_y - 22, rx + app->dash_left_col_w, app->dash_lower_y - 2};
                         DrawTextW(dc, L"Detalles e historial de la tarea", -1, &lh1, DT_SINGLELINE | DT_VCENTER);
-                        RECT lh2{right_col_x, lower_y - 21, rx + rw, lower_y - 2};
+                        RECT lh2{app->dash_right_col_x, app->dash_lower_y - 22, rx + rw, app->dash_lower_y - 2};
                         DrawTextW(dc, L"Logs de la ejecución", -1, &lh2, DT_SINGLELINE | DT_VCENTER);
                         SelectObject(dc, old_f);
                     } else if (app->view_mode == ViewMode::Explorer) {
+                        aoni::gui::paint_toolbar_strip(
+                            dc, app->exp_tb_rc, app->pal,
+                            app->exp_tb_div_x > 0 ? &app->exp_tb_div_x : nullptr,
+                            app->exp_tb_div_x > 0 ? 1 : 0);
                         app->paint_exp_splitter(dc, app->exp_split1_rc, 1);
                         app->paint_exp_splitter(dc, app->exp_split2_rc, 2);
+                    } else if (app->view_mode == ViewMode::Destinations) {
+                        aoni::gui::paint_toolbar_strip(dc, app->dest_tb_rc, app->pal, app->dest_tb_divs, 3);
                     }
 
                     // 4. Bottom Status Bar
@@ -1959,13 +1993,111 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
             int id = static_cast<int>(dis->CtlID);
             using aoni::gui::FlatBtnVariant;
+            using aoni::gui::ToolbarTone;
+            using aoni::gui::UiIcon;
+
+            // Sidebar main items with vector icons
+            switch (id) {
+                case ID_BTN_NAV_DASH:
+                    aoni::gui::paint_sidebar_icon_item(*dis, app->pal, UiIcon::Dashboard, app->view_mode == ViewMode::Dashboard, app->font_ui, app->font_bold);
+                    return TRUE;
+                case ID_BTN_NAV_EXPLORER:
+                    aoni::gui::paint_sidebar_icon_item(*dis, app->pal, UiIcon::Explorer, app->view_mode == ViewMode::Explorer, app->font_ui, app->font_bold);
+                    return TRUE;
+                case ID_BTN_NAV_DESTS:
+                    aoni::gui::paint_sidebar_icon_item(*dis, app->pal, UiIcon::Destinations, app->view_mode == ViewMode::Destinations, app->font_ui, app->font_bold);
+                    return TRUE;
+                case ID_BTN_RUN_IMPORT:
+                    aoni::gui::paint_sidebar_icon_item(*dis, app->pal, UiIcon::Import, false, app->font_ui, app->font_bold);
+                    return TRUE;
+                case ID_BTN_RUN_EXPORT:
+                    aoni::gui::paint_sidebar_icon_item(*dis, app->pal, UiIcon::Export, false, app->font_ui, app->font_bold);
+                    return TRUE;
+                case ID_BTN_NOTIFICATIONS:
+                    aoni::gui::paint_sidebar_icon_item(*dis, app->pal, UiIcon::Bell, false, app->font_ui, app->font_bold);
+                    return TRUE;
+                case ID_BTN_SAVE_LOG:
+                    aoni::gui::paint_inline_icon_button(*dis, app->pal, UiIcon::Save, app->font_tb);
+                    return TRUE;
+                // Dashboard toolbar (icon above text)
+                case ID_BTN_TASK_NEW:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::PlusCircle, ToolbarTone::Primary, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_TASK_RUN:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::Play, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_TASK_CANCEL:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::StopCircle, ToolbarTone::Danger, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_TASK_EDIT:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::Edit, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_TASK_DUP:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::Copy, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_TASK_DEL:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::Trash, ToolbarTone::Danger, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_RESET_FILTER:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::FilterClear, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                // Explorer toolbar (icon above text)
+                case ID_BTN_EXP_REFRESH:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::Refresh, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_EXP_NEWREPO:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::FolderPlus, ToolbarTone::Primary, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_EXP_DIFF:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::Diff, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_EXP_MOUNT: {
+                    bool mounted = (app->webdav_mount && app->webdav_mount->is_running());
+                    aoni::gui::paint_toolbar_icon_button(
+                        *dis, app->pal, UiIcon::HardDrive,
+                        mounted ? ToolbarTone::Danger : ToolbarTone::Normal,
+                        app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                }
+                case ID_BTN_EXP_OPEN:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::ExternalLink, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_EXP_RESTORE_SEL:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::RestoreItem, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_EXP_RESTORE_ALL:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::RestoreAll, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                // Destinations toolbar (icon above text)
+                case ID_BTN_DEST_NEW:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::FolderPlus, ToolbarTone::Primary, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_DEST_CHECK:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::ShieldCheck, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_DEST_CHECK_SAMPLE:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::SampleCheck, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_DEST_COMPACT:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::Compact, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_DEST_KEY:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::Key, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_DEST_NET:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::NetworkUser, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_DEST_DEL:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::Trash, ToolbarTone::Danger, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                default:
+                    break;
+            }
+
             FlatBtnVariant var = FlatBtnVariant::Secondary;
             bool active_tab = false;
 
-            if (id == ID_BTN_NAV_DASH) {
-                var = FlatBtnVariant::SidebarItem;
-                active_tab = (app->view_mode == ViewMode::Dashboard);
-            } else if (id == ID_BTN_FLT_ALL) {
+            if (id == ID_BTN_FLT_ALL) {
                 var = FlatBtnVariant::SidebarSub;
                 active_tab = (app->view_mode == ViewMode::Dashboard && app->task_filter == TaskFilter::All);
             } else if (id == ID_BTN_FLT_ISSUES) {
@@ -1977,14 +2109,6 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (id == ID_BTN_FLT_SCHED) {
                 var = FlatBtnVariant::SidebarSub;
                 active_tab = (app->view_mode == ViewMode::Dashboard && app->task_filter == TaskFilter::Scheduled);
-            } else if (id == ID_BTN_NAV_EXPLORER) {
-                var = FlatBtnVariant::SidebarItem;
-                active_tab = (app->view_mode == ViewMode::Explorer);
-            } else if (id == ID_BTN_NAV_DESTS) {
-                var = FlatBtnVariant::SidebarItem;
-                active_tab = (app->view_mode == ViewMode::Destinations);
-            } else if (id == ID_BTN_RUN_IMPORT || id == ID_BTN_RUN_EXPORT || id == ID_BTN_NOTIFICATIONS) {
-                var = FlatBtnVariant::SidebarItem;
             } else if (id == ID_BTN_SERVICE) {
                 var = app->service_running_cached ? FlatBtnVariant::TopBarPrimary : FlatBtnVariant::TopBarGhost;
             } else if (id == ID_BTN_THEME) {
@@ -1992,11 +2116,6 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return TRUE;
             } else if (id == ID_BTN_AUTOSTART) {
                 var = FlatBtnVariant::TopBarGhost;
-            } else if (id == ID_BTN_TASK_NEW || id == ID_BTN_DEST_NEW || id == ID_BTN_EXP_NEWREPO) {
-                var = FlatBtnVariant::Primary;
-            } else if (id == ID_BTN_TASK_CANCEL || id == ID_BTN_TASK_DEL || id == ID_BTN_DEST_DEL ||
-                       (id == ID_BTN_EXP_MOUNT && app->webdav_mount && app->webdav_mount->is_running())) {
-                var = FlatBtnVariant::Danger;
             }
             aoni::gui::paint_flat_button(*dis, app->pal, var, active_tab, app->font_ui, app->font_bold);
             return TRUE;
@@ -2561,7 +2680,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 if (app->webdav_mount) app->webdav_mount->stop();
                                 app->webdav_mount.reset(raw_mnt);
                                 EnableWindow(app->btn_exp_mount, TRUE);
-                                SetWindowTextW(app->btn_exp_mount, L"■ Desmontar");
+                                SetWindowTextW(app->btn_exp_mount, L"Desmontar");
                                 InvalidateRect(app->btn_exp_mount, nullptr, FALSE);
                                 app->set_status("Montado (solo lectura): " + unc);
                                 ShellExecuteW(nullptr, L"open", aoni::utf8_to_wide(unc).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -2989,6 +3108,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.font_bold = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
     app.font_brand = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
     app.font_mono = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
+    app.font_tb = CreateFontW(-11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    app.font_tb_bold = CreateFontW(-11, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
 
     app.hwnd = CreateWindowExW(
         0, L"AoniBackupMainWin", L"AoniBackup",
@@ -3035,15 +3156,15 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     SendMessageW(app.progress_bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
 
     // 4. Dashboard Action Bar + Search
-    app.btn_task_new = make_btn(L"+ Nueva", ID_BTN_TASK_NEW, WS_VISIBLE);
-    app.btn_task_run = make_btn(L"▶ Respaldar", ID_BTN_TASK_RUN, WS_VISIBLE);
-    app.btn_task_cancel = make_btn(L"■ Cancelar", ID_BTN_TASK_CANCEL, WS_VISIBLE | WS_DISABLED);
+    app.btn_task_new = make_btn(L"Nueva", ID_BTN_TASK_NEW, WS_VISIBLE);
+    app.btn_task_run = make_btn(L"Respaldar", ID_BTN_TASK_RUN, WS_VISIBLE);
+    app.btn_task_cancel = make_btn(L"Cancelar", ID_BTN_TASK_CANCEL, WS_VISIBLE | WS_DISABLED);
     app.btn_task_edit = make_btn(L"Editar", ID_BTN_TASK_EDIT, WS_VISIBLE);
     app.btn_task_dup = make_btn(L"Duplicar", ID_BTN_TASK_DUP, WS_VISIBLE);
     app.btn_task_del = make_btn(L"Eliminar", ID_BTN_TASK_DEL, WS_VISIBLE);
     app.edit_task_search = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_TASK_SEARCH), hinst, nullptr);
     SendMessageW(app.edit_task_search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Buscar tarea u origen..."));
-    app.btn_reset_filter = make_btn(L"Limpiar filtros", ID_BTN_RESET_FILTER, WS_VISIBLE);
+    app.btn_reset_filter = make_btn(L"Limpiar", ID_BTN_RESET_FILTER, WS_VISIBLE);
 
     // 5. Task Table (status strip + 14-run sparkline)
     app.lv_tasks = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_TASKS), hinst, nullptr);
@@ -3064,17 +3185,17 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     lv_add_col(app.lv_runs, 1, L"Estado", 82);
     lv_add_col(app.lv_runs, 2, L"Resumen", 260);
     app.edit_run_logs = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_RUN_LOGS), hinst, nullptr);
-    app.btn_save_log = make_btn(L"Guardar log...", ID_BTN_SAVE_LOG, WS_VISIBLE);
+    app.btn_save_log = make_btn(L"Guardar log", ID_BTN_SAVE_LOG, WS_VISIBLE);
 
     // 7. Explorer View
     app.cb_exp_repo = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_CB_EXP_REPO), hinst, nullptr);
     app.btn_exp_refresh = make_btn(L"Actualizar", ID_BTN_EXP_REFRESH);
-    app.btn_exp_newrepo = make_btn(L"+ Nuevo destino", ID_BTN_EXP_NEWREPO);
+    app.btn_exp_newrepo = make_btn(L"Nuevo destino", ID_BTN_EXP_NEWREPO);
     app.btn_exp_diff = make_btn(L"Comparar", ID_BTN_EXP_DIFF);
     app.btn_exp_mount = make_btn(L"Montar", ID_BTN_EXP_MOUNT);
-    app.btn_exp_open = make_btn(L"Abrir archivo", ID_BTN_EXP_OPEN);
-    app.btn_exp_restore_sel = make_btn(L"Restaurar selección", ID_BTN_EXP_RESTORE_SEL);
-    app.btn_exp_restore_all = make_btn(L"Restaurar snapshot", ID_BTN_EXP_RESTORE_ALL);
+    app.btn_exp_open = make_btn(L"Abrir", ID_BTN_EXP_OPEN);
+    app.btn_exp_restore_sel = make_btn(L"Restaurar", ID_BTN_EXP_RESTORE_SEL);
+    app.btn_exp_restore_all = make_btn(L"Todo", ID_BTN_EXP_RESTORE_ALL);
 
     app.lv_exp_snaps = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_EXP_SNAPS), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_exp_snaps, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
@@ -3115,13 +3236,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.edit_exp_preview = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_EXP_PREVIEW), hinst, nullptr);
 
     // 8. Destinations View
-    app.btn_dest_new = make_btn(L"+ Nuevo destino", ID_BTN_DEST_NEW);
-    app.btn_dest_check = make_btn(L"Verificar integridad", ID_BTN_DEST_CHECK);
-    app.btn_dest_check_sample = make_btn(L"Verificar 10% (datos)", ID_BTN_DEST_CHECK_SAMPLE);
+    app.btn_dest_new = make_btn(L"Nuevo destino", ID_BTN_DEST_NEW);
+    app.btn_dest_check = make_btn(L"Integridad", ID_BTN_DEST_CHECK);
+    app.btn_dest_check_sample = make_btn(L"Verificar 10%", ID_BTN_DEST_CHECK_SAMPLE);
     app.btn_dest_compact = make_btn(L"Compactar", ID_BTN_DEST_COMPACT);
     app.btn_dest_del = make_btn(L"Quitar", ID_BTN_DEST_DEL);
-    app.btn_dest_key = make_btn(L"Ver Recovery Key", ID_BTN_DEST_KEY);
-    app.btn_dest_net = make_btn(L"Usuario de red", ID_BTN_DEST_NET);
+    app.btn_dest_key = make_btn(L"Recovery Key", ID_BTN_DEST_KEY);
+    app.btn_dest_net = make_btn(L"Usuario red", ID_BTN_DEST_NET);
     app.lv_dests = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_DESTS), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_dests, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     lv_add_col(app.lv_dests, 0, L"Nombre", 150);
@@ -3137,6 +3258,49 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     }, reinterpret_cast<LPARAM>(app.font_ui));
     SendMessageW(app.edit_exp_preview, WM_SETFONT, reinterpret_cast<WPARAM>(app.font_mono), TRUE);
     SendMessageW(app.edit_run_logs, WM_SETFONT, reinterpret_cast<WPARAM>(app.font_mono), TRUE);
+
+    // Native tooltips for icon toolbar buttons
+    app.tooltip_hwnd = CreateWindowExW(
+        WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+        app.hwnd, nullptr, hinst, nullptr);
+    if (app.tooltip_hwnd) {
+        SendMessageW(app.tooltip_hwnd, TTM_SETMAXTIPWIDTH, 0, 280);
+        auto add_tip = [&](HWND ctrl, const wchar_t* tip) {
+            if (!ctrl) return;
+            TOOLINFOW ti{sizeof(ti)};
+            ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+            ti.hwnd = app.hwnd;
+            ti.uId = reinterpret_cast<UINT_PTR>(ctrl);
+            ti.lpszText = const_cast<LPWSTR>(tip);
+            SendMessageW(app.tooltip_hwnd, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+        };
+        add_tip(app.btn_task_new, L"Crear una nueva tarea de respaldo");
+        add_tip(app.btn_task_run, L"Ejecutar respaldo de la tarea seleccionada");
+        add_tip(app.btn_task_cancel, L"Cancelar la ejecución en curso");
+        add_tip(app.btn_task_edit, L"Editar la tarea seleccionada");
+        add_tip(app.btn_task_dup, L"Duplicar la tarea seleccionada");
+        add_tip(app.btn_task_del, L"Eliminar la tarea seleccionada");
+        add_tip(app.btn_reset_filter, L"Limpiar búsqueda y filtros activos");
+        add_tip(app.btn_save_log, L"Guardar el log de ejecución en un archivo de texto");
+
+        add_tip(app.btn_exp_refresh, L"Actualizar lista de snapshots del destino");
+        add_tip(app.btn_exp_newrepo, L"Agregar o abrir un destino de respaldo");
+        add_tip(app.btn_exp_diff, L"Comparar cambios con el snapshot anterior");
+        add_tip(app.btn_exp_mount, L"Montar o desmontar snapshot como unidad virtual de solo lectura");
+        add_tip(app.btn_exp_open, L"Abrir el archivo seleccionado sin extraer todo el backup");
+        add_tip(app.btn_exp_restore_sel, L"Restaurar el archivo o carpeta seleccionada");
+        add_tip(app.btn_exp_restore_all, L"Restaurar el snapshot completo");
+
+        add_tip(app.btn_dest_new, L"Crear o registrar un nuevo destino de respaldo");
+        add_tip(app.btn_dest_check, L"Verificar integridad estructural del destino");
+        add_tip(app.btn_dest_check_sample, L"Verificar integridad leyendo un 10% de los datos");
+        add_tip(app.btn_dest_compact, L"Compactar y liberar espacio no utilizado en el destino");
+        add_tip(app.btn_dest_key, L"Ver o copiar la Recovery Key del destino");
+        add_tip(app.btn_dest_net, L"Configurar credenciales de usuario de red (SMB)");
+        add_tip(app.btn_dest_del, L"Quitar destino de la lista (no borra los archivos)");
+    }
 
     app.sync_tray();
     app.apply_theme(aoni::gui::get_dark_mode());
