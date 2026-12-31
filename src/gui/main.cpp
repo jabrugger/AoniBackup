@@ -303,6 +303,8 @@ struct MainApp {
     HWND btn_exp_diff = nullptr, btn_exp_mount = nullptr, btn_exp_open = nullptr, btn_exp_restore_sel = nullptr, btn_exp_restore_all = nullptr;
     HWND lv_exp_snaps = nullptr, edit_exp_search = nullptr, lv_exp_files = nullptr, tv_exp_tree = nullptr, edit_exp_preview = nullptr;
     HIMAGELIST exp_tree_icons = nullptr;
+    HIMAGELIST lv_row_28 = nullptr;
+    HIMAGELIST lv_row_24 = nullptr;
     std::unique_ptr<aoni::WebDavMount> webdav_mount;
 
     // Destinations view
@@ -618,7 +620,7 @@ struct MainApp {
             ListView_SetItemState(lv_runs, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
             show_run_logs(runs[task_runs_idx[0]]);
         } else {
-            SetWindowTextW(edit_run_logs, L"Esta tarea todavía no tiene ejecuciones registradas.\r\nPresioná \"▶ Respaldar\" para ejecutarla ahora.");
+            SetWindowTextW(edit_run_logs, L"Esta tarea todavía no tiene ejecuciones registradas.\r\nPresioná \"Respaldar\" para ejecutarla ahora.");
         }
     }
 
@@ -1031,7 +1033,7 @@ struct MainApp {
                     "------------------------------------------------------------\r\n";
                 std::string body;
                 if (has_nul) {
-                    body = "[Archivo binario — hacé doble clic o presioná 'Abrir archivo' para abrirlo con su aplicación asociada]";
+                    body = "[Archivo binario — hacé doble clic o presioná 'Abrir' para abrirlo con su aplicación asociada]";
                 } else {
                     std::string raw(bytes.begin(), bytes.end());
                     body.reserve(raw.size() + 256);
@@ -2228,12 +2230,13 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (hdr->idFrom == ID_LV_TASKS && hdr->code == NM_CUSTOMDRAW) {
                 auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lp);
                 if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
-                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW;
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT;
                 if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
                     size_t row = static_cast<size_t>(cd->nmcd.dwItemSpec);
                     bool selected = (cd->nmcd.uItemState & CDIS_SELECTED) != 0;
                     COLORREF row_bg = selected ? app->pal.surface_hover : app->pal.surface;
                     cd->clrTextBk = row_bg;
+                    SelectObject(cd->nmcd.hdc, app->font_ui);
                     if (row < app->visible_row_indices.size()) {
                         const auto& rv = app->all_row_views[app->visible_row_indices[row]];
                         if (cd->iSubItem == 0) {
@@ -2257,11 +2260,25 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         }
                         if (cd->iSubItem == 5 && rv.errors_count > 0) {
                             cd->clrText = app->pal.err_text;
+                            SelectObject(cd->nmcd.hdc, app->font_bold);
+                            return CDRF_NEWFONT;
+                        }
+                        if (cd->iSubItem == 1 || cd->iSubItem == 6) {
+                            cd->clrText = app->pal.muted;
                             return CDRF_NEWFONT;
                         }
                     }
                     cd->clrText = app->pal.ink;
                     return CDRF_NEWFONT;
+                }
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT) {
+                    RECT row_rc{};
+                    if (ListView_GetItemRect(hdr->hwndFrom, static_cast<int>(cd->nmcd.dwItemSpec), &row_rc, LVIR_BOUNDS)) {
+                        RECT sep{row_rc.left, row_rc.bottom - 1, row_rc.right, row_rc.bottom};
+                        SetDCBrushColor(cd->nmcd.hdc, aoni::gui::blend_color(app->pal.surface, app->pal.border, 0.65f));
+                        FillRect(cd->nmcd.hdc, &sep, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                    }
+                    return CDRF_DODEFAULT;
                 }
                 if (cd->nmcd.dwDrawStage == (CDDS_ITEMPOSTPAINT | CDDS_SUBITEM) && cd->iSubItem == 0) {
                     size_t row = static_cast<size_t>(cd->nmcd.dwItemSpec);
@@ -3105,6 +3122,14 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     ImageList_Destroy(app->exp_tree_icons);
                     app->exp_tree_icons = nullptr;
                 }
+                if (app->lv_row_28) {
+                    ImageList_Destroy(app->lv_row_28);
+                    app->lv_row_28 = nullptr;
+                }
+                if (app->lv_row_24) {
+                    ImageList_Destroy(app->lv_row_24);
+                    app->lv_row_24 = nullptr;
+                }
             }
             PostQuitMessage(0);
             return 0;
@@ -3181,12 +3206,16 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     MainApp app;
     app.icon_app = wc.hIcon;
     app.icon_small = wc.hIconSm ? wc.hIconSm : wc.hIcon;
-    app.font_ui = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    app.font_bold = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    app.font_brand = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    app.font_mono = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
-    app.font_tb = CreateFontW(-11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    app.font_tb_bold = CreateFontW(-11, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    const wchar_t* ui_face = aoni::gui::pick_font_face(L"Segoe UI Variable Text", L"Segoe UI");
+    const wchar_t* small_face = aoni::gui::pick_font_face(L"Segoe UI Variable Small", L"Segoe UI");
+    const wchar_t* disp_face = aoni::gui::pick_font_face(L"Segoe UI Variable Display", L"Segoe UI");
+    const wchar_t* mono_face = aoni::gui::pick_font_face(L"Cascadia Mono", L"Consolas");
+    app.font_ui = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, ui_face);
+    app.font_bold = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, ui_face);
+    app.font_brand = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, disp_face);
+    app.font_mono = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, mono_face);
+    app.font_tb = CreateFontW(-11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, small_face);
+    app.font_tb_bold = CreateFontW(-11, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, small_face);
 
     app.hwnd = CreateWindowExW(
         0, L"AoniBackupMainWin", L"AoniBackup",
@@ -3242,9 +3271,13 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     SendMessageW(app.edit_task_search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Buscar tarea u origen..."));
     app.btn_reset_filter = make_btn(L"Limpiar", ID_BTN_RESET_FILTER, WS_VISIBLE);
 
-    // 5. Task Table (status strip + 14-run sparkline)
-    app.lv_tasks = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_TASKS), hinst, nullptr);
-    ListView_SetExtendedListViewStyle(app.lv_tasks, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
+    app.lv_row_28 = ImageList_Create(1, 28, ILC_COLOR32, 1, 1);
+    app.lv_row_24 = ImageList_Create(1, 24, ILC_COLOR32, 1, 1);
+
+    // 5. Task Table (status strip + 14-run sparkline, flat modern rows)
+    app.lv_tasks = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_TASKS), hinst, nullptr);
+    ListView_SetExtendedListViewStyle(app.lv_tasks, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    if (app.lv_row_28) ListView_SetImageList(app.lv_tasks, app.lv_row_28, LVSIL_SMALL);
     lv_add_col(app.lv_tasks, 0, L"Tarea", 185);
     lv_add_col(app.lv_tasks, 1, L"Orígenes", 190);
     lv_add_col(app.lv_tasks, 2, L"Tamaño", 88);
@@ -3254,13 +3287,14 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     lv_add_col(app.lv_tasks, 6, L"Último exitoso", 150);
 
     // 6. Lower Detail / Runs / Logs Split Pane
-    app.edit_task_detail = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_TASK_DETAIL), hinst, nullptr);
-    app.lv_runs = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_RUNS), hinst, nullptr);
+    app.edit_task_detail = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_TASK_DETAIL), hinst, nullptr);
+    app.lv_runs = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_RUNS), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_runs, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    if (app.lv_row_24) ListView_SetImageList(app.lv_runs, app.lv_row_24, LVSIL_SMALL);
     lv_add_col(app.lv_runs, 0, L"Inicio", 140);
     lv_add_col(app.lv_runs, 1, L"Estado", 82);
     lv_add_col(app.lv_runs, 2, L"Resumen", 260);
-    app.edit_run_logs = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_RUN_LOGS), hinst, nullptr);
+    app.edit_run_logs = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_RUN_LOGS), hinst, nullptr);
     app.btn_save_log = make_btn(L"Guardar log", ID_BTN_SAVE_LOG, WS_VISIBLE);
 
     // 7. Explorer View
@@ -3273,8 +3307,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.btn_exp_restore_sel = make_btn(L"Restaurar", ID_BTN_EXP_RESTORE_SEL);
     app.btn_exp_restore_all = make_btn(L"Restaurar todo", ID_BTN_EXP_RESTORE_ALL);
 
-    app.lv_exp_snaps = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_EXP_SNAPS), hinst, nullptr);
+    app.lv_exp_snaps = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_EXP_SNAPS), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_exp_snaps, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    if (app.lv_row_24) ListView_SetImageList(app.lv_exp_snaps, app.lv_row_24, LVSIL_SMALL);
     lv_add_col(app.lv_exp_snaps, 0, L"Fecha", 125);
     lv_add_col(app.lv_exp_snaps, 1, L"Tarea", 70);
     lv_add_col(app.lv_exp_snaps, 2, L"Arch", 42);
@@ -3283,15 +3318,17 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.edit_exp_search = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_EXP_SEARCH), hinst, nullptr);
     SendMessageW(app.edit_exp_search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Buscar archivo o carpeta (Ctrl+F · doble clic para abrir)..."));
 
-    app.lv_exp_files = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_OWNERDATA, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_EXP_FILES), hinst, nullptr);
+    app.lv_exp_files = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_OWNERDATA, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_EXP_FILES), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_exp_files, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    if (app.lv_row_24) ListView_SetImageList(app.lv_exp_files, app.lv_row_24, LVSIL_SMALL);
     lv_add_col(app.lv_exp_files, 0, L"Ruta", 320);
     lv_add_col(app.lv_exp_files, 1, L"Tamaño", 85);
 
     app.tv_exp_tree = CreateWindowExW(
-        WS_EX_CLIENTEDGE, WC_TREEVIEWW, L"",
-        WS_CHILD | TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT,
+        0, WC_TREEVIEWW, L"",
+        WS_CHILD | WS_BORDER | TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT,
         0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_TV_EXP_TREE), hinst, nullptr);
+    TreeView_SetItemHeight(app.tv_exp_tree, 24);
     app.exp_tree_icons = ImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK, 4, 1);
     if (app.exp_tree_icons) {
         const SHSTOCKICONID stock_ids[4] = {
@@ -3309,7 +3346,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
         TreeView_SetImageList(app.tv_exp_tree, app.exp_tree_icons, TVSIL_NORMAL);
     }
 
-    app.edit_exp_preview = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_EXP_PREVIEW), hinst, nullptr);
+    app.edit_exp_preview = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_BORDER | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_EXP_PREVIEW), hinst, nullptr);
 
     // 8. Destinations View
     app.btn_dest_new = make_btn(L"Nuevo destino", ID_BTN_DEST_NEW);
@@ -3319,8 +3356,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.btn_dest_del = make_btn(L"Quitar", ID_BTN_DEST_DEL);
     app.btn_dest_key = make_btn(L"Recovery Key", ID_BTN_DEST_KEY);
     app.btn_dest_net = make_btn(L"Usuario red", ID_BTN_DEST_NET);
-    app.lv_dests = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_DESTS), hinst, nullptr);
+    app.lv_dests = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_DESTS), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_dests, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    if (app.lv_row_28) ListView_SetImageList(app.lv_dests, app.lv_row_28, LVSIL_SMALL);
     lv_add_col(app.lv_dests, 0, L"Nombre", 150);
     lv_add_col(app.lv_dests, 1, L"Ubicación", 320);
     lv_add_col(app.lv_dests, 2, L"Protección", 165);
@@ -3334,6 +3372,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     }, reinterpret_cast<LPARAM>(app.font_ui));
     SendMessageW(app.edit_exp_preview, WM_SETFONT, reinterpret_cast<WPARAM>(app.font_mono), TRUE);
     SendMessageW(app.edit_run_logs, WM_SETFONT, reinterpret_cast<WPARAM>(app.font_mono), TRUE);
+    for (HWND ed : {app.edit_task_detail, app.edit_run_logs, app.edit_exp_preview, app.edit_task_search, app.edit_exp_search}) {
+        if (ed) SendMessageW(ed, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
+    }
 
     // Native tooltips for icon toolbar buttons
     app.tooltip_hwnd = CreateWindowExW(
