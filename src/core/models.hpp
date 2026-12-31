@@ -170,6 +170,7 @@ struct BackupReport {
 
 struct CheckReport {
     bool ok = false;
+    bool locked = false; // not verified: another process or computer is using the repository
     uint64_t duration_ms = 0;
     bool read_data = false;
     size_t snapshots_checked = 0;

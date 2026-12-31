@@ -355,7 +355,8 @@ TaskRunRecord run_task(
                 if (!data.due && !pruning) continue;
                 const auto report = data.due ? rotations[i].repo->check_data_part(data.part, DATA_CHECK_PARTS)
                                              : rotations[i].repo->check(false);
-                if (!report.ok) throw std::runtime_error("Integridad del repositorio");
+                if (report.locked) throw std::runtime_error("el destino está en uso por otro proceso o equipo; se reintentará en la próxima corrida");
+                if (!report.ok) throw std::runtime_error("Integridad del repositorio. " + report.details);
                 if (data.due) store.set_setting(key, data.record);
             } catch (const std::exception& ex) {
                 auto& dest = run.destination_results[i];

@@ -1,4 +1,5 @@
 #include "core/destsync.hpp"
+#include "core/modeswitch.hpp"
 #include "core/netshare.hpp"
 #include "core/service.hpp"
 #include "core/models.hpp"
@@ -33,37 +34,20 @@ PSECURITY_DESCRIPTOR create_pipe_sd() {
     return psd;
 }
 
-void migrate_user_data_to_service_if_needed() {
-    fs::path svc_db = Store::service_db_path();
-    if (fs::exists(svc_db)) return;
+std::string describe_moved(const std::vector<fs::path>& moved) {
+    if (moved.empty()) return "";
+    std::string out = "Por seguridad se apartaron archivos que no había creado un administrador y que el servicio "
+                      "habría usado con permisos de sistema. No se borró nada:";
+    for (const auto& p : moved) out += "\n- " + wide_to_utf8(p.wstring());
+    return out;
+}
 
-    fs::path usr_db = Store::user_db_path();
-    if (!fs::exists(usr_db)) return;
-
-    try {
-        Store src(usr_db);
-        Store dst(svc_db);
-        WindowsCredentialStore usr_creds;
-        MachineDpapiCredentialStore svc_creds(MachineDpapiCredentialStore::default_vault_dir());
-
-        for (const auto& r : src.list_repositories()) {
-            dst.upsert_repository(r);
-            try {
-                std::string key = usr_creds.get_repo_key(r.id);
-                svc_creds.set_repo_key(r.id, key);
-                if (!r.net_user.empty()) {
-                    svc_creds.set_repo_key(net_password_id(r.id), usr_creds.get_repo_key(net_password_id(r.id)));
-                }
-            } catch (...) {
-                // Keep going if a legacy key is missing; user can re-enter recovery key later.
-            }
-        }
-        for (const auto& t : src.list_tasks()) {
-            dst.upsert_task(t);
-        }
-    } catch (...) {
-        // Non-fatal: service still starts with a clean DB in %ProgramData%.
-    }
+/// Locks down the data folder before the service trusts anything in it.
+void prepare_service_data() {
+    const auto moved = Store::ensure_service_data_dir_acls();
+    if (moved.empty()) return; // the usual case: do not open the database twice
+    Store store(Store::service_db_path());
+    add_mode_notice(store, describe_moved(moved));
 }
 
 void wait_for_service_state(SC_HANDLE svc, DWORD target_state, DWORD timeout_ms) {
@@ -145,14 +129,27 @@ bool is_service_running() {
     return query_service_state() == ServiceState::Running;
 }
 
-void install_service(const fs::path& aoni_exe_path, const std::string& account, const std::string& password) {
+std::string install_service(const fs::path& aoni_exe_path, const std::string& account, const std::string& password) {
     fs::path abs_exe = fs::absolute(aoni_exe_path);
     if (!fs::exists(abs_exe)) {
         throw std::runtime_error("No se encontró el ejecutable del servicio: " + wide_to_utf8(abs_exe.wstring()));
     }
 
-    Store::ensure_service_data_dir_acls();
-    migrate_user_data_to_service_if_needed();
+    // Reinstalling over an existing service (every upgrade does) must not bring back the old user copy.
+    const bool entering_service_mode = !is_service_installed() || !fs::exists(Store::service_db_path());
+    std::string notice = describe_moved(Store::ensure_service_data_dir_acls());
+    if (entering_service_mode) {
+        WindowsCredentialStore user_creds;
+        MachineDpapiCredentialStore machine_creds(MachineDpapiCredentialStore::default_vault_dir());
+        const auto carried = describe_carry_over(carry_over_config(
+            Store::user_db_path(), user_creds, Store::service_db_path(), machine_creds));
+        if (!notice.empty() && !carried.empty()) notice += "\n\n";
+        notice += carried;
+    }
+    if (!notice.empty()) {
+        Store store(Store::service_db_path());
+        add_mode_notice(store, notice);
+    }
 
     std::wstring cmdline = L"\"" + abs_exe.wstring() + L"\" --service";
     std::wstring acct_w = utf8_to_wide(account);
@@ -229,6 +226,7 @@ void install_service(const fs::path& aoni_exe_path, const std::string& account, 
 
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
+    return notice;
 }
 
 void start_service() {
@@ -282,7 +280,7 @@ void stop_service() {
     CloseServiceHandle(scm);
 }
 
-void uninstall_service() {
+std::string uninstall_service() {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) throw std::runtime_error(format_win_err("OpenSCManagerW falló", GetLastError()));
 
@@ -290,13 +288,33 @@ void uninstall_service() {
     if (!svc) {
         DWORD err = GetLastError();
         CloseServiceHandle(scm);
-        if (err == ERROR_SERVICE_DOES_NOT_EXIST) return;
+        if (err == ERROR_SERVICE_DOES_NOT_EXIST) return "";
         throw std::runtime_error(format_win_err("OpenServiceW falló", err));
     }
 
     SERVICE_STATUS ss{};
     if (ControlService(svc, SERVICE_CONTROL_STOP, &ss)) {
         wait_for_service_state(svc, SERVICE_STOPPED, 15000);
+    }
+
+    // The application mode goes on with what the service had. A failure here does not keep the
+    // service: nothing is lost, because its own copy stays in %ProgramData%.
+    std::string notice;
+    try {
+        HybridCredentialStore service_creds;
+        WindowsCredentialStore user_creds;
+        notice = describe_carry_over(carry_over_config(
+            Store::service_db_path(), service_creds, Store::user_db_path(), user_creds));
+    } catch (const std::exception& ex) {
+        notice = "No se pudo traer la configuración del servicio al modo aplicación: " + std::string(ex.what()) +
+                 "\nSigue guardada en " + wide_to_utf8(Store::service_db_path().parent_path().wstring()) +
+                 "; si reinstalás el servicio la vas a recuperar.";
+    }
+    try {
+        Store store(Store::user_db_path());
+        add_mode_notice(store, notice);
+    } catch (const std::exception&) {
+        // The caller still gets it.
     }
 
     if (!DeleteService(svc)) {
@@ -310,6 +328,7 @@ void uninstall_service() {
 
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
+    return notice;
 }
 
 // ---- ServiceEngine (Named Pipe IPC + Background Scheduler) ----
@@ -863,7 +882,7 @@ void WINAPI service_main(DWORD, LPWSTR*) {
     }
 
     try {
-        Store::ensure_service_data_dir_acls();
+        prepare_service_data();
         ServiceEngine engine(
             Store::service_db_path(),
             std::make_unique<HybridCredentialStore>(),
@@ -911,7 +930,7 @@ int run_service_console() {
     set_running_as_service(true);
     g_svc_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
-    Store::ensure_service_data_dir_acls();
+    prepare_service_data();
     ServiceEngine engine(
         Store::service_db_path(),
         std::make_unique<HybridCredentialStore>(),

@@ -5,6 +5,7 @@
 #include "core/dashboard.hpp"
 #include "core/importers.hpp"
 #include "core/models.hpp"
+#include "core/modeswitch.hpp"
 #include "core/notify.hpp"
 #include "core/repo.hpp"
 #include "core/runner.hpp"
@@ -769,6 +770,19 @@ struct MainApp {
         }
     }
 
+    // Shown once: what the user must know after switching between service and application mode.
+    void show_mode_notice() {
+        std::string text;
+        try {
+            aoni::Store store(aoni::Store::default_db_path());
+            text = store.get_setting(aoni::MODE_NOTICE_SETTING).value_or("");
+            if (!text.empty()) store.set_setting(aoni::MODE_NOTICE_SETTING, "");
+        } catch (const std::exception&) {
+            return;
+        }
+        if (!text.empty()) MessageBoxW(hwnd, aoni::utf8_to_wide(text).c_str(), L"Cambio de modo", MB_ICONWARNING);
+    }
+
     void run_service_admin_action(const wchar_t* verb_arg, const std::string& label) {
         wchar_t self_buf[MAX_PATH]{};
         DWORD len = GetModuleFileNameW(nullptr, self_buf, MAX_PATH);
@@ -816,6 +830,7 @@ struct MainApp {
                     reload_db();
                     if (exit_code == 0) set_status(label + " — OK.");
                     else set_status(label + " — error (código " + std::to_string(exit_code) + ").");
+                    if (installing || uninstalling) show_mode_notice();
                 });
             }
         }).detach();
@@ -1918,6 +1933,9 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                     if (sample_data) msg += ", " + std::to_string(rep.chunks_checked) + " bloques";
                                     msg += " en " + fmt_ms(static_cast<double>(rep.duration_ms)) + ")";
                                     app->set_status(msg);
+                                } else if (rep.locked) {
+                                    app->set_status("No se pudo verificar \"" + rname +
+                                        "\": está en uso por otro proceso o equipo. Probá de nuevo más tarde.");
                                 } else {
                                     app->set_status("Error de integridad en \"" + rname + "\"");
                                     MessageBoxW(app->hwnd, aoni::utf8_to_wide(rep.details).c_str(), L"Error de integridad", MB_ICONERROR);
@@ -2474,6 +2492,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     }
 
     app.start_scheduler_loop();
+    if (!minimized) app.show_mode_notice();
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

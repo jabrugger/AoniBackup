@@ -73,15 +73,17 @@ const wchar_t* service_pipe_sddl();
 uint32_t service_pipe_mode();
 
 /// Installs AoniBackupService pointing to `"<aoni_exe_path>" --service`, sets up
-/// `%ProgramData%\AoniBackup` ACLs, migrates existing user DB + Credential Manager keys
-/// (if `%ProgramData%\AoniBackup\aoni.db` does not exist yet), and starts the service.
+/// `%ProgramData%\AoniBackup` ACLs, brings the user's configuration and keys when it was not
+/// installed yet, and starts the service. Returns a notice for the user, empty if there is none.
 /// Optional `account` (e.g. `.\user` or `DOMAIN\user`) lets the service access mapped user shares.
-void install_service(
+std::string install_service(
     const std::filesystem::path& aoni_exe_path,
     const std::string& account = "",
     const std::string& password = "");
 
-void uninstall_service();
+/// Removes the service after handing its configuration and keys back to the application mode.
+/// Returns a notice for the user, empty if there is none.
+std::string uninstall_service();
 void start_service();
 void stop_service();
 

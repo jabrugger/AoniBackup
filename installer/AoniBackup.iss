@@ -209,6 +209,30 @@ begin
   Result := '';
 end;
 
+function HasServiceKeys(const ProgramDataDir: String): Boolean;
+var
+  FindRec: TFindRec;
+begin
+  Result := FindFirst(ProgramDataDir + '\keys\*.key', FindRec);
+  if Result then
+    FindClose(FindRec);
+end;
+
+{ The keys of service mode live only in this folder: without them and without the Recovery Key
+  the backups cannot be decrypted. Database and keys go together, one is useless without the other. }
+function ConfirmServiceDataRemoval(const ProgramDataDir: String): Boolean;
+begin
+  Result := (not HasServiceKeys(ProgramDataDir)) or (MsgBox(
+    'ATENCIÓN: esa configuración incluye las claves de cifrado de tus respaldos.' + #13#10#13#10 +
+    'Si las borrás y no tenés guardada la Recovery Key de cada destino, NADIE va a poder ' +
+    'restaurar esos respaldos, aunque los archivos sigan en el disco.' + #13#10#13#10 +
+    '¿Confirmás que guardaste todas las Recovery Keys y querés borrar también las claves?' + #13#10 +
+    '(Si elegís No, las claves y la configuración del servicio quedan en ' + ProgramDataDir + ')',
+    mbCriticalError,
+    MB_YESNO or MB_DEFBUTTON2
+  ) = IDYES);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   LocalDataDir: String;
@@ -233,7 +257,7 @@ begin
         ProgramDataDir := ExpandConstant('{commonappdata}\AoniBackup');
         if DirExists(LocalDataDir) then
           DelTree(LocalDataDir, True, True, True);
-        if DirExists(ProgramDataDir) then
+        if DirExists(ProgramDataDir) and ConfirmServiceDataRemoval(ProgramDataDir) then
           DelTree(ProgramDataDir, True, True, True);
         RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\AoniBackup');
       end;

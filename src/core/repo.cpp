@@ -159,7 +159,10 @@ struct EngineExecResult {
     bool aborted_by_callback = false;
 };
 
-EngineExecResult run_engine_raw(
+constexpr DWORD ENGINE_EXIT_LOCKED = 11;
+constexpr DWORD ENGINE_EXIT_WRONG_PASSWORD = 12;
+
+EngineExecResult run_engine_once(
     const std::string& repo_path,
     const std::string& password,
     const std::vector<std::string>& args,
@@ -357,6 +360,38 @@ EngineExecResult run_engine_raw(
     res.stderr_data = trim_ws(std::move(err_buf));
     res.aborted_by_callback = aborted;
     return res;
+}
+
+void release_stale_locks(const std::string& repo_path, const std::string& password);
+
+/// Runs the engine and recovers from the locks that a killed process leaves behind: when the
+/// repository is locked, stale locks are released and the command waits for the live ones.
+EngineExecResult run_engine_raw(
+    const std::string& repo_path,
+    const std::string& password,
+    const std::vector<std::string>& args,
+    const std::function<bool(const char*, size_t)>& on_stdout_chunk = nullptr,
+    std::atomic<bool>* cancel_flag = nullptr,
+    const std::string& from_password = "",
+    const std::function<void()>& release_other_locks = nullptr) {
+    auto res = run_engine_once(repo_path, password, args, on_stdout_chunk, cancel_flag, from_password);
+    if (res.exit_code != ENGINE_EXIT_LOCKED) return res;
+
+    try { release_stale_locks(repo_path, password); } catch (const std::exception&) {}
+    if (release_other_locks) release_other_locks();
+
+    // Only cancellable commands may wait long for another computer.
+    std::vector<std::string> retry = {"--retry-lock", cancel_flag ? "10m" : "1m"};
+    retry.insert(retry.end(), args.begin(), args.end());
+    return run_engine_once(repo_path, password, retry, on_stdout_chunk, cancel_flag, from_password);
+}
+
+std::string engine_error(const std::string& prefix, const EngineExecResult& res) {
+    const std::string detail = res.stderr_data.empty() ? "exit " + std::to_string(res.exit_code) : res.stderr_data;
+    if (res.exit_code == ENGINE_EXIT_LOCKED) {
+        return prefix + ": el destino está en uso por otro proceso o equipo. " + detail;
+    }
+    return prefix + ": " + detail;
 }
 
 EngineExecResult run_engine_lines(
@@ -784,11 +819,14 @@ std::unique_ptr<AoniRepo> AoniRepo::open(const std::string& repo_path, const std
         throw std::runtime_error("Repositorio no válido (falta archivo config): " + repo_path);
     }
 
-    auto res = run_engine_raw(repo_path, password, {"cat", "config"});
+    // The config never changes, so reading it needs no lock.
+    auto res = run_engine_once(repo_path, password, {"cat", "config", "--no-lock"});
     if (res.exit_code != 0) {
-        throw std::runtime_error(
-            "Clave de recuperación inválida o repositorio inaccesible: " +
-            (res.stderr_data.empty() ? ("exit " + std::to_string(res.exit_code)) : res.stderr_data));
+        throw std::runtime_error(engine_error(
+            res.exit_code == ENGINE_EXIT_WRONG_PASSWORD
+                ? "Clave de recuperación inválida"
+                : "No se pudo abrir el repositorio",
+            res));
     }
 
     auto cfg = nlohmann::json::parse(res.stdout_data, nullptr, false);
@@ -810,8 +848,10 @@ void AoniRepo::set_append_only(bool enabled) {
     append_only_ = enabled;
 }
 
-std::vector<RepoLockInfo> AoniRepo::list_active_locks() const {
-    auto res = run_engine_raw(repo_path_, password_, {"list", "locks"});
+namespace {
+
+std::vector<RepoLockInfo> read_locks(const std::string& repo_path, const std::string& password) {
+    auto res = run_engine_once(repo_path, password, {"list", "locks", "--no-lock"});
     if (res.exit_code != 0) {
         throw std::runtime_error("Error listando locks: " + res.stderr_data);
     }
@@ -823,7 +863,7 @@ std::vector<RepoLockInfo> AoniRepo::list_active_locks() const {
         if (lid.empty()) continue;
         RepoLockInfo li;
         li.id = lid;
-        auto cat = run_engine_raw(repo_path_, password_, {"cat", "lock", lid});
+        auto cat = run_engine_once(repo_path, password, {"cat", "lock", lid, "--no-lock"});
         if (cat.exit_code == 0) {
             auto j = nlohmann::json::parse(cat.stdout_data, nullptr, false);
             if (!j.is_discarded() && j.is_object()) {
@@ -838,11 +878,41 @@ std::vector<RepoLockInfo> AoniRepo::list_active_locks() const {
     return out;
 }
 
-void AoniRepo::unlock_stale_locks() const {
-    auto res = run_engine_raw(repo_path_, password_, {"unlock"});
+// The engine takes a process it may not open for a dead one, so an unprivileged `unlock` would
+// remove the lock of a backup that the service is running right now.
+bool held_by_inaccessible_process(const RepoLockInfo& lock) {
+    wchar_t host[256]{};
+    DWORD host_len = 256;
+    if (!GetComputerNameExW(ComputerNamePhysicalDnsHostname, host, &host_len) ||
+        to_lower_w(host) != to_lower_w(utf8_to_wide(lock.hostname))) {
+        return false;
+    }
+    if (now_unix_secs() - lock.created_unix > 30 * 60) return false; // stale by age for the engine
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, lock.pid);
+    if (process) {
+        CloseHandle(process);
+        return false;
+    }
+    return GetLastError() == ERROR_ACCESS_DENIED;
+}
+
+void release_stale_locks(const std::string& repo_path, const std::string& password) {
+    const auto locks = read_locks(repo_path, password);
+    if (locks.empty() || std::any_of(locks.begin(), locks.end(), held_by_inaccessible_process)) return;
+    auto res = run_engine_once(repo_path, password, {"unlock"});
     if (res.exit_code != 0) {
         throw std::runtime_error("Error liberando locks obsoletos: " + res.stderr_data);
     }
+}
+
+} // namespace
+
+std::vector<RepoLockInfo> AoniRepo::list_active_locks() const {
+    return read_locks(repo_path_, password_);
+}
+
+void AoniRepo::unlock_stale_locks() const {
+    release_stale_locks(repo_path_, password_);
 }
 
 BackupReport AoniRepo::backup(
@@ -973,9 +1043,7 @@ BackupReport AoniRepo::backup(
     // Exit code 3 = partial backup (some source files/folders could not be read).
     const bool is_partial_backup = (res.exit_code == 3) || (error_events > 0);
     if (res.exit_code != 0 && res.exit_code != 3) {
-        throw std::runtime_error(
-            "Error en backup: " +
-            (res.stderr_data.empty() ? ("exit " + std::to_string(res.exit_code)) : res.stderr_data));
+        throw std::runtime_error(engine_error("Error en backup", res));
     }
 
     if (report.snapshot_id.empty()) {
@@ -1010,7 +1078,7 @@ BackupReport AoniRepo::backup(
 
 std::string AoniRepo::change_snapshot_tag(const std::string& id, const std::string& tag, bool add) const {
     auto result = run_engine_raw(repo_path_, password_, {"tag", add ? "--add" : "--remove", tag, "--json", id});
-    if (result.exit_code != 0) throw std::runtime_error("Error al etiquetar snapshot: " + result.stderr_data);
+    if (result.exit_code != 0) throw std::runtime_error(engine_error("Error al etiquetar snapshot", result));
     std::istringstream lines(result.stdout_data);
     std::string line;
     while (std::getline(lines, line)) {
@@ -1031,7 +1099,7 @@ std::vector<SnapshotSummary> AoniRepo::list_snapshots(const std::string& filter_
     }
     auto res = run_engine_raw(repo_path_, password_, args);
     if (res.exit_code != 0) {
-        throw std::runtime_error("Error listando snapshots: " + res.stderr_data);
+        throw std::runtime_error(engine_error("Error listando snapshots", res));
     }
     std::string body = trim_ws(res.stdout_data);
     if (body.empty() || body == "null") return {};
@@ -1353,14 +1421,13 @@ size_t AoniRepo::delete_snapshots_and_prune(const std::vector<std::string>& snap
     if (append_only_) {
         throw std::runtime_error("Repository is in append-only mode: destructive operations are disabled.");
     }
-    try { unlock_stale_locks(); } catch (...) {}
 
     std::vector<std::string> args = {"forget", "--prune"};
     for (const auto& sid : snapshot_ids) args.push_back(sid);
 
     auto res = run_engine_raw(repo_path_, password_, args);
     if (res.exit_code != 0) {
-        throw std::runtime_error("Error eliminando/purgando snapshots: " + res.stderr_data);
+        throw std::runtime_error(engine_error("Error eliminando/purgando snapshots", res));
     }
     return snapshot_ids.size();
 }
@@ -1369,7 +1436,6 @@ CompactReport AoniRepo::compact(double min_dead_ratio) {
     if (append_only_) {
         throw std::runtime_error("Repository is in append-only mode: compaction is disabled.");
     }
-    try { unlock_stale_locks(); } catch (...) {}
     auto start_tp = std::chrono::steady_clock::now();
     fs::path data_dir = fs::path(utf8_to_wide(repo_path_)) / L"data";
 
@@ -1384,7 +1450,7 @@ CompactReport AoniRepo::compact(double min_dead_ratio) {
         repo_path_, password_,
         {"prune", "--max-unused", std::to_string(max_unused_pct) + "%"});
     if (res.exit_code != 0) {
-        throw std::runtime_error("Error compactando repositorio: " + res.stderr_data);
+        throw std::runtime_error(engine_error("Error compactando repositorio", res));
     }
 
     rep.bytes_after = dir_size_bytes(data_dir);
@@ -1411,6 +1477,7 @@ CheckReport AoniRepo::check(bool read_data, int sample_percent) const {
     CheckReport rep;
     rep.read_data = read_data;
     rep.ok = (res.exit_code == 0);
+    rep.locked = (res.exit_code == ENGINE_EXIT_LOCKED);
     rep.duration_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_tp).count());
 
@@ -1447,9 +1514,12 @@ void AoniRepo::copy_snapshot_from(
     const AoniRepo& source, const std::string& snapshot_id, std::atomic<bool>* cancel_flag) {
     auto res = run_engine_raw(
         repo_path_, password_, {"copy", "--from-repo", source.repo_path_, snapshot_id},
-        nullptr, cancel_flag, source.password_);
+        nullptr, cancel_flag, source.password_,
+        [&source]() {
+            try { source.unlock_stale_locks(); } catch (const std::exception&) {}
+        });
     if (res.exit_code != 0 || res.aborted_by_callback) {
-        throw std::runtime_error("No se pudo copiar el snapshot: " + res.stderr_data);
+        throw std::runtime_error(engine_error("No se pudo copiar el snapshot", res));
     }
 }
 
@@ -1462,6 +1532,8 @@ CheckReport AoniRepo::check_data_part(int part, int total) const {
     CheckReport rep;
     rep.read_data = true;
     rep.ok = (res.exit_code == 0);
+    rep.locked = (res.exit_code == ENGINE_EXIT_LOCKED);
+    if (!rep.ok) rep.details = res.stderr_data;
     rep.duration_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_tp).count());
     return rep;

@@ -3,6 +3,7 @@
 #include "core/models.hpp"
 
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -20,7 +21,10 @@ public:
     static std::filesystem::path service_db_path();
     static std::filesystem::path default_db_path();
     static const wchar_t* service_data_dir_sddl();
-    static void ensure_service_data_dir_acls();
+    /// Creates or locks down the service data folder. Whatever a standard user could have planted
+    /// there is moved aside, never used. Returns the new paths of what was moved. Requires admin.
+    static std::vector<std::filesystem::path> ensure_service_data_dir_acls();
+    static std::vector<std::filesystem::path> secure_data_dir(const std::filesystem::path& root);
 
     ~Store();
     Store(Store&& other) noexcept;
@@ -49,6 +53,13 @@ public:
     void set_setting(const std::string& key, const std::string& value);
 
     ConfigExportBundle export_config() const;
+
+    /// Makes this database an exact copy of `other`.
+    void replace_with(const Store& other);
+    /// Adds the runs, logs and settings of another database that this one lacks.
+    void import_history(const std::filesystem::path& other_db, bool overwrite_settings);
+    /// Runs `body` atomically: everything is undone if it throws.
+    void transaction(const std::function<void()>& body);
 
 private:
     sqlite3* db_ = nullptr;

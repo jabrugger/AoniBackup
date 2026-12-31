@@ -56,8 +56,12 @@ int main(int argc, char** argv) {
             int zstd_level = argc >= 5 ? std::stoi(argv[4]) : 3;
             std::string pass = "phase0-cpp-bench-key";
 
-            std::error_code ec;
-            fs::remove_all(fs::path(aoni::utf8_to_wide(repo_dir)), ec);
+            // The benchmark creates its own repository: never touch a folder that already has something.
+            const fs::path repo_path(aoni::utf8_to_wide(repo_dir));
+            if (fs::exists(repo_path) && !(fs::is_directory(repo_path) && fs::is_empty(repo_path))) {
+                throw std::runtime_error(
+                    "bench necesita una carpeta nueva o vacía para el repositorio de prueba, y ya hay contenido en: " + repo_dir);
+            }
 
             std::cout << "=== AoniBackup C++20 x64 Benchmark ===\n";
             std::cout << "Source: " << source_dir << " (read-only)\n";
@@ -259,7 +263,7 @@ int main(int argc, char** argv) {
             const int n = tray_monitor ? argc - 1 : argc;
             std::string acct = n >= 3 ? argv[2] : "";
             std::string pass = n >= 4 ? argv[3] : "";
-            aoni::install_service(fs::path(self_buf), acct, pass);
+            const std::string notice = aoni::install_service(fs::path(self_buf), acct, pass);
             if (tray_monitor) {
                 const fs::path gui = fs::path(self_buf).parent_path() / L"AoniBackup.exe";
                 if (!aoni::set_autostart_entry(true, true, gui.wstring())) {
@@ -267,14 +271,16 @@ int main(int argc, char** argv) {
                 }
             }
             std::cout << "Servicio AoniBackupService instalado e iniciado.\n";
+            if (!notice.empty()) std::cout << "\nAviso: " << notice << "\n";
             return 0;
         }
         if (cmd == "service-uninstall") {
-            aoni::uninstall_service();
+            const std::string notice = aoni::uninstall_service();
             if (argc >= 3 && std::string(argv[2]) == "--tray-monitor") {
                 aoni::set_autostart_entry(true, false, L"");
             }
             std::cout << "Servicio AoniBackupService desinstalado.\n";
+            if (!notice.empty()) std::cout << "\nAviso: " << notice << "\n";
             return 0;
         }
         if (cmd == "service-start") {
