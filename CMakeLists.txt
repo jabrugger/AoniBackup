@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.25)
-project(AoniBackup VERSION 0.1.10 LANGUAGES C CXX)
+project(AoniBackup VERSION 0.2.0 LANGUAGES C CXX)
+# Maturity label shown after the version ("-beta", "-rc", empty for a final release).
+# installer/AoniBackup.iss repeats the full version.
+set(AONI_VERSION_LABEL "-beta")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -105,7 +108,7 @@ add_executable(AoniBackup WIN32
 set_source_files_properties(src/gui/aoni.rc PROPERTIES
     OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/LICENSE;${CMAKE_SOURCE_DIR}/THIRD_PARTY_LICENSES.txt")
 # The version shown in the About dialog comes from project(), never typed by hand
-target_compile_definitions(AoniBackup PRIVATE AONI_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(AoniBackup PRIVATE AONI_VERSION="${PROJECT_VERSION}${AONI_VERSION_LABEL}")
 target_link_libraries(AoniBackup PRIVATE
     aoni_core
     comctl32

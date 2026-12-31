@@ -1,18 +1,16 @@
 # AoniBackup — Especificación Técnica y Arquitectura (C++20 x64 + Win32)
 
-> **Objetivo:** Aplicación de backup nativa para Windows x64: **ultraliviana (~2,6 MB)**, **muy rápida**, **simple de usar**, **confiable**, **segura** y con licencia **MIT**. Sin runtimes externos, sin drivers de kernel y sin dependencias propietarias.
+> **Objetivo:** aplicación de respaldo para Windows x64, simple de usar y confiable, con licencia **MIT**. Interfaz y orquestación nativas en C++20; el almacenamiento lo resuelve **restic**, que se distribuye junto a la aplicación. Sin drivers de kernel.
 
 ---
 
-## 1. Métricas y Objetivos de Rendimiento
+## 1. Tamaños (Release x64, 0.2.0-beta)
 
-| Métrica | Valor actual |
+| Archivo | Tamaño aproximado |
 |---|---|
-| **`AoniBackup.exe` (GUI nativa)** | **~2,63 MB** (Release x64) |
-| **`aoni.exe` (CLI / benchmark / check)** | **~0,99 MB** (Release x64) |
-| **Arranque en frío** | < 20 ms |
-| **Consumo base de RAM** | ~5–10 MB |
-| **Drivers / runtimes externos** | Ninguno (0 KB de WebView, .NET, Java o Electron) |
+| `AoniBackup.exe` (interfaz) | 2,5 MiB |
+| `aoni.exe` (CLI y servicio) | 2,1 MiB |
+| `restic.exe` (motor) | 38 MiB |
 
 ---
 
@@ -68,7 +66,7 @@
 | `src/gui/theme.hpp` | Paletas Claro/Oscuro (`UiPalette`), integración DWM para barra de título Windows 11 y botones planos `BS_OWNERDRAW` (`Primary`, `Secondary`, `Danger`, `NavTab`, `Ghost`, `SidebarItem`, `SidebarSub`, `TopBarGhost`, `TopBarPrimary`). |
 | `src/gui/aoni.rc`, `resource.h`, `AoniBackup.manifest` | Icono multiresolución (`16/32/48/64` DIB + `256` PNG) y manifiesto Common Controls v6 / DPI. |
 | `src/cli/main.cpp` | Subcomandos: `bench`, `check [--read-data] [--sample <1..100>]`, `compact [min_dead_pct]`, `append-only <on|off>`, `diff <base> <target>`, `import-preview <archivo>`, `service-install`, `service-uninstall`, `service-start`, `service-stop`, `service-status`, `--service` y `--service-console`. |
-| `tests/main.cpp` | Suite de 14 pruebas unitarias y de integración (`aoni_tests.exe`). |
+| `tests/` | Pruebas unitarias y de integración con doctest (`aoni_tests.exe`). |
 | `installer/AoniBackup.iss` | Script de instalador Windows x64 que genera `dist/AoniBackup-<ver>-Setup.exe` con elección de modo Servicio/Aplicación, motor integrado, `THIRD_PARTY_LICENSES.txt`, accesos directos y desinstalación limpia. |
 
 ---
@@ -92,9 +90,9 @@ Formato abierto, auditado, atómico y recuperable incluso fuera de AoniBackup:
 1. **Un repositorio unificado por destino** (deduplica incluso entre tareas distintas).
 2. **Cifrado siempre activo y transparente:** clave maestra guardada en Windows Credential Manager + **Recovery Key** exportable (`AONI-XXXXX-...`).
 3. **Configuración en contexto y nombres genéricos:** cualquier destino (*Disco local / USB*, *Red local SMB / UNC*, *Unidad o carpeta en la nube*) puede crearse inline desde el flujo donde se necesita.
-4. **Pipeline multihilo con progreso y cancelación:** lectura, FastCDC, BLAKE3, compresión Zstd y cifrado AES-256-GCM en paralelo; omisión incremental por metadatos; reporte en vivo (`%`, archivos, bytes, MiB/s y archivo actual) vía `ProgressCallback` y cancelación segura con `cancel_flag`.
+4. **Progreso y cancelación:** el motor informa avance en JSON (`%`, archivos, bytes y archivo actual); cancelar termina el proceso del motor y libera sus bloqueos.
 5. **Tolerancia a archivos en uso (VSS + Partial):**
-   * Con elevación y checkbox **VSS** activo, `VssSnapshotSet` crea copias de sombra consistentes para los volúmenes locales fijos involucrados y traduce las rutas de forma transparente; al finalizar o fallar, elimina el snapshot set por RAII.
+   * Con elevación y **VSS** activado, el motor crea la instantánea (`--use-fs-snapshot`) para los volúmenes locales.
    * Si se ejecuta sin privilegios de Administrador, cae limpiamente a lectura normal registrando un aviso claro (sin abortar).
    * Los archivos inaccesibles se contabilizan en `files_failed` y marcan la ejecución como **`partial`**.
 6. **Multidestino independiente:** verificación previa (preflight) y aislamiento de fallos por destino (un destino offline no impide completar los demás ni crea carpetas fantasma).
@@ -185,19 +183,6 @@ aoni service-start | service-stop | service-status
 aoni --service | --service-console
 ```
 
-### Tests automatizados (14/14)
+### Tests automatizados
 
-1. `crypto_and_recovery_key` — AES-256-GCM, PBKDF2 y formato/validación de Recovery Key.
-2. `service_security_acls_and_integrity` — ACLs estrictas `SY/BA` (sin `AU`/`WD`/`BU`/`IU`), regresión de archivo bloqueado exclusivo + rango bloqueado (`LockFileEx`) verificando estado `Partial` y etiqueta `partial` en el snapshot, y restauración verificando preservación exacta de fechas (`mtime`).
-3. `store_crud_and_export` — SQLite WAL, CRUD, migraciones y exportación sin secretos.
-4. `preflight_and_hooks` — validaciones previas y ejecución de hooks (`0` / `2` / error).
-5. `retention_policy` — retención diaria mínima + mensuales distintas por `tree_id`.
-6. `scheduler` — cálculo de tareas vencidas (diaria, semanal, intervalo).
-7. `multi_destination_e2e` — backup multidestino, aislamiento ante destino offline, lectura en memoria, apertura efímera, restore y `check`.
-8. `vss_mapping_and_fallback` — extracción de volumen, traducción ida/vuelta de rutas shadow, pass-through UNC y fallback sin elevación.
-9. `webdav_readonly_mount` — `OPTIONS`, `PROPFIND`, `GET`, `Range` (`206`), `PUT` (`403`) y `404` sobre un repositorio cifrado real.
-10. `importers` — Cobian Reflector XML, Cobian Gravity 11 UTF-16 LE BOM en disco, KLS Backup XML y round-trip de AoniBackup JSON.
-11. `service_vault_and_ipc` — `MachineDpapiCredentialStore` (sin texto plano en disco) y ejecución end-to-end de `ServiceEngine` + `ServiceIpcClient` sobre Named Pipe real.
-12. `notifications_and_webhook` — matriz de niveles de alerta, persistencia en `app_settings` (excluida del export) y envío POST JSON real vía WinHTTP contra servidor loopback local.
-13. `repo_locks_compact_and_sample_check` — consulta de locks y desbloqueo de obsoletos, purga y compactación real de packs, verificación por muestreo (`25%`) y total (`100%`), detección de corrupción de 1 byte en `data/`, y guarda `append_only` persistida.
-14. `diff_aoniignore_and_catchup` — exclusiones locales `.aoniignore` anidadas, presets de exclusión, `diff_snapshots` exacto (`+`/`~`/`-`) y regla `run_if_missed` (*catch-up*).
+Las pruebas están en `tests/`, separadas por área, y usan repositorios reales creados en carpetas temporales. Se corren con `./build.ps1 -RunTests` y en GitHub Actions.
