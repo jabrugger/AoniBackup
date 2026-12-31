@@ -293,8 +293,9 @@ TaskRunRecord run_task(
             if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
                 throw BackupCancelledError();
             }
-            check_destination(rcfg.path, rcfg.min_free_bytes, true);
+            // Opening the repository establishes the SMB session for the service account.
             auto repo = open_repo_for_config(rcfg, creds);
+            check_destination(rcfg.path, rcfg.min_free_bytes, true);
             auto brep = repo->backup(
                 existing_sources, task.excludes, tags, task.id, task.name,
                 on_progress, cancel_flag, rcfg.name, use_vss_flag);

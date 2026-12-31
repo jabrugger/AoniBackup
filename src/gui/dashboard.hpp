@@ -81,7 +81,7 @@ inline void draw_kpi_card(
     g.FillPath(&bg_br, &card_path);
     g.DrawPath(&border_pen, &card_path);
 
-    Gdiplus::FontFamily ff(L"Segoe UI");
+    Gdiplus::FontFamily ff(pick_font_face(L"Segoe UI Variable Text", L"Segoe UI"));
     Gdiplus::Font f_big(&ff, 11.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
     Gdiplus::Font f_title(&ff, 9.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
     Gdiplus::Font f_leg(&ff, 8.2f, Gdiplus::FontStyleRegular, Gdiplus::UnitPoint);
@@ -252,7 +252,7 @@ inline void paint_dashboard_cards(
 }
 
 inline void paint_status_strip_cell(HDC dc, const RECT& rc, COLORREF strip_col) {
-    RECT bar{rc.left, rc.top + 1, rc.left + 4, rc.bottom - 1};
+    RECT bar{rc.left + 1, rc.top + 3, rc.left + 4, rc.bottom - 4};
     SetDCBrushColor(dc, strip_col);
     FillRect(dc, &bar, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 }

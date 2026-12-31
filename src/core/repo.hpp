@@ -150,6 +150,12 @@ public:
     std::vector<SnapshotSummary> list_snapshots(const std::string& filter_task_id = "") const;
     SnapshotFull load_snapshot(const std::string& snapshot_id) const;
 
+    /// List only the direct children of `dir_path` (empty = snapshot root `/`) in a single
+    /// non-recursive, lock-free engine call, sorted directories-first.
+    std::vector<FileEntry> list_directory(
+        const std::string& snapshot_id,
+        const std::string& dir_path = "") const;
+
     /// Read a slice of a file inside a snapshot directly into memory (0 disk writes).
     /// Returns (bytes, total_file_size, duration_ms).
     std::tuple<std::vector<uint8_t>, uint64_t, double> read_file_bytes(

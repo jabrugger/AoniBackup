@@ -6,6 +6,7 @@
 #include <uxtheme.h>
 
 #include <algorithm>
+#include <cwchar>
 #include <string>
 
 namespace aoni::gui {
@@ -52,6 +53,25 @@ struct UiPalette {
     COLORREF chart_red;
     COLORREF chart_gray;
 };
+
+inline const wchar_t* pick_font_face(const wchar_t* preferred, const wchar_t* fallback) {
+    if (!preferred || !*preferred) return fallback;
+    HDC dc = GetDC(nullptr);
+    if (!dc) return fallback;
+    LOGFONTW lf{};
+    lf.lfCharSet = DEFAULT_CHARSET;
+    wcsncpy_s(lf.lfFaceName, preferred, _TRUNCATE);
+    bool found = false;
+    EnumFontFamiliesExW(
+        dc, &lf,
+        [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM lp) -> int {
+            *reinterpret_cast<bool*>(lp) = true;
+            return 0;
+        },
+        reinterpret_cast<LPARAM>(&found), 0);
+    ReleaseDC(nullptr, dc);
+    return found ? preferred : fallback;
+}
 
 inline UiPalette make_palette(bool dark) {
     if (dark) {

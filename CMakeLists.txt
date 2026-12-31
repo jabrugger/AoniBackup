@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(AoniBackup VERSION 0.1.3 LANGUAGES C CXX)
+project(AoniBackup VERSION 0.1.10 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -66,6 +66,7 @@ add_library(aoni_core STATIC
     src/core/service.cpp
     src/core/notify.cpp
     src/core/dashboard.cpp
+    src/core/explorer_tree.cpp
     src/core/monitor.cpp
     src/core/autostart.cpp
     src/core/netshare.cpp
@@ -123,6 +124,7 @@ add_executable(aoni_tests
     tests/test_importers_notify.cpp
     tests/test_webdav_vss.cpp
     tests/test_dashboard.cpp
+    tests/test_explorer_tree.cpp
     tests/test_monitor.cpp
     tests/test_autostart.cpp
     tests/test_modeswitch.cpp

@@ -11,6 +11,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace aoni::gui {
@@ -30,6 +31,8 @@ bool get_autostart();
 bool set_autostart(bool enabled);
 bool get_dark_mode();
 void set_dark_mode(bool dark);
+std::pair<int, int> get_explorer_pane_widths();
+void set_explorer_pane_widths(int snap_w, int prev_w);
 
 struct NewRepoFormResult {
     std::string name;
@@ -111,5 +114,19 @@ std::optional<NotificationConfig> show_notifications_dialog(
     HWND owner,
     HFONT font,
     const NotificationConfig& current);
+
+struct OptionsDialogResult {
+    bool dark_mode = false;
+    bool autostart = false;
+    bool reset_explorer_panes = false;
+};
+
+/// Modal options dialog (appearance theme, Windows autostart, and Explorer layout reset).
+std::optional<OptionsDialogResult> show_options_dialog(
+    HWND owner,
+    HFONT font,
+    bool current_dark_mode,
+    bool current_autostart,
+    bool service_mode);
 
 } // namespace aoni::gui

@@ -3,6 +3,7 @@
 #include "core/autostart.hpp"
 #include "core/crypto.hpp"
 #include "core/dashboard.hpp"
+#include "core/explorer_tree.hpp"
 #include "core/importers.hpp"
 #include "core/models.hpp"
 #include "core/modeswitch.hpp"
@@ -17,6 +18,7 @@
 #include "gui/monitor.hpp"
 #include "gui/dashboard.hpp"
 #include "gui/dialogs.hpp"
+#include "gui/icons.hpp"
 #include "gui/resource.h"
 #include "gui/theme.hpp"
 
@@ -25,6 +27,7 @@
 #include <objbase.h>
 #include <shellapi.h>
 #include <uxtheme.h>
+#include <windowsx.h>
 
 #include <algorithm>
 #include <atomic>
@@ -63,6 +66,7 @@ enum ControlIds : int {
     ID_BTN_SERVICE = 1012,
     ID_BTN_AUTOSTART = 1009,
     ID_BTN_THEME = 1010,
+    ID_BTN_OPTIONS = 1014,
 
     // Left dark sidebar navigation
     ID_BTN_NAV_DASH = 1020,
@@ -105,6 +109,7 @@ enum ControlIds : int {
     ID_LV_EXP_SNAPS = 1307,
     ID_EDIT_EXP_SEARCH = 1308,
     ID_LV_EXP_FILES = 1309,
+    ID_TV_EXP_TREE = 1313,
     ID_EDIT_EXP_PREVIEW = 1310,
 
     // Destinations view
@@ -221,6 +226,9 @@ struct MainApp {
     HFONT font_bold = nullptr;
     HFONT font_brand = nullptr;
     HFONT font_mono = nullptr;
+    HFONT font_tb = nullptr;
+    HFONT font_tb_bold = nullptr;
+    HWND tooltip_hwnd = nullptr;
     HICON icon_app = nullptr;
     HICON icon_small = nullptr;
 
@@ -243,11 +251,21 @@ struct MainApp {
     static constexpr int SIDEBAR_W = 204;
     static constexpr int STATUS_H = 30;
     static constexpr int KPI_H = 158;
+    static constexpr int TOOLBAR_H = 54;
+
+    RECT dash_tb_rc{};
+    RECT exp_tb_rc{};
+    RECT dest_tb_rc{};
+    int dash_tb_div_x = 0;
+    int exp_tb_div_x = 0;
+    int dest_tb_divs[3]{};
+    int dash_lower_y = 0;
+    int dash_left_col_w = 0;
+    int dash_right_col_x = 0;
 
     // Top dark header controls
     HWND btn_service = nullptr;
-    HWND btn_autostart = nullptr;
-    HWND btn_theme = nullptr;
+    HWND btn_options = nullptr;
     bool autostart_enabled = false;
     bool service_running_cached = false;
     uint64_t last_svc_seq = 0;
@@ -284,7 +302,10 @@ struct MainApp {
     // Explorer view
     HWND cb_exp_repo = nullptr, btn_exp_refresh = nullptr, btn_exp_newrepo = nullptr;
     HWND btn_exp_diff = nullptr, btn_exp_mount = nullptr, btn_exp_open = nullptr, btn_exp_restore_sel = nullptr, btn_exp_restore_all = nullptr;
-    HWND lv_exp_snaps = nullptr, edit_exp_search = nullptr, lv_exp_files = nullptr, edit_exp_preview = nullptr;
+    HWND lv_exp_snaps = nullptr, edit_exp_search = nullptr, lv_exp_files = nullptr, tv_exp_tree = nullptr, edit_exp_preview = nullptr;
+    HIMAGELIST exp_tree_icons = nullptr;
+    HIMAGELIST lv_row_28 = nullptr;
+    HIMAGELIST lv_row_24 = nullptr;
     std::unique_ptr<aoni::WebDavMount> webdav_mount;
 
     // Destinations view
@@ -321,10 +342,37 @@ struct MainApp {
     // Explorer view state
     std::string exp_repo_id;
     std::vector<aoni::SnapshotSummary> exp_snaps;
+    struct ExpTreeNode {
+        aoni::FileEntry entry;
+        bool loaded = false;
+        bool loading = false;
+        bool is_root = false;
+        HTREEITEM hitem = nullptr;
+    };
+
     std::string exp_snap_id;
     std::vector<aoni::FileEntry> exp_files;
     std::vector<size_t> exp_filtered;
+    std::vector<std::unique_ptr<ExpTreeNode>> exp_tree_nodes;
+    std::unordered_map<std::string, std::vector<aoni::FileEntry>> exp_dir_cache;
+    bool exp_search_mode = false;
+    bool exp_full_loaded = false;
+    bool exp_full_loading = false;
+    uint64_t exp_repo_gen = 0;
+    uint64_t exp_snap_gen = 0;
+    bool suppress_exp_snap_sel = false;
     std::wstring exp_cache_text;
+    int exp_snap_w_pref = 0;
+    int exp_prev_w_pref = 0;
+    int exp_cur_snap_w = 0;
+    int exp_cur_prev_w = 0;
+    int exp_area_x = 0, exp_area_y = 0, exp_area_w = 0, exp_area_h = 0;
+    RECT exp_split1_rc{};
+    RECT exp_split2_rc{};
+    int exp_drag_split = 0;   // 0 = none, 1 = snaps|tree, 2 = tree|preview
+    int exp_hover_split = 0;
+    int exp_drag_start_x = 0;
+    int exp_drag_orig_w = 0;
 
     void set_status(const std::string& msg) {
         std::wstring w = L"  " + aoni::utf8_to_wide(msg);
@@ -574,7 +622,7 @@ struct MainApp {
             ListView_SetItemState(lv_runs, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
             show_run_logs(runs[task_runs_idx[0]]);
         } else {
-            SetWindowTextW(edit_run_logs, L"Esta tarea todavía no tiene ejecuciones registradas.\r\nPresioná \"▶ Respaldar\" para ejecutarla ahora.");
+            SetWindowTextW(edit_run_logs, L"Esta tarea todavía no tiene ejecuciones registradas.\r\nPresioná \"Respaldar\" para ejecutarla ahora.");
         }
     }
 
@@ -609,23 +657,254 @@ struct MainApp {
         }
     }
 
-    void rebuild_exp_filter() {
-        int len = GetWindowTextLengthW(edit_exp_search);
-        std::wstring wq(static_cast<size_t>(std::max(0, len)), L'\0');
-        if (len > 0) GetWindowTextW(edit_exp_search, wq.data(), len + 1);
-        std::string q = to_lower_str(aoni::wide_to_utf8(wq));
+    void update_explorer_list_visibility() {
+        bool m_exp = (view_mode == ViewMode::Explorer);
+        if (tv_exp_tree) ShowWindow(tv_exp_tree, (m_exp && !exp_search_mode) ? SW_SHOW : SW_HIDE);
+        if (lv_exp_files) ShowWindow(lv_exp_files, (m_exp && exp_search_mode) ? SW_SHOW : SW_HIDE);
+    }
 
-        exp_filtered.clear();
-        exp_filtered.reserve(exp_files.size());
-        for (size_t i = 0; i < exp_files.size(); ++i) {
-            if (q.empty()) {
-                exp_filtered.push_back(i);
-            } else {
-                if (to_lower_str(exp_files[i].path).find(q) != std::string::npos) {
-                    exp_filtered.push_back(i);
-                }
+    std::string dir_cache_key(const std::string& repo_id, const std::string& snap_id, const std::string& dir_path) const {
+        return repo_id + "\n" + snap_id + "\n" + dir_path;
+    }
+
+    void clear_explorer_tree() {
+        if (tv_exp_tree) TreeView_DeleteAllItems(tv_exp_tree);
+        exp_tree_nodes.clear();
+    }
+
+    bool tree_node_alive(const ExpTreeNode* raw) const {
+        if (!raw) return false;
+        for (const auto& up : exp_tree_nodes) {
+            if (up.get() == raw) return true;
+        }
+        return false;
+    }
+
+    void insert_tree_children(HTREEITEM parent, const std::vector<aoni::FileEntry>& entries, bool is_root_level) {
+        if (!tv_exp_tree) return;
+        for (const auto& entry : entries) {
+            auto node = std::make_unique<ExpTreeNode>();
+            node->entry = entry;
+            node->is_root = is_root_level;
+            std::string base = aoni::explorer_entry_basename(entry.path);
+            std::string disp = aoni::explorer_entry_display_name(entry, is_root_level);
+            if (!entry.is_dir) {
+                disp += "   (" + fmt_bytes(entry.size) + ")";
+            }
+            std::wstring wdisp = aoni::utf8_to_wide(disp);
+
+            int img = 3;
+            int sel_img = 3;
+            if (is_root_level && entry.is_dir && base.size() == 1 &&
+                std::isalpha(static_cast<unsigned char>(base[0]))) {
+                img = 0;
+                sel_img = 0;
+            } else if (entry.is_dir) {
+                img = 1;
+                sel_img = 2;
+            }
+
+            TVINSERTSTRUCTW tvis{};
+            tvis.hParent = parent;
+            tvis.hInsertAfter = TVI_LAST;
+            tvis.item.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_CHILDREN | TVIF_PARAM;
+            tvis.item.pszText = wdisp.data();
+            tvis.item.iImage = img;
+            tvis.item.iSelectedImage = sel_img;
+            tvis.item.cChildren = entry.is_dir ? 1 : 0;
+            tvis.item.lParam = reinterpret_cast<LPARAM>(node.get());
+
+            HTREEITEM hitem = TreeView_InsertItem(tv_exp_tree, &tvis);
+            if (hitem) {
+                node->hitem = hitem;
+                exp_tree_nodes.push_back(std::move(node));
             }
         }
+    }
+
+    void set_tree_node_children_count(HTREEITEM hitem, int count) {
+        if (!tv_exp_tree || !hitem) return;
+        TVITEMW tvi{};
+        tvi.mask = TVIF_HANDLE | TVIF_CHILDREN;
+        tvi.hItem = hitem;
+        tvi.cChildren = count;
+        TreeView_SetItem(tv_exp_tree, &tvi);
+    }
+
+    void remove_loading_placeholder(HTREEITEM parent) {
+        if (!tv_exp_tree || !parent) return;
+        HTREEITEM ch = TreeView_GetChild(tv_exp_tree, parent);
+        while (ch) {
+            HTREEITEM next = TreeView_GetNextSibling(tv_exp_tree, ch);
+            TVITEMW tvi{};
+            tvi.mask = TVIF_HANDLE | TVIF_PARAM;
+            tvi.hItem = ch;
+            if (TreeView_GetItem(tv_exp_tree, &tvi) && tvi.lParam == 0) {
+                TreeView_DeleteItem(tv_exp_tree, ch);
+            }
+            ch = next;
+        }
+    }
+
+    std::optional<aoni::FileEntry> selected_explorer_entry() const {
+        if (exp_search_mode) {
+            int sel = ListView_GetNextItem(lv_exp_files, -1, LVNI_SELECTED);
+            if (sel >= 0 && static_cast<size_t>(sel) < exp_filtered.size()) {
+                return exp_files[exp_filtered[static_cast<size_t>(sel)]];
+            }
+            return std::nullopt;
+        }
+        if (!tv_exp_tree) return std::nullopt;
+        HTREEITEM hitem = TreeView_GetSelection(tv_exp_tree);
+        if (!hitem) return std::nullopt;
+        TVITEMW tvi{};
+        tvi.mask = TVIF_HANDLE | TVIF_PARAM;
+        tvi.hItem = hitem;
+        if (!TreeView_GetItem(tv_exp_tree, &tvi) || tvi.lParam == 0) return std::nullopt;
+        auto* node = reinterpret_cast<const ExpTreeNode*>(tvi.lParam);
+        if (!tree_node_alive(node)) return std::nullopt;
+        return node->entry;
+    }
+
+    void expand_tree_node_async(ExpTreeNode* node, int auto_expand_depth = 0) {
+        if (!node || !node->entry.is_dir || node->loaded || node->loading) return;
+        if (exp_repo_id.empty() || exp_snap_id.empty()) return;
+
+        const std::string rid = exp_repo_id;
+        const std::string sid = exp_snap_id;
+        const uint64_t sgen = exp_snap_gen;
+        const std::string dpath = node->entry.path;
+        const std::string key = dir_cache_key(rid, sid, dpath);
+
+        auto cit = exp_dir_cache.find(key);
+        if (cit != exp_dir_cache.end()) {
+            const auto& cached = cit->second;
+            insert_tree_children(node->hitem, cached, false);
+            node->loaded = true;
+            if (cached.empty()) {
+                set_tree_node_children_count(node->hitem, 0);
+            } else if (auto_expand_depth > 0 && cached.size() == 1 && cached[0].is_dir) {
+                HTREEITEM first_ch = TreeView_GetChild(tv_exp_tree, node->hitem);
+                if (first_ch) {
+                    TVITEMW tvi{};
+                    tvi.mask = TVIF_HANDLE | TVIF_PARAM;
+                    tvi.hItem = first_ch;
+                    if (TreeView_GetItem(tv_exp_tree, &tvi) && tvi.lParam != 0) {
+                        auto* cn = reinterpret_cast<ExpTreeNode*>(tvi.lParam);
+                        if (tree_node_alive(cn)) {
+                            expand_tree_node_async(cn, auto_expand_depth - 1);
+                            TreeView_Expand(tv_exp_tree, first_ch, TVE_EXPAND);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        node->loading = true;
+        TVINSERTSTRUCTW ph{};
+        ph.hParent = node->hitem;
+        ph.hInsertAfter = TVI_LAST;
+        ph.item.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_PARAM;
+        std::wstring loading_txt = L"Cargando...";
+        ph.item.pszText = loading_txt.data();
+        ph.item.iImage = 3;
+        ph.item.iSelectedImage = 3;
+        ph.item.lParam = 0;
+        TreeView_InsertItem(tv_exp_tree, &ph);
+
+        set_status("Cargando carpeta " + aoni::explorer_entry_basename(dpath) + "...");
+        HWND h = hwnd;
+        std::thread([this, h, rid, sid, sgen, dpath, key, node, auto_expand_depth]() {
+            try {
+                auto t0 = std::chrono::steady_clock::now();
+                auto repo = get_or_open_repo_cached(rid, false);
+                auto entries = repo->list_directory(sid, dpath);
+                double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                post_ui(h, [this, sid, sgen, key, node, entries = std::move(entries), ms, auto_expand_depth]() mutable {
+                    if (sgen != exp_snap_gen || exp_snap_id != sid || !tree_node_alive(node)) return;
+                    remove_loading_placeholder(node->hitem);
+                    exp_dir_cache[key] = entries;
+                    insert_tree_children(node->hitem, entries, false);
+                    node->loaded = true;
+                    node->loading = false;
+                    if (entries.empty()) {
+                        set_tree_node_children_count(node->hitem, 0);
+                    }
+                    set_status("Cargados " + std::to_string(entries.size()) + " elementos en " + fmt_ms(ms));
+                    if (auto_expand_depth > 0 && entries.size() == 1 && entries[0].is_dir) {
+                        HTREEITEM first_ch = TreeView_GetChild(tv_exp_tree, node->hitem);
+                        if (first_ch) {
+                            TreeView_Expand(tv_exp_tree, first_ch, TVE_EXPAND);
+                        }
+                    }
+                });
+            } catch (const std::exception& ex) {
+                std::string err = ex.what();
+                post_ui(h, [this, sid, sgen, node, err]() {
+                    if (sgen != exp_snap_gen || exp_snap_id != sid || !tree_node_alive(node)) return;
+                    remove_loading_placeholder(node->hitem);
+                    node->loading = false;
+                    set_status("Error al leer carpeta: " + err);
+                });
+            }
+        }).detach();
+    }
+
+    void load_explorer_full_for_search_async(const std::string& repo_id, const std::string& snap_id) {
+        if (repo_id.empty() || snap_id.empty() || exp_full_loaded || exp_full_loading) return;
+        exp_full_loading = true;
+        const uint64_t sgen = exp_snap_gen;
+        set_status("Cargando índice completo para buscar...");
+        HWND h = hwnd;
+        std::thread([this, h, repo_id, snap_id, sgen]() {
+            try {
+                auto t0 = std::chrono::steady_clock::now();
+                auto repo = get_or_open_repo_cached(repo_id, false);
+                auto full = repo->load_snapshot(snap_id);
+                double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                post_ui(h, [this, snap_id, sgen, entries = std::move(full.entries), ms]() mutable {
+                    if (sgen != exp_snap_gen || exp_snap_id != snap_id) return;
+                    exp_files = std::move(entries);
+                    exp_full_loaded = true;
+                    exp_full_loading = false;
+                    rebuild_exp_filter();
+                    set_status("Índice listo (" + std::to_string(exp_files.size()) + " elementos en " + fmt_ms(ms) + ")");
+                });
+            } catch (const std::exception& ex) {
+                std::string err = ex.what();
+                post_ui(h, [this, snap_id, sgen, err]() {
+                    if (sgen != exp_snap_gen || exp_snap_id != snap_id) return;
+                    exp_full_loading = false;
+                    set_status("Error al cargar índice de búsqueda: " + err);
+                });
+            }
+        }).detach();
+    }
+
+    void rebuild_exp_filter() {
+        int len = edit_exp_search ? GetWindowTextLengthW(edit_exp_search) : 0;
+        std::wstring wq(static_cast<size_t>(std::max(0, len)), L'\0');
+        if (len > 0) GetWindowTextW(edit_exp_search, wq.data(), len + 1);
+        std::string q = aoni::wide_to_utf8(wq);
+
+        if (q.empty()) {
+            exp_search_mode = false;
+            update_explorer_list_visibility();
+            return;
+        }
+
+        exp_search_mode = true;
+        update_explorer_list_visibility();
+        if (!exp_full_loaded) {
+            ListView_SetItemCountEx(lv_exp_files, 0, LVSICF_NOSCROLL);
+            if (!exp_full_loading) {
+                load_explorer_full_for_search_async(exp_repo_id, exp_snap_id);
+            }
+            return;
+        }
+
+        exp_filtered = aoni::filter_explorer_entries(exp_files, q);
         ListView_SetItemCountEx(lv_exp_files, static_cast<int>(exp_filtered.size()), LVSICF_NOSCROLL);
         InvalidateRect(lv_exp_files, nullptr, TRUE);
     }
@@ -633,14 +912,16 @@ struct MainApp {
     void load_explorer_snapshots_async(const std::string& repo_id, bool force_reopen = false) {
         if (repo_id.empty()) return;
         exp_repo_id = repo_id;
+        const uint64_t rgen = ++exp_repo_gen;
+        if (force_reopen) exp_dir_cache.clear();
         set_status("Cargando snapshots...");
         HWND h = hwnd;
-        std::thread([this, h, repo_id, force_reopen]() {
+        std::thread([this, h, repo_id, rgen, force_reopen]() {
             try {
                 auto repo = get_or_open_repo_cached(repo_id, force_reopen);
                 auto snaps = repo->list_snapshots();
-                post_ui(h, [this, repo_id, snaps = std::move(snaps)]() mutable {
-                    if (exp_repo_id != repo_id) return;
+                post_ui(h, [this, repo_id, rgen, snaps = std::move(snaps)]() mutable {
+                    if (rgen != exp_repo_gen || exp_repo_id != repo_id) return;
                     exp_snaps = std::move(snaps);
                     ListView_DeleteAllItems(lv_exp_snaps);
                     for (size_t i = 0; i < exp_snaps.size(); ++i) {
@@ -655,42 +936,84 @@ struct MainApp {
                     }
                     set_status("Snapshots cargados: " + std::to_string(exp_snaps.size()));
                     if (!exp_snaps.empty()) {
+                        suppress_exp_snap_sel = true;
                         ListView_SetItemState(lv_exp_snaps, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                        suppress_exp_snap_sel = false;
                         load_explorer_files_async(repo_id, exp_snaps[0].id);
                     } else {
+                        ++exp_snap_gen;
                         exp_snap_id.clear();
+                        clear_explorer_tree();
                         exp_files.clear();
+                        exp_filtered.clear();
+                        exp_full_loaded = false;
+                        exp_full_loading = false;
                         rebuild_exp_filter();
                         SetWindowTextW(edit_exp_preview, L"Este destino todavía no tiene snapshots.");
                     }
                 });
             } catch (const std::exception& ex) {
                 std::string err = ex.what();
-                post_ui(h, [this, err]() { set_status("Error al abrir destino: " + err); });
+                post_ui(h, [this, rgen, err]() {
+                    if (rgen != exp_repo_gen) return;
+                    set_status("Error al abrir destino: " + err);
+                });
             }
         }).detach();
     }
 
     void load_explorer_files_async(const std::string& repo_id, const std::string& snap_id) {
+        const uint64_t sgen = ++exp_snap_gen;
         exp_snap_id = snap_id;
-        set_status("Cargando árbol de archivos...");
+        clear_explorer_tree();
+        exp_files.clear();
+        exp_filtered.clear();
+        exp_full_loaded = false;
+        exp_full_loading = false;
+        if (edit_exp_search) SetWindowTextW(edit_exp_search, L"");
+        exp_search_mode = false;
+        update_explorer_list_visibility();
+
+        set_status("Cargando raíz del snapshot...");
+        const std::string key = dir_cache_key(repo_id, snap_id, "");
+        auto finish_root = [this](const std::vector<aoni::FileEntry>& entries, double ms) {
+            clear_explorer_tree();
+            insert_tree_children(TVI_ROOT, entries, true);
+            set_status("Raíz cargada en " + fmt_ms(ms) + " · expandí carpetas para explorar");
+            SetWindowTextW(edit_exp_preview, L"Expandí una carpeta para explorar su contenido, hacé clic en un archivo para previsualizarlo en memoria (0 escrituras en disco), o doble clic para abrirlo.");
+            if (entries.size() == 1 && entries[0].is_dir && !exp_tree_nodes.empty()) {
+                HTREEITEM only_root = exp_tree_nodes[0]->hitem;
+                if (only_root) {
+                    expand_tree_node_async(exp_tree_nodes[0].get(), 1);
+                    TreeView_Expand(tv_exp_tree, only_root, TVE_EXPAND);
+                }
+            }
+        };
+
+        auto cit = exp_dir_cache.find(key);
+        if (cit != exp_dir_cache.end()) {
+            finish_root(cit->second, 0.0);
+            return;
+        }
+
         HWND h = hwnd;
-        std::thread([this, h, repo_id, snap_id]() {
+        std::thread([this, h, repo_id, snap_id, sgen, key, finish_root]() {
             try {
                 auto t0 = std::chrono::steady_clock::now();
                 auto repo = get_or_open_repo_cached(repo_id, false);
-                auto full = repo->load_snapshot(snap_id);
+                auto entries = repo->list_directory(snap_id, "");
                 double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                post_ui(h, [this, snap_id, entries = std::move(full.entries), ms]() mutable {
-                    if (exp_snap_id != snap_id) return;
-                    exp_files = std::move(entries);
-                    rebuild_exp_filter();
-                    set_status("Listados " + std::to_string(exp_files.size()) + " elementos en " + fmt_ms(ms) + " (doble clic para abrir sin extraer)");
-                    SetWindowTextW(edit_exp_preview, L"Hacé clic en un archivo para previsualizarlo en memoria (0 escrituras en disco), o doble clic para abrirlo con su programa asociado.");
+                post_ui(h, [this, snap_id, sgen, key, entries = std::move(entries), ms, finish_root]() mutable {
+                    if (sgen != exp_snap_gen || exp_snap_id != snap_id) return;
+                    exp_dir_cache[key] = entries;
+                    finish_root(entries, ms);
                 });
             } catch (const std::exception& ex) {
                 std::string err = ex.what();
-                post_ui(h, [this, err]() { set_status("Error al listar archivos: " + err); });
+                post_ui(h, [this, snap_id, sgen, err]() {
+                    if (sgen != exp_snap_gen || exp_snap_id != snap_id) return;
+                    set_status("Error al listar raíz del snapshot: " + err);
+                });
             }
         }).detach();
     }
@@ -712,7 +1035,7 @@ struct MainApp {
                     "------------------------------------------------------------\r\n";
                 std::string body;
                 if (has_nul) {
-                    body = "[Archivo binario — hacé doble clic o presioná 'Abrir archivo' para abrirlo con su aplicación asociada]";
+                    body = "[Archivo binario — hacé doble clic o presioná 'Abrir' para abrirlo con su aplicación asociada]";
                 } else {
                     std::string raw(bytes.begin(), bytes.end());
                     body.reserve(raw.size() + 256);
@@ -1066,9 +1389,8 @@ struct MainApp {
         br_surface = CreateSolidBrush(pal.surface);
 
         aoni::gui::apply_dwm_window_theme(hwnd, dark, pal);
-        if (btn_theme) {
-            SetWindowTextW(btn_theme, dark ? L"Claro" : L"Oscuro");
-            InvalidateRect(btn_theme, nullptr, FALSE);
+        if (btn_options) {
+            InvalidateRect(btn_options, nullptr, FALSE);
         }
 
         const wchar_t* lv_theme = dark ? L"DarkMode_Explorer" : L"Explorer";
@@ -1082,6 +1404,13 @@ struct MainApp {
             InvalidateRect(lv, nullptr, TRUE);
         }
         if (cb_exp_repo) SetWindowTheme(cb_exp_repo, dark ? L"DarkMode_CFD" : L"CFD", nullptr);
+        if (tv_exp_tree) {
+            SetWindowTheme(tv_exp_tree, lv_theme, nullptr);
+            TreeView_SetBkColor(tv_exp_tree, pal.surface);
+            TreeView_SetTextColor(tv_exp_tree, pal.ink);
+            TreeView_SetLineColor(tv_exp_tree, pal.border);
+            InvalidateRect(tv_exp_tree, nullptr, TRUE);
+        }
 
         recompute_dashboard_metrics();
         refresh_tasks_lv();
@@ -1105,7 +1434,8 @@ struct MainApp {
 
         show(cb_exp_repo, m_exp); show(btn_exp_refresh, m_exp); show(btn_exp_newrepo, m_exp);
         show(btn_exp_diff, m_exp); show(btn_exp_mount, m_exp); show(btn_exp_open, m_exp); show(btn_exp_restore_sel, m_exp); show(btn_exp_restore_all, m_exp);
-        show(lv_exp_snaps, m_exp); show(edit_exp_search, m_exp); show(lv_exp_files, m_exp); show(edit_exp_preview, m_exp);
+        show(lv_exp_snaps, m_exp); show(edit_exp_search, m_exp); show(edit_exp_preview, m_exp);
+        update_explorer_list_visibility();
 
         show(btn_dest_new, m_dst); show(btn_dest_check, m_dst); show(btn_dest_check_sample, m_dst);
         show(btn_dest_compact, m_dst); show(btn_dest_del, m_dst); show(btn_dest_key, m_dst); show(btn_dest_net, m_dst); show(lv_dests, m_dst);
@@ -1125,11 +1455,29 @@ struct MainApp {
         InvalidateRect(hwnd, nullptr, FALSE);
     }
 
+    int measure_text_px(const wchar_t* text, HFONT font) const {
+        if (!text || !*text || !hwnd) return 0;
+        HDC dc = GetDC(hwnd);
+        if (!dc) return 0;
+        HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, text, static_cast<int>(wcslen(text)), &sz);
+        if (old) SelectObject(dc, old);
+        ReleaseDC(hwnd, dc);
+        return static_cast<int>(sz.cx);
+    }
+
+    int measure_tb_btn_w(HWND btn, bool bold, int min_w = 58) const {
+        if (!btn) return min_w;
+        wchar_t buf[128]{};
+        if (GetWindowTextW(btn, buf, 128) <= 0) return min_w;
+        return std::max(min_w, measure_text_px(buf, bold ? font_tb_bold : font_tb) + 20);
+    }
+
     void layout(int w, int h) {
         // 1. Top dark header bar (right-aligned utilities)
-        MoveWindow(btn_theme, w - 96, 8, 84, 30, TRUE);
-        MoveWindow(btn_autostart, w - 260, 8, 156, 30, TRUE);
-        MoveWindow(btn_service, w - 392, 8, 124, 30, TRUE);
+        MoveWindow(btn_options, w - 42, 8, 30, 30, TRUE);
+        MoveWindow(btn_service, w - 174, 8, 124, 30, TRUE);
 
         // 2. Left dark sidebar navigation
         int sy_nav = TOPBAR_H + 14;
@@ -1158,20 +1506,33 @@ struct MainApp {
 
         // ViewMode::Dashboard
         int act_y = ry + KPI_H + 12;
-        int ax = rx;
-        MoveWindow(btn_task_new, ax, act_y, 78, 28, TRUE); ax += 84;
-        MoveWindow(btn_task_run, ax, act_y, 98, 28, TRUE); ax += 104;
-        MoveWindow(btn_task_cancel, ax, act_y, 82, 28, TRUE); ax += 88;
-        MoveWindow(btn_task_edit, ax, act_y, 60, 28, TRUE); ax += 66;
-        MoveWindow(btn_task_dup, ax, act_y, 72, 28, TRUE); ax += 78;
-        MoveWindow(btn_task_del, ax, act_y, 68, 28, TRUE); ax += 76;
+        dash_tb_rc = RECT{rx, act_y, rx + rw, act_y + TOOLBAR_H};
+        int tb_y = act_y + 3;
+        int tb_h = 48;
+        int w_new = measure_tb_btn_w(btn_task_new, true);
+        int w_run = measure_tb_btn_w(btn_task_run, false);
+        int w_can = measure_tb_btn_w(btn_task_cancel, true);
+        int w_edit = measure_tb_btn_w(btn_task_edit, false);
+        int w_dup = measure_tb_btn_w(btn_task_dup, false);
+        int w_del = measure_tb_btn_w(btn_task_del, true);
+        int w_rst = measure_tb_btn_w(btn_reset_filter, false);
 
-        int btn_rst_w = 104;
-        int srch_w = std::clamp(rw - (ax - rx) - btn_rst_w - 16, 120, 260);
-        MoveWindow(btn_reset_filter, rx + rw - btn_rst_w, act_y, btn_rst_w, 28, TRUE);
-        MoveWindow(edit_task_search, rx + rw - btn_rst_w - 8 - srch_w, act_y + 1, srch_w, 26, TRUE);
+        int ax = rx + 6;
+        MoveWindow(btn_task_new, ax, tb_y, w_new, tb_h, TRUE); ax += w_new + 2;
+        MoveWindow(btn_task_run, ax, tb_y, w_run, tb_h, TRUE); ax += w_run + 2;
+        MoveWindow(btn_task_cancel, ax, tb_y, w_can, tb_h, TRUE); ax += w_can + 2;
+        ax += 5;
+        dash_tb_div_x = ax;
+        ax += 6;
+        MoveWindow(btn_task_edit, ax, tb_y, w_edit, tb_h, TRUE); ax += w_edit + 2;
+        MoveWindow(btn_task_dup, ax, tb_y, w_dup, tb_h, TRUE); ax += w_dup + 2;
+        MoveWindow(btn_task_del, ax, tb_y, w_del, tb_h, TRUE); ax += w_del + 2;
 
-        int table_y = act_y + 36;
+        int srch_w = std::clamp(rw - (ax - rx) - w_rst - 22, 120, 260);
+        MoveWindow(btn_reset_filter, rx + rw - 6 - w_rst, tb_y, w_rst, tb_h, TRUE);
+        MoveWindow(edit_task_search, rx + rw - 6 - w_rst - 8 - srch_w, act_y + 14, srch_w, 26, TRUE);
+
+        int table_y = act_y + TOOLBAR_H + 10;
         int rem_h = std::max(160, (ry + rh) - table_y);
         int table_h = std::max(120, (rem_h * 50) / 100);
         MoveWindow(lv_tasks, rx, table_y, rw, table_h, TRUE);
@@ -1183,68 +1544,261 @@ struct MainApp {
         int right_col_w = std::max(220, rw - left_col_w - 12);
         int det_h = std::min(92, std::max(64, lower_h / 2));
 
+        dash_lower_y = lower_y;
+        dash_left_col_w = left_col_w;
+        dash_right_col_x = right_col_x;
+
         MoveWindow(edit_task_detail, rx, lower_y, left_col_w, det_h, TRUE);
         MoveWindow(lv_runs, rx, lower_y + det_h + 8, left_col_w, std::max(44, lower_h - det_h - 8), TRUE);
         MoveWindow(edit_run_logs, right_col_x, lower_y, right_col_w, lower_h, TRUE);
-        MoveWindow(btn_save_log, rx + rw - 98, lower_y - 23, 98, 21, TRUE);
+        int w_savelog = std::max(96, 13 + 5 + measure_text_px(L"Guardar log", font_tb) + 18);
+        MoveWindow(btn_save_log, rx + rw - w_savelog, lower_y - 24, w_savelog, 22, TRUE);
 
-        // ViewMode::Explorer (responsive: never overlaps at any window width)
-        const int w_ref = 74, w_new = 114, w_diff = 80, w_mnt = 98, w_open = 90, w_rsel = 122, w_rall = 122;
-        const int right_grp = w_diff + 6 + w_mnt + 6 + w_open + 6 + w_rsel + 6 + w_rall;
-        const int left_btns = w_ref + 6 + w_new;
-        int py = ry + 38;
+        // ViewMode::Explorer (responsive flat toolbar strip, dynamically sized labels)
+        const int w_ref = measure_tb_btn_w(btn_exp_refresh, false);
+        const int w_enew = measure_tb_btn_w(btn_exp_newrepo, true);
+        const int w_diff = measure_tb_btn_w(btn_exp_diff, false);
+        const int w_mnt = std::max(58, std::max(measure_text_px(L"Montar", font_tb_bold), measure_text_px(L"Desmontar", font_tb_bold)) + 20);
+        const int w_open = measure_tb_btn_w(btn_exp_open, false);
+        const int w_rsel = measure_tb_btn_w(btn_exp_restore_sel, false);
+        const int w_rall = measure_tb_btn_w(btn_exp_restore_all, false);
+        const int right_total = w_diff + 2 + w_mnt + 2 + w_open + 2 + w_rsel + 2 + w_rall;
+        const int single_row_min_w = 10 + 140 + 8 + w_ref + 2 + w_enew + 14 + right_total + 8;
+        int py = ry + TOOLBAR_H + 10;
 
-        if (rw >= left_btns + right_grp + 12 + 130) {
-            int cb_w = std::clamp(rw - left_btns - right_grp - 24, 130, 260);
-            MoveWindow(cb_exp_repo, rx, ry + 3, cb_w, 200, TRUE);
-            MoveWindow(btn_exp_refresh, rx + cb_w + 6, ry, w_ref, 30, TRUE);
-            MoveWindow(btn_exp_newrepo, rx + cb_w + 6 + w_ref + 6, ry, w_new, 30, TRUE);
+        if (rw >= single_row_min_w) {
+            exp_tb_rc = RECT{rx, ry, rx + rw, ry + TOOLBAR_H};
+            int r_start = rx + rw - 8 - right_total;
+            exp_tb_div_x = r_start - 7;
+            int left_max_right = exp_tb_div_x - 6;
+            int cb_w = std::clamp(left_max_right - (rx + 10) - 8 - w_ref - 2 - w_enew, 140, 260);
+            MoveWindow(cb_exp_repo, rx + 10, ry + 15, cb_w, 200, TRUE);
+            MoveWindow(btn_exp_refresh, rx + 10 + cb_w + 8, ry + 3, w_ref, 48, TRUE);
+            MoveWindow(btn_exp_newrepo, rx + 10 + cb_w + 8 + w_ref + 2, ry + 3, w_enew, 48, TRUE);
 
-            int r5 = rx + rw - w_rall;
-            int r4 = r5 - 6 - w_rsel;
-            int r3 = r4 - 6 - w_open;
-            int r2 = r3 - 6 - w_mnt;
-            int r1 = r2 - 6 - w_diff;
-            MoveWindow(btn_exp_diff, r1, ry, w_diff, 30, TRUE);
-            MoveWindow(btn_exp_mount, r2, ry, w_mnt, 30, TRUE);
-            MoveWindow(btn_exp_open, r3, ry, w_open, 30, TRUE);
-            MoveWindow(btn_exp_restore_sel, r4, ry, w_rsel, 30, TRUE);
-            MoveWindow(btn_exp_restore_all, r5, ry, w_rall, 30, TRUE);
+            int ex = r_start;
+            MoveWindow(btn_exp_diff, ex, ry + 3, w_diff, 48, TRUE); ex += w_diff + 2;
+            MoveWindow(btn_exp_mount, ex, ry + 3, w_mnt, 48, TRUE); ex += w_mnt + 2;
+            MoveWindow(btn_exp_open, ex, ry + 3, w_open, 48, TRUE); ex += w_open + 2;
+            MoveWindow(btn_exp_restore_sel, ex, ry + 3, w_rsel, 48, TRUE); ex += w_rsel + 2;
+            MoveWindow(btn_exp_restore_all, ex, ry + 3, w_rall, 48, TRUE);
         } else {
-            int cb_w = std::max(120, rw - left_btns - 12);
-            MoveWindow(cb_exp_repo, rx, ry + 3, cb_w, 200, TRUE);
-            MoveWindow(btn_exp_refresh, rx + cb_w + 6, ry, w_ref, 30, TRUE);
-            MoveWindow(btn_exp_newrepo, rx + cb_w + 6 + w_ref + 6, ry, w_new, 30, TRUE);
+            exp_tb_rc = RECT{rx, ry, rx + rw, ry + 94};
+            exp_tb_div_x = 0;
+            int cb_w = std::max(120, rw - 20 - 8 - w_ref - 2 - w_enew);
+            MoveWindow(cb_exp_repo, rx + 10, ry + 12, cb_w, 200, TRUE);
+            MoveWindow(btn_exp_refresh, rx + 10 + cb_w + 8, ry + 3, w_ref, 44, TRUE);
+            MoveWindow(btn_exp_newrepo, rx + 10 + cb_w + 8 + w_ref + 2, ry + 3, w_enew, 44, TRUE);
 
-            int ry2 = ry + 36;
-            MoveWindow(btn_exp_diff, rx, ry2, w_diff, 28, TRUE);
-            MoveWindow(btn_exp_mount, rx + w_diff + 6, ry2, w_mnt, 28, TRUE);
-            MoveWindow(btn_exp_open, rx + w_diff + 6 + w_mnt + 6, ry2, w_open, 28, TRUE);
-            MoveWindow(btn_exp_restore_sel, rx + w_diff + 6 + w_mnt + 6 + w_open + 6, ry2, w_rsel, 28, TRUE);
-            MoveWindow(btn_exp_restore_all, rx + w_diff + 6 + w_mnt + 6 + w_open + 6 + w_rsel + 6, ry2, w_rall, 28, TRUE);
-            py = ry2 + 36;
+            int ex = rx + 6;
+            int ry2 = ry + 48;
+            MoveWindow(btn_exp_diff, ex, ry2, w_diff, 43, TRUE); ex += w_diff + 2;
+            MoveWindow(btn_exp_mount, ex, ry2, w_mnt, 43, TRUE); ex += w_mnt + 2;
+            MoveWindow(btn_exp_open, ex, ry2, w_open, 43, TRUE); ex += w_open + 2;
+            MoveWindow(btn_exp_restore_sel, ex, ry2, w_rsel, 43, TRUE); ex += w_rsel + 2;
+            MoveWindow(btn_exp_restore_all, ex, ry2, w_rall, 43, TRUE);
+            py = ry + 104;
         }
 
         int ph = std::max(100, (ry + rh) - py);
-        int snap_w = std::min(250, rw / 4);
-        int prev_w = std::min(340, rw / 3);
-        int mid_w = std::max(180, rw - snap_w - prev_w - 16);
-        MoveWindow(lv_exp_snaps, rx, py, snap_w, ph, TRUE);
-        MoveWindow(edit_exp_search, rx + snap_w + 8, py, mid_w, 26, TRUE);
-        MoveWindow(lv_exp_files, rx + snap_w + 8, py + 32, mid_w, ph - 32, TRUE);
-        MoveWindow(edit_exp_preview, rx + snap_w + 8 + mid_w + 8, py, prev_w, ph, TRUE);
+        exp_area_x = rx;
+        exp_area_y = py;
+        exp_area_w = rw;
+        exp_area_h = ph;
+        layout_explorer_panes();
 
-        // ViewMode::Destinations
-        MoveWindow(btn_dest_new, rx, ry, 134, 30, TRUE);
-        MoveWindow(btn_dest_check, rx + 142, ry, 148, 30, TRUE);
-        MoveWindow(btn_dest_check_sample, rx + 298, ry, 152, 30, TRUE);
-        MoveWindow(btn_dest_compact, rx + 458, ry, 108, 30, TRUE);
-        MoveWindow(btn_dest_key, rx + 574, ry, 140, 30, TRUE);
-        MoveWindow(btn_dest_del, rx + 722, ry, 84, 30, TRUE);
-        MoveWindow(btn_dest_net, rx + 814, ry, 120, 30, TRUE);
-        MoveWindow(lv_dests, rx, ry + 38, rw, rh - 38, TRUE);
+        // ViewMode::Destinations (responsive, dynamically sized labels)
+        const int w_dnew = measure_tb_btn_w(btn_dest_new, true);
+        const int w_dchk = measure_tb_btn_w(btn_dest_check, false);
+        const int w_dsmp = measure_tb_btn_w(btn_dest_check_sample, false);
+        const int w_dcmp = measure_tb_btn_w(btn_dest_compact, false);
+        const int w_dkey = measure_tb_btn_w(btn_dest_key, false);
+        const int w_dnet = measure_tb_btn_w(btn_dest_net, false);
+        const int w_ddel = measure_tb_btn_w(btn_dest_del, true);
+        const int dest_1row_w = 6 + w_dnew + 2 + 11 + w_dchk + 2 + w_dsmp + 2 + w_dcmp + 2 + 11 + w_dkey + 2 + w_dnet + 2 + 11 + w_ddel + 6;
+
+        if (rw >= dest_1row_w) {
+            dest_tb_rc = RECT{rx, ry, rx + rw, ry + TOOLBAR_H};
+            int dx = rx + 6;
+            int dy = ry + 3;
+            int dh = 48;
+            MoveWindow(btn_dest_new, dx, dy, w_dnew, dh, TRUE); dx += w_dnew + 2;
+            dest_tb_divs[0] = dx + 5; dx += 11;
+            MoveWindow(btn_dest_check, dx, dy, w_dchk, dh, TRUE); dx += w_dchk + 2;
+            MoveWindow(btn_dest_check_sample, dx, dy, w_dsmp, dh, TRUE); dx += w_dsmp + 2;
+            MoveWindow(btn_dest_compact, dx, dy, w_dcmp, dh, TRUE); dx += w_dcmp + 2;
+            dest_tb_divs[1] = dx + 5; dx += 11;
+            MoveWindow(btn_dest_key, dx, dy, w_dkey, dh, TRUE); dx += w_dkey + 2;
+            MoveWindow(btn_dest_net, dx, dy, w_dnet, dh, TRUE); dx += w_dnet + 2;
+            dest_tb_divs[2] = dx + 5; dx += 11;
+            MoveWindow(btn_dest_del, dx, dy, w_ddel, dh, TRUE);
+            MoveWindow(lv_dests, rx, ry + TOOLBAR_H + 10, rw, rh - (TOOLBAR_H + 10), TRUE);
+        } else {
+            dest_tb_rc = RECT{rx, ry, rx + rw, ry + 94};
+            dest_tb_divs[0] = dest_tb_divs[1] = dest_tb_divs[2] = 0;
+            int dx1 = rx + 6;
+            MoveWindow(btn_dest_new, dx1, ry + 3, w_dnew, 44, TRUE); dx1 += w_dnew + 2;
+            MoveWindow(btn_dest_check, dx1, ry + 3, w_dchk, 44, TRUE); dx1 += w_dchk + 2;
+            MoveWindow(btn_dest_check_sample, dx1, ry + 3, w_dsmp, 44, TRUE); dx1 += w_dsmp + 2;
+            MoveWindow(btn_dest_compact, dx1, ry + 3, w_dcmp, 44, TRUE);
+            int dx2 = rx + 6;
+            MoveWindow(btn_dest_key, dx2, ry + 48, w_dkey, 43, TRUE); dx2 += w_dkey + 2;
+            MoveWindow(btn_dest_net, dx2, ry + 48, w_dnet, 43, TRUE); dx2 += w_dnet + 2;
+            MoveWindow(btn_dest_del, dx2, ry + 48, w_ddel, 43, TRUE);
+            MoveWindow(lv_dests, rx, ry + 104, rw, std::max(60, rh - 104), TRUE);
+        }
 
         InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    int hit_test_exp_splitter(POINT pt) const {
+        if (view_mode != ViewMode::Explorer) return 0;
+        if (PtInRect(&exp_split1_rc, pt)) return 1;
+        if (PtInRect(&exp_split2_rc, pt)) return 2;
+        return 0;
+    }
+
+    void layout_explorer_panes() {
+        const int rx = exp_area_x;
+        const int py = exp_area_y;
+        const int rw = exp_area_w;
+        const int ph = exp_area_h;
+        if (rw <= 0 || ph <= 0) return;
+
+        auto sp = aoni::compute_explorer_split_layout(rw, exp_snap_w_pref, exp_prev_w_pref, 8);
+        exp_cur_snap_w = sp.snap_w;
+        exp_cur_prev_w = sp.prev_w;
+
+        const int s1_x = rx + sp.snap_w;
+        const int mid_x = s1_x + sp.split_w;
+        const int s2_x = mid_x + sp.mid_w;
+        const int prev_x = s2_x + sp.split_w;
+
+        exp_split1_rc = RECT{s1_x, py, s1_x + sp.split_w, py + ph};
+        exp_split2_rc = RECT{s2_x, py, s2_x + sp.split_w, py + ph};
+
+        const int list_h = std::max(40, ph - 32);
+        HDWP hdwp = BeginDeferWindowPos(5);
+        if (hdwp) {
+            hdwp = DeferWindowPos(hdwp, lv_exp_snaps, nullptr, rx, py, sp.snap_w, ph, SWP_NOZORDER | SWP_NOACTIVATE);
+            if (hdwp) hdwp = DeferWindowPos(hdwp, edit_exp_search, nullptr, mid_x, py, sp.mid_w, 26, SWP_NOZORDER | SWP_NOACTIVATE);
+            if (hdwp) hdwp = DeferWindowPos(hdwp, lv_exp_files, nullptr, mid_x, py + 32, sp.mid_w, list_h, SWP_NOZORDER | SWP_NOACTIVATE);
+            if (hdwp) hdwp = DeferWindowPos(hdwp, tv_exp_tree, nullptr, mid_x, py + 32, sp.mid_w, list_h, SWP_NOZORDER | SWP_NOACTIVATE);
+            if (hdwp) hdwp = DeferWindowPos(hdwp, edit_exp_preview, nullptr, prev_x, py, sp.prev_w, ph, SWP_NOZORDER | SWP_NOACTIVATE);
+            if (hdwp) {
+                EndDeferWindowPos(hdwp);
+                return;
+            }
+        }
+        MoveWindow(lv_exp_snaps, rx, py, sp.snap_w, ph, TRUE);
+        MoveWindow(edit_exp_search, mid_x, py, sp.mid_w, 26, TRUE);
+        MoveWindow(lv_exp_files, mid_x, py + 32, sp.mid_w, list_h, TRUE);
+        MoveWindow(tv_exp_tree, mid_x, py + 32, sp.mid_w, list_h, TRUE);
+        MoveWindow(edit_exp_preview, prev_x, py, sp.prev_w, ph, TRUE);
+    }
+
+    void paint_exp_splitter(HDC dc, const RECT& rc, int split_id) const {
+        if (rc.right <= rc.left || rc.bottom <= rc.top) return;
+        const bool dragging = (exp_drag_split == split_id);
+        const bool hovering = (exp_hover_split == split_id);
+        const int cx = (rc.left + rc.right) / 2;
+        const int cy = (rc.top + rc.bottom) / 2;
+
+        if (dragging || hovering) {
+            SetDCBrushColor(dc, pal.surface_hover);
+            FillRect(dc, &rc, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        }
+
+        if (dragging) {
+            RECT line{cx - 1, rc.top + 4, cx + 1, rc.bottom - 4};
+            SetDCBrushColor(dc, pal.accent);
+            FillRect(dc, &line, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            return;
+        }
+
+        COLORREF dot_col = hovering ? pal.accent : pal.muted;
+        SetDCBrushColor(dc, dot_col);
+        for (int i = -2; i <= 2; ++i) {
+            int dy = cy + i * 6;
+            RECT dot{cx - 1, dy - 1, cx + 1, dy + 1};
+            FillRect(dc, &dot, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        }
+    }
+
+    void show_explorer_context_menu(POINT pt_screen, bool from_tree, HTREEITEM tree_item) {
+        auto entry = selected_explorer_entry();
+        if (!entry) return;
+
+        enum : UINT {
+            CMD_OPEN = 1,
+            CMD_PREVIEW = 2,
+            CMD_TOGGLE_EXPAND = 3,
+            CMD_RESTORE_SEL = 4,
+            CMD_COPY_PATH = 5,
+            CMD_RESTORE_ALL = 6,
+            CMD_MOUNT = 7,
+        };
+
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+
+        bool is_expanded = false;
+        if (!entry->is_dir) {
+            AppendMenuW(menu, MF_STRING, CMD_OPEN, L"Abrir archivo");
+            SetMenuDefaultItem(menu, CMD_OPEN, FALSE);
+            AppendMenuW(menu, MF_STRING, CMD_PREVIEW, L"Previsualizar");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING, CMD_RESTORE_SEL, L"Restaurar este archivo...");
+            AppendMenuW(menu, MF_STRING, CMD_COPY_PATH, L"Copiar ruta");
+        } else {
+            if (from_tree && tree_item && tv_exp_tree) {
+                is_expanded = (TreeView_GetItemState(tv_exp_tree, tree_item, TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
+                AppendMenuW(menu, MF_STRING, CMD_TOGGLE_EXPAND, is_expanded ? L"Contraer" : L"Expandir");
+                SetMenuDefaultItem(menu, CMD_TOGGLE_EXPAND, FALSE);
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            }
+            AppendMenuW(menu, MF_STRING, CMD_RESTORE_SEL, L"Restaurar esta carpeta...");
+            AppendMenuW(menu, MF_STRING, CMD_COPY_PATH, L"Copiar ruta");
+        }
+
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, CMD_RESTORE_ALL, L"Restaurar snapshot completo...");
+        bool mounted = (webdav_mount && webdav_mount->is_running());
+        AppendMenuW(menu, MF_STRING, CMD_MOUNT, mounted ? L"Desmontar unidad virtual" : L"Montar snapshot (solo lectura)");
+
+        UINT cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt_screen.x, pt_screen.y, 0, hwnd, nullptr);
+        DestroyMenu(menu);
+
+        switch (cmd) {
+            case CMD_OPEN:
+                SendMessageW(hwnd, WM_COMMAND, ID_BTN_EXP_OPEN, 0);
+                break;
+            case CMD_PREVIEW:
+                preview_file_async(entry->path);
+                break;
+            case CMD_TOGGLE_EXPAND:
+                if (tree_item && tv_exp_tree) {
+                    TreeView_Expand(tv_exp_tree, tree_item, is_expanded ? TVE_COLLAPSE : TVE_EXPAND);
+                }
+                break;
+            case CMD_RESTORE_SEL:
+                SendMessageW(hwnd, WM_COMMAND, ID_BTN_EXP_RESTORE_SEL, 0);
+                break;
+            case CMD_COPY_PATH: {
+                std::string win_path = aoni::explorer_entry_windows_path(entry->path);
+                aoni::gui::copy_text_to_clipboard(hwnd, win_path);
+                set_status("Ruta copiada al portapapeles: " + win_path);
+                break;
+            }
+            case CMD_RESTORE_ALL:
+                SendMessageW(hwnd, WM_COMMAND, ID_BTN_EXP_RESTORE_ALL, 0);
+                break;
+            case CMD_MOUNT:
+                SendMessageW(hwnd, WM_COMMAND, ID_BTN_EXP_MOUNT, 0);
+                break;
+            default:
+                break;
+        }
     }
 
     // In service mode the unprivileged monitor owns the tray: this (elevated) window has
@@ -1261,8 +1815,6 @@ struct MainApp {
 
     void refresh_autostart_button() {
         autostart_enabled = aoni::gui::get_autostart();
-        SetWindowTextW(btn_autostart, autostart_enabled ? L"☑ Inicio automático" : L"☐ Inicio automático");
-        InvalidateRect(btn_autostart, nullptr, FALSE);
     }
 
     void setup_tray() {
@@ -1486,28 +2038,31 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         const int rx = sb_w + 14;
                         const int ry = tb_h + 14;
                         const int rw = std::max(460, w - sb_w - 28);
-                        const int rh = std::max(260, h - tb_h - st_h - 26);
 
                         // 3 GDI+ antialiased Donut KPI cards
                         RECT kpi_rc{rx, ry, rx + rw, ry + MainApp::KPI_H};
                         aoni::gui::paint_dashboard_cards(dc, kpi_rc, app->pal, app->dash_metrics);
 
-                        // Section headers above lower Detail / Runs / Logs split pane
-                        int act_y = ry + MainApp::KPI_H + 12;
-                        int table_y = act_y + 36;
-                        int rem_h = std::max(160, (ry + rh) - table_y);
-                        int table_h = std::max(120, (rem_h * 50) / 100);
-                        int lower_y = table_y + table_h + 26;
-                        int left_col_w = std::max(260, (rw * 45) / 100);
-                        int right_col_x = rx + left_col_w + 12;
+                        // Modern flat icon toolbar strip
+                        aoni::gui::paint_toolbar_strip(dc, app->dash_tb_rc, app->pal, &app->dash_tb_div_x, 1);
 
+                        // Section headers above lower Detail / Runs / Logs split pane
                         SetTextColor(dc, app->pal.ink);
                         old_f = SelectObject(dc, app->font_bold);
-                        RECT lh1{rx, lower_y - 21, rx + left_col_w, lower_y - 2};
+                        RECT lh1{rx, app->dash_lower_y - 22, rx + app->dash_left_col_w, app->dash_lower_y - 2};
                         DrawTextW(dc, L"Detalles e historial de la tarea", -1, &lh1, DT_SINGLELINE | DT_VCENTER);
-                        RECT lh2{right_col_x, lower_y - 21, rx + rw, lower_y - 2};
+                        RECT lh2{app->dash_right_col_x, app->dash_lower_y - 22, rx + rw, app->dash_lower_y - 2};
                         DrawTextW(dc, L"Logs de la ejecución", -1, &lh2, DT_SINGLELINE | DT_VCENTER);
                         SelectObject(dc, old_f);
+                    } else if (app->view_mode == ViewMode::Explorer) {
+                        aoni::gui::paint_toolbar_strip(
+                            dc, app->exp_tb_rc, app->pal,
+                            app->exp_tb_div_x > 0 ? &app->exp_tb_div_x : nullptr,
+                            app->exp_tb_div_x > 0 ? 1 : 0);
+                        app->paint_exp_splitter(dc, app->exp_split1_rc, 1);
+                        app->paint_exp_splitter(dc, app->exp_split2_rc, 2);
+                    } else if (app->view_mode == ViewMode::Destinations) {
+                        aoni::gui::paint_toolbar_strip(dc, app->dest_tb_rc, app->pal, app->dest_tb_divs, 3);
                     }
 
                     // 4. Bottom Status Bar
@@ -1533,13 +2088,111 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
             int id = static_cast<int>(dis->CtlID);
             using aoni::gui::FlatBtnVariant;
+            using aoni::gui::ToolbarTone;
+            using aoni::gui::UiIcon;
+
+            // Sidebar main items with vector icons
+            switch (id) {
+                case ID_BTN_NAV_DASH:
+                    aoni::gui::paint_sidebar_icon_item(*dis, app->pal, UiIcon::Dashboard, app->view_mode == ViewMode::Dashboard, app->font_ui, app->font_bold);
+                    return TRUE;
+                case ID_BTN_NAV_EXPLORER:
+                    aoni::gui::paint_sidebar_icon_item(*dis, app->pal, UiIcon::Explorer, app->view_mode == ViewMode::Explorer, app->font_ui, app->font_bold);
+                    return TRUE;
+                case ID_BTN_NAV_DESTS:
+                    aoni::gui::paint_sidebar_icon_item(*dis, app->pal, UiIcon::Destinations, app->view_mode == ViewMode::Destinations, app->font_ui, app->font_bold);
+                    return TRUE;
+                case ID_BTN_RUN_IMPORT:
+                    aoni::gui::paint_sidebar_icon_item(*dis, app->pal, UiIcon::Import, false, app->font_ui, app->font_bold);
+                    return TRUE;
+                case ID_BTN_RUN_EXPORT:
+                    aoni::gui::paint_sidebar_icon_item(*dis, app->pal, UiIcon::Export, false, app->font_ui, app->font_bold);
+                    return TRUE;
+                case ID_BTN_NOTIFICATIONS:
+                    aoni::gui::paint_sidebar_icon_item(*dis, app->pal, UiIcon::Bell, false, app->font_ui, app->font_bold);
+                    return TRUE;
+                case ID_BTN_SAVE_LOG:
+                    aoni::gui::paint_inline_icon_button(*dis, app->pal, UiIcon::Save, app->font_tb);
+                    return TRUE;
+                // Dashboard toolbar (icon above text)
+                case ID_BTN_TASK_NEW:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::PlusCircle, ToolbarTone::Primary, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_TASK_RUN:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::Play, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_TASK_CANCEL:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::StopCircle, ToolbarTone::Danger, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_TASK_EDIT:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::Edit, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_TASK_DUP:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::Copy, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_TASK_DEL:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::Trash, ToolbarTone::Danger, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_RESET_FILTER:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::FilterClear, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                // Explorer toolbar (icon above text)
+                case ID_BTN_EXP_REFRESH:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::Refresh, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_EXP_NEWREPO:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::FolderPlus, ToolbarTone::Primary, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_EXP_DIFF:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::Diff, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_EXP_MOUNT: {
+                    bool mounted = (app->webdav_mount && app->webdav_mount->is_running());
+                    aoni::gui::paint_toolbar_icon_button(
+                        *dis, app->pal, UiIcon::HardDrive,
+                        mounted ? ToolbarTone::Danger : ToolbarTone::Normal,
+                        app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                }
+                case ID_BTN_EXP_OPEN:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::ExternalLink, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_EXP_RESTORE_SEL:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::RestoreItem, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_EXP_RESTORE_ALL:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::RestoreAll, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                // Destinations toolbar (icon above text)
+                case ID_BTN_DEST_NEW:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::FolderPlus, ToolbarTone::Primary, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_DEST_CHECK:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::ShieldCheck, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_DEST_CHECK_SAMPLE:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::SampleCheck, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_DEST_COMPACT:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::Compact, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_DEST_KEY:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::Key, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_DEST_NET:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::NetworkUser, ToolbarTone::Normal, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                case ID_BTN_DEST_DEL:
+                    aoni::gui::paint_toolbar_icon_button(*dis, app->pal, UiIcon::Trash, ToolbarTone::Danger, app->font_tb, app->font_tb_bold);
+                    return TRUE;
+                default:
+                    break;
+            }
+
             FlatBtnVariant var = FlatBtnVariant::Secondary;
             bool active_tab = false;
 
-            if (id == ID_BTN_NAV_DASH) {
-                var = FlatBtnVariant::SidebarItem;
-                active_tab = (app->view_mode == ViewMode::Dashboard);
-            } else if (id == ID_BTN_FLT_ALL) {
+            if (id == ID_BTN_FLT_ALL) {
                 var = FlatBtnVariant::SidebarSub;
                 active_tab = (app->view_mode == ViewMode::Dashboard && app->task_filter == TaskFilter::All);
             } else if (id == ID_BTN_FLT_ISSUES) {
@@ -1551,26 +2204,11 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (id == ID_BTN_FLT_SCHED) {
                 var = FlatBtnVariant::SidebarSub;
                 active_tab = (app->view_mode == ViewMode::Dashboard && app->task_filter == TaskFilter::Scheduled);
-            } else if (id == ID_BTN_NAV_EXPLORER) {
-                var = FlatBtnVariant::SidebarItem;
-                active_tab = (app->view_mode == ViewMode::Explorer);
-            } else if (id == ID_BTN_NAV_DESTS) {
-                var = FlatBtnVariant::SidebarItem;
-                active_tab = (app->view_mode == ViewMode::Destinations);
-            } else if (id == ID_BTN_RUN_IMPORT || id == ID_BTN_RUN_EXPORT || id == ID_BTN_NOTIFICATIONS) {
-                var = FlatBtnVariant::SidebarItem;
             } else if (id == ID_BTN_SERVICE) {
                 var = app->service_running_cached ? FlatBtnVariant::TopBarPrimary : FlatBtnVariant::TopBarGhost;
-            } else if (id == ID_BTN_THEME) {
-                aoni::gui::paint_theme_toggle_button(*dis, app->pal, app->dark_mode, app->font_ui);
+            } else if (id == ID_BTN_OPTIONS) {
+                aoni::gui::paint_topbar_icon_button(*dis, app->pal, UiIcon::Settings);
                 return TRUE;
-            } else if (id == ID_BTN_AUTOSTART) {
-                var = FlatBtnVariant::TopBarGhost;
-            } else if (id == ID_BTN_TASK_NEW || id == ID_BTN_DEST_NEW || id == ID_BTN_EXP_NEWREPO) {
-                var = FlatBtnVariant::Primary;
-            } else if (id == ID_BTN_TASK_CANCEL || id == ID_BTN_TASK_DEL || id == ID_BTN_DEST_DEL ||
-                       (id == ID_BTN_EXP_MOUNT && app->webdav_mount && app->webdav_mount->is_running())) {
-                var = FlatBtnVariant::Danger;
             }
             aoni::gui::paint_flat_button(*dis, app->pal, var, active_tab, app->font_ui, app->font_bold);
             return TRUE;
@@ -1631,12 +2269,13 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (hdr->idFrom == ID_LV_TASKS && hdr->code == NM_CUSTOMDRAW) {
                 auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lp);
                 if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
-                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW;
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT;
                 if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
                     size_t row = static_cast<size_t>(cd->nmcd.dwItemSpec);
                     bool selected = (cd->nmcd.uItemState & CDIS_SELECTED) != 0;
                     COLORREF row_bg = selected ? app->pal.surface_hover : app->pal.surface;
                     cd->clrTextBk = row_bg;
+                    SelectObject(cd->nmcd.hdc, app->font_ui);
                     if (row < app->visible_row_indices.size()) {
                         const auto& rv = app->all_row_views[app->visible_row_indices[row]];
                         if (cd->iSubItem == 0) {
@@ -1660,11 +2299,25 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         }
                         if (cd->iSubItem == 5 && rv.errors_count > 0) {
                             cd->clrText = app->pal.err_text;
+                            SelectObject(cd->nmcd.hdc, app->font_bold);
+                            return CDRF_NEWFONT;
+                        }
+                        if (cd->iSubItem == 1 || cd->iSubItem == 6) {
+                            cd->clrText = app->pal.muted;
                             return CDRF_NEWFONT;
                         }
                     }
                     cd->clrText = app->pal.ink;
                     return CDRF_NEWFONT;
+                }
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT) {
+                    RECT row_rc{};
+                    if (ListView_GetItemRect(hdr->hwndFrom, static_cast<int>(cd->nmcd.dwItemSpec), &row_rc, LVIR_BOUNDS)) {
+                        RECT sep{row_rc.left, row_rc.bottom - 1, row_rc.right, row_rc.bottom};
+                        SetDCBrushColor(cd->nmcd.hdc, aoni::gui::blend_color(app->pal.surface, app->pal.border, 0.65f));
+                        FillRect(cd->nmcd.hdc, &sep, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                    }
+                    return CDRF_DODEFAULT;
                 }
                 if (cd->nmcd.dwDrawStage == (CDDS_ITEMPOSTPAINT | CDDS_SUBITEM) && cd->iSubItem == 0) {
                     size_t row = static_cast<size_t>(cd->nmcd.dwItemSpec);
@@ -1719,7 +2372,9 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             } else if (hdr->idFrom == ID_LV_EXP_SNAPS && hdr->code == LVN_ITEMCHANGED) {
                 auto* nm = reinterpret_cast<NMLISTVIEW*>(lp);
-                if ((nm->uNewState & LVIS_SELECTED) && nm->iItem >= 0 && static_cast<size_t>(nm->iItem) < app->exp_snaps.size()) {
+                if (!app->suppress_exp_snap_sel &&
+                    (nm->uNewState & LVIS_SELECTED) && !(nm->uOldState & LVIS_SELECTED) &&
+                    nm->iItem >= 0 && static_cast<size_t>(nm->iItem) < app->exp_snaps.size()) {
                     app->load_explorer_files_async(app->exp_repo_id, app->exp_snaps[static_cast<size_t>(nm->iItem)].id);
                 }
             } else if (hdr->idFrom == ID_LV_EXP_FILES && hdr->code == LVN_GETDISPINFOW) {
@@ -1746,6 +2401,65 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     const auto& e = app->exp_files[app->exp_filtered[static_cast<size_t>(sel)]];
                     if (!e.is_dir) app->open_file_ephemeral_async(e.path);
                 }
+            } else if (hdr->idFrom == ID_TV_EXP_TREE && hdr->code == TVN_ITEMEXPANDINGW) {
+                auto* pnmtv = reinterpret_cast<NMTREEVIEWW*>(lp);
+                if (pnmtv->action == TVE_EXPAND && pnmtv->itemNew.lParam != 0) {
+                    auto* node = reinterpret_cast<MainApp::ExpTreeNode*>(pnmtv->itemNew.lParam);
+                    if (app->tree_node_alive(node)) {
+                        app->expand_tree_node_async(node, 0);
+                    }
+                }
+            } else if (hdr->idFrom == ID_TV_EXP_TREE && hdr->code == TVN_SELCHANGEDW) {
+                auto* pnmtv = reinterpret_cast<NMTREEVIEWW*>(lp);
+                if (pnmtv->itemNew.lParam != 0) {
+                    auto* node = reinterpret_cast<MainApp::ExpTreeNode*>(pnmtv->itemNew.lParam);
+                    if (app->tree_node_alive(node)) {
+                        if (!node->entry.is_dir) {
+                            app->preview_file_async(node->entry.path);
+                        } else {
+                            std::wstring info = L"Carpeta: " + aoni::utf8_to_wide(node->entry.path) +
+                                L"\r\n\r\nHacé clic en \"Restaurar selección\" para restaurar esta carpeta completa, "
+                                L"o expandila para navegar su contenido.";
+                            SetWindowTextW(app->edit_exp_preview, info.c_str());
+                        }
+                    }
+                }
+            } else if (hdr->idFrom == ID_TV_EXP_TREE && hdr->code == NM_DBLCLK) {
+                if (auto e = app->selected_explorer_entry(); e && !e->is_dir) {
+                    app->open_file_ephemeral_async(e->path);
+                }
+            } else if (hdr->idFrom == ID_TV_EXP_TREE && hdr->code == NM_RCLICK) {
+                POINT pt_screen{};
+                GetCursorPos(&pt_screen);
+                POINT pt_client = pt_screen;
+                ScreenToClient(app->tv_exp_tree, &pt_client);
+                TVHITTESTINFO ht{};
+                ht.pt = pt_client;
+                TreeView_HitTest(app->tv_exp_tree, &ht);
+                if (ht.hItem && (ht.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT | TVHT_ONITEMINDENT))) {
+                    TVITEMW tvi{};
+                    tvi.mask = TVIF_HANDLE | TVIF_PARAM;
+                    tvi.hItem = ht.hItem;
+                    if (TreeView_GetItem(app->tv_exp_tree, &tvi) && tvi.lParam != 0) {
+                        TreeView_SelectItem(app->tv_exp_tree, ht.hItem);
+                        app->show_explorer_context_menu(pt_screen, true, ht.hItem);
+                    }
+                }
+                return 1;
+            } else if (hdr->idFrom == ID_LV_EXP_FILES && hdr->code == NM_RCLICK) {
+                POINT pt_screen{};
+                GetCursorPos(&pt_screen);
+                POINT pt_client = pt_screen;
+                ScreenToClient(app->lv_exp_files, &pt_client);
+                LVHITTESTINFO ht{};
+                ht.pt = pt_client;
+                ListView_HitTest(app->lv_exp_files, &ht);
+                if (ht.iItem >= 0) {
+                    ListView_SetItemState(app->lv_exp_files, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+                    ListView_SetItemState(app->lv_exp_files, ht.iItem, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                    app->show_explorer_context_menu(pt_screen, false, nullptr);
+                }
+                return 1;
             }
             return 0;
         }
@@ -1797,13 +2511,38 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (id == ID_TRAY_QUIT) {
                 app->allow_exit = true;
                 DestroyWindow(hwnd);
-            } else if (id == ID_BTN_AUTOSTART) {
-                bool want = !app->autostart_enabled;
-                if (aoni::gui::set_autostart(want)) {
-                    app->autostart_enabled = want;
-                    SetWindowTextW(app->btn_autostart, want ? L"☑ Inicio automático" : L"☐ Inicio automático");
-                    InvalidateRect(app->btn_autostart, nullptr, FALSE);
-                    app->set_status(want ? "Inicio automático con Windows activado." : "Inicio automático desactivado.");
+            } else if (id == ID_BTN_OPTIONS) {
+                const bool svc_mode = aoni::is_service_installed();
+                app->autostart_enabled = aoni::gui::get_autostart();
+                if (auto res = aoni::gui::show_options_dialog(
+                        hwnd, app->font_ui, app->dark_mode, app->autostart_enabled, svc_mode)) {
+                    std::string status_msg = "Opciones guardadas.";
+                    if (res->dark_mode != app->dark_mode) {
+                        aoni::gui::set_dark_mode(res->dark_mode);
+                        app->apply_theme(res->dark_mode);
+                    }
+                    if (res->autostart != app->autostart_enabled) {
+                        if (aoni::gui::set_autostart(res->autostart)) {
+                            app->autostart_enabled = res->autostart;
+                            status_msg = res->autostart
+                                ? "Opciones guardadas · Inicio automático activado."
+                                : "Opciones guardadas · Inicio automático desactivado.";
+                        } else {
+                            status_msg = "No se pudo cambiar el inicio automático (verificá permisos).";
+                        }
+                    }
+                    if (res->reset_explorer_panes) {
+                        app->exp_snap_w_pref = 0;
+                        app->exp_prev_w_pref = 0;
+                        aoni::gui::set_explorer_pane_widths(0, 0);
+                        app->layout_explorer_panes();
+                        if (app->view_mode == ViewMode::Explorer) {
+                            RECT area{app->exp_area_x, app->exp_area_y, app->exp_area_x + app->exp_area_w, app->exp_area_y + app->exp_area_h};
+                            InvalidateRect(hwnd, &area, FALSE);
+                        }
+                        status_msg = "Paneles del Explorador restablecidos.";
+                    }
+                    app->set_status(status_msg);
                 }
             } else if (id == ID_BTN_TASK_NEW) {
                 auto outcome = aoni::gui::show_task_editor_dialog(
@@ -2077,7 +2816,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 if (app->webdav_mount) app->webdav_mount->stop();
                                 app->webdav_mount.reset(raw_mnt);
                                 EnableWindow(app->btn_exp_mount, TRUE);
-                                SetWindowTextW(app->btn_exp_mount, L"■ Desmontar");
+                                SetWindowTextW(app->btn_exp_mount, L"Desmontar");
                                 InvalidateRect(app->btn_exp_mount, nullptr, FALSE);
                                 app->set_status("Montado (solo lectura): " + unc);
                                 ShellExecuteW(nullptr, L"open", aoni::utf8_to_wide(unc).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -2094,18 +2833,15 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     app->set_status("Seleccioná un destino y un snapshot para montar.");
                 }
             } else if (id == ID_BTN_EXP_OPEN) {
-                int sel = ListView_GetNextItem(app->lv_exp_files, -1, LVNI_SELECTED);
-                if (sel >= 0 && static_cast<size_t>(sel) < app->exp_filtered.size()) {
-                    const auto& e = app->exp_files[app->exp_filtered[static_cast<size_t>(sel)]];
-                    if (!e.is_dir) app->open_file_ephemeral_async(e.path);
+                if (auto e = app->selected_explorer_entry(); e && !e->is_dir) {
+                    app->open_file_ephemeral_async(e->path);
                 }
             } else if (id == ID_BTN_EXP_RESTORE_SEL || id == ID_BTN_EXP_RESTORE_ALL) {
                 if (!app->exp_repo_id.empty() && !app->exp_snap_id.empty()) {
                     std::string sub;
                     if (id == ID_BTN_EXP_RESTORE_SEL) {
-                        int sel = ListView_GetNextItem(app->lv_exp_files, -1, LVNI_SELECTED);
-                        if (sel >= 0 && static_cast<size_t>(sel) < app->exp_filtered.size()) {
-                            sub = app->exp_files[app->exp_filtered[static_cast<size_t>(sel)]].path;
+                        if (auto e = app->selected_explorer_entry()) {
+                            sub = e->path;
                         } else {
                             return 0;
                         }
@@ -2264,6 +3000,137 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        case WM_SETCURSOR:
+            if (app && LOWORD(lp) == HTCLIENT && app->view_mode == ViewMode::Explorer) {
+                if (app->exp_drag_split != 0) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                    return TRUE;
+                }
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                if (app->hit_test_exp_splitter(pt) != 0) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                    return TRUE;
+                }
+            }
+            break;
+
+        case WM_LBUTTONDOWN:
+            if (app && app->view_mode == ViewMode::Explorer) {
+                POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                int hit = app->hit_test_exp_splitter(pt);
+                if (hit != 0) {
+                    app->exp_drag_split = hit;
+                    app->exp_drag_start_x = pt.x;
+                    app->exp_drag_orig_w = (hit == 1) ? app->exp_cur_snap_w : app->exp_cur_prev_w;
+                    SetCapture(hwnd);
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                    InvalidateRect(hwnd, (hit == 1) ? &app->exp_split1_rc : &app->exp_split2_rc, FALSE);
+                    return 0;
+                }
+            }
+            break;
+
+        case WM_LBUTTONDBLCLK:
+            if (app && app->view_mode == ViewMode::Explorer) {
+                POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                int hit = app->hit_test_exp_splitter(pt);
+                if (hit != 0) {
+                    if (hit == 1) app->exp_snap_w_pref = 0;
+                    else app->exp_prev_w_pref = 0;
+                    aoni::gui::set_explorer_pane_widths(app->exp_snap_w_pref, app->exp_prev_w_pref);
+                    app->layout_explorer_panes();
+                    RECT area{app->exp_area_x, app->exp_area_y, app->exp_area_x + app->exp_area_w, app->exp_area_y + app->exp_area_h};
+                    InvalidateRect(hwnd, &area, FALSE);
+                    return 0;
+                }
+            }
+            break;
+
+        case WM_MOUSEMOVE:
+            if (app && app->view_mode == ViewMode::Explorer) {
+                POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                if (app->exp_drag_split != 0) {
+                    int dx = pt.x - app->exp_drag_start_x;
+                    if (app->exp_drag_split == 1) {
+                        app->exp_snap_w_pref = std::max(140, app->exp_drag_orig_w + dx);
+                    } else {
+                        app->exp_prev_w_pref = std::max(180, app->exp_drag_orig_w - dx);
+                    }
+                    app->layout_explorer_panes();
+                    RECT area{app->exp_area_x, app->exp_area_y, app->exp_area_x + app->exp_area_w, app->exp_area_y + app->exp_area_h};
+                    InvalidateRect(hwnd, &area, FALSE);
+                    UpdateWindow(hwnd);
+                    return 0;
+                }
+                int hov = app->hit_test_exp_splitter(pt);
+                if (hov != app->exp_hover_split) {
+                    app->exp_hover_split = hov;
+                    if (hov != 0) {
+                        TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+                        TrackMouseEvent(&tme);
+                    }
+                    InvalidateRect(hwnd, &app->exp_split1_rc, FALSE);
+                    InvalidateRect(hwnd, &app->exp_split2_rc, FALSE);
+                }
+            }
+            break;
+
+        case WM_MOUSELEAVE:
+            if (app && app->exp_hover_split != 0) {
+                app->exp_hover_split = 0;
+                InvalidateRect(hwnd, &app->exp_split1_rc, FALSE);
+                InvalidateRect(hwnd, &app->exp_split2_rc, FALSE);
+            }
+            return 0;
+
+        case WM_LBUTTONUP:
+        case WM_CAPTURECHANGED:
+            if (app && app->exp_drag_split != 0) {
+                if (app->exp_drag_split == 1) app->exp_snap_w_pref = app->exp_cur_snap_w;
+                else app->exp_prev_w_pref = app->exp_cur_prev_w;
+                aoni::gui::set_explorer_pane_widths(app->exp_snap_w_pref, app->exp_prev_w_pref);
+                int prev_drag = app->exp_drag_split;
+                app->exp_drag_split = 0;
+                if (msg == WM_LBUTTONUP && GetCapture() == hwnd) {
+                    ReleaseCapture();
+                }
+                InvalidateRect(hwnd, (prev_drag == 1) ? &app->exp_split1_rc : &app->exp_split2_rc, FALSE);
+                return 0;
+            }
+            break;
+
+        case WM_CONTEXTMENU:
+            if (app && app->view_mode == ViewMode::Explorer &&
+                GET_X_LPARAM(lp) == -1 && GET_Y_LPARAM(lp) == -1) {
+                HWND src = reinterpret_cast<HWND>(wp);
+                if (src == app->tv_exp_tree) {
+                    HTREEITEM sel = TreeView_GetSelection(app->tv_exp_tree);
+                    if (sel) {
+                        RECT rc{};
+                        if (TreeView_GetItemRect(app->tv_exp_tree, sel, &rc, TRUE)) {
+                            POINT pt{rc.left + 8, rc.bottom};
+                            ClientToScreen(app->tv_exp_tree, &pt);
+                            app->show_explorer_context_menu(pt, true, sel);
+                            return 0;
+                        }
+                    }
+                } else if (src == app->lv_exp_files) {
+                    int sel = ListView_GetNextItem(app->lv_exp_files, -1, LVNI_SELECTED);
+                    if (sel >= 0) {
+                        RECT rc{};
+                        if (ListView_GetItemRect(app->lv_exp_files, sel, &rc, LVIR_BOUNDS)) {
+                            POINT pt{rc.left + 16, rc.bottom};
+                            ClientToScreen(app->lv_exp_files, &pt);
+                            app->show_explorer_context_menu(pt, false, nullptr);
+                            return 0;
+                        }
+                    }
+                }
+            }
+            break;
+
         case WM_CLOSE:
             if (app && !app->allow_exit && app->tray_added) {
                 ShowWindow(hwnd, SW_HIDE);
@@ -2293,6 +3160,18 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 if (app->tray_added) Shell_NotifyIconW(NIM_DELETE, &app->nid);
                 if (app->scheduler_thread.joinable()) app->scheduler_thread.join();
+                if (app->exp_tree_icons) {
+                    ImageList_Destroy(app->exp_tree_icons);
+                    app->exp_tree_icons = nullptr;
+                }
+                if (app->lv_row_28) {
+                    ImageList_Destroy(app->lv_row_28);
+                    app->lv_row_28 = nullptr;
+                }
+                if (app->lv_row_24) {
+                    ImageList_Destroy(app->lv_row_24);
+                    app->lv_row_24 = nullptr;
+                }
             }
             PostQuitMessage(0);
             return 0;
@@ -2347,7 +3226,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     }
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
 
     ULONG_PTR gdiplus_token = 0;
@@ -2355,6 +3234,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     Gdiplus::GdiplusStartup(&gdiplus_token, &gdiplus_input, nullptr);
 
     WNDCLASSEXW wc{sizeof(wc)};
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = main_wnd_proc;
     wc.hInstance = hinst;
     wc.hIcon = static_cast<HICON>(LoadImageW(hinst, MAKEINTRESOURCEW(IDI_AONI_APP), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
@@ -2368,10 +3248,16 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     MainApp app;
     app.icon_app = wc.hIcon;
     app.icon_small = wc.hIconSm ? wc.hIconSm : wc.hIcon;
-    app.font_ui = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    app.font_bold = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    app.font_brand = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    app.font_mono = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
+    const wchar_t* ui_face = aoni::gui::pick_font_face(L"Segoe UI Variable Text", L"Segoe UI");
+    const wchar_t* small_face = aoni::gui::pick_font_face(L"Segoe UI Variable Small", L"Segoe UI");
+    const wchar_t* disp_face = aoni::gui::pick_font_face(L"Segoe UI Variable Display", L"Segoe UI");
+    const wchar_t* mono_face = aoni::gui::pick_font_face(L"Cascadia Mono", L"Consolas");
+    app.font_ui = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, ui_face);
+    app.font_bold = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, ui_face);
+    app.font_brand = CreateFontW(-16, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, disp_face);
+    app.font_mono = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, mono_face);
+    app.font_tb = CreateFontW(-11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, small_face);
+    app.font_tb_bold = CreateFontW(-11, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, small_face);
 
     app.hwnd = CreateWindowExW(
         0, L"AoniBackupMainWin", L"AoniBackup",
@@ -2393,8 +3279,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.service_running_cached = aoni::is_service_running();
     app.btn_service = make_btn(app.service_running_cached ? L"● Servicio activo" : L"Servicio", ID_BTN_SERVICE, WS_VISIBLE);
     app.autostart_enabled = aoni::gui::get_autostart();
-    app.btn_autostart = make_btn(app.autostart_enabled ? L"☑ Inicio automático" : L"☐ Inicio automático", ID_BTN_AUTOSTART, WS_VISIBLE);
-    app.btn_theme = make_btn(L"Oscuro", ID_BTN_THEME, WS_VISIBLE);
+    app.btn_options = make_btn(L"", ID_BTN_OPTIONS, WS_VISIBLE);
 
     // 2. Left Dark Sidebar Navigation
     app.btn_nav_dash = make_btn(L"Panel de tareas", ID_BTN_NAV_DASH, WS_VISIBLE);
@@ -2418,19 +3303,23 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     SendMessageW(app.progress_bar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
 
     // 4. Dashboard Action Bar + Search
-    app.btn_task_new = make_btn(L"+ Nueva", ID_BTN_TASK_NEW, WS_VISIBLE);
-    app.btn_task_run = make_btn(L"▶ Respaldar", ID_BTN_TASK_RUN, WS_VISIBLE);
-    app.btn_task_cancel = make_btn(L"■ Cancelar", ID_BTN_TASK_CANCEL, WS_VISIBLE | WS_DISABLED);
+    app.btn_task_new = make_btn(L"Nueva", ID_BTN_TASK_NEW, WS_VISIBLE);
+    app.btn_task_run = make_btn(L"Respaldar", ID_BTN_TASK_RUN, WS_VISIBLE);
+    app.btn_task_cancel = make_btn(L"Cancelar", ID_BTN_TASK_CANCEL, WS_VISIBLE | WS_DISABLED);
     app.btn_task_edit = make_btn(L"Editar", ID_BTN_TASK_EDIT, WS_VISIBLE);
     app.btn_task_dup = make_btn(L"Duplicar", ID_BTN_TASK_DUP, WS_VISIBLE);
     app.btn_task_del = make_btn(L"Eliminar", ID_BTN_TASK_DEL, WS_VISIBLE);
     app.edit_task_search = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_TASK_SEARCH), hinst, nullptr);
     SendMessageW(app.edit_task_search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Buscar tarea u origen..."));
-    app.btn_reset_filter = make_btn(L"Limpiar filtros", ID_BTN_RESET_FILTER, WS_VISIBLE);
+    app.btn_reset_filter = make_btn(L"Limpiar", ID_BTN_RESET_FILTER, WS_VISIBLE);
 
-    // 5. Task Table (status strip + 14-run sparkline)
-    app.lv_tasks = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_TASKS), hinst, nullptr);
-    ListView_SetExtendedListViewStyle(app.lv_tasks, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
+    app.lv_row_28 = ImageList_Create(1, 28, ILC_COLOR32, 1, 1);
+    app.lv_row_24 = ImageList_Create(1, 24, ILC_COLOR32, 1, 1);
+
+    // 5. Task Table (status strip + 14-run sparkline, flat modern rows)
+    app.lv_tasks = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_TASKS), hinst, nullptr);
+    ListView_SetExtendedListViewStyle(app.lv_tasks, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    if (app.lv_row_28) ListView_SetImageList(app.lv_tasks, app.lv_row_28, LVSIL_SMALL);
     lv_add_col(app.lv_tasks, 0, L"Tarea", 185);
     lv_add_col(app.lv_tasks, 1, L"Orígenes", 190);
     lv_add_col(app.lv_tasks, 2, L"Tamaño", 88);
@@ -2440,27 +3329,29 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     lv_add_col(app.lv_tasks, 6, L"Último exitoso", 150);
 
     // 6. Lower Detail / Runs / Logs Split Pane
-    app.edit_task_detail = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_TASK_DETAIL), hinst, nullptr);
-    app.lv_runs = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_RUNS), hinst, nullptr);
+    app.edit_task_detail = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_TASK_DETAIL), hinst, nullptr);
+    app.lv_runs = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_RUNS), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_runs, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    if (app.lv_row_24) ListView_SetImageList(app.lv_runs, app.lv_row_24, LVSIL_SMALL);
     lv_add_col(app.lv_runs, 0, L"Inicio", 140);
     lv_add_col(app.lv_runs, 1, L"Estado", 82);
     lv_add_col(app.lv_runs, 2, L"Resumen", 260);
-    app.edit_run_logs = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_RUN_LOGS), hinst, nullptr);
-    app.btn_save_log = make_btn(L"Guardar log...", ID_BTN_SAVE_LOG, WS_VISIBLE);
+    app.edit_run_logs = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_RUN_LOGS), hinst, nullptr);
+    app.btn_save_log = make_btn(L"Guardar log", ID_BTN_SAVE_LOG, WS_VISIBLE);
 
     // 7. Explorer View
     app.cb_exp_repo = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_CB_EXP_REPO), hinst, nullptr);
     app.btn_exp_refresh = make_btn(L"Actualizar", ID_BTN_EXP_REFRESH);
-    app.btn_exp_newrepo = make_btn(L"+ Nuevo destino", ID_BTN_EXP_NEWREPO);
+    app.btn_exp_newrepo = make_btn(L"Nuevo destino", ID_BTN_EXP_NEWREPO);
     app.btn_exp_diff = make_btn(L"Comparar", ID_BTN_EXP_DIFF);
     app.btn_exp_mount = make_btn(L"Montar", ID_BTN_EXP_MOUNT);
-    app.btn_exp_open = make_btn(L"Abrir archivo", ID_BTN_EXP_OPEN);
-    app.btn_exp_restore_sel = make_btn(L"Restaurar selección", ID_BTN_EXP_RESTORE_SEL);
-    app.btn_exp_restore_all = make_btn(L"Restaurar snapshot", ID_BTN_EXP_RESTORE_ALL);
+    app.btn_exp_open = make_btn(L"Abrir", ID_BTN_EXP_OPEN);
+    app.btn_exp_restore_sel = make_btn(L"Restaurar", ID_BTN_EXP_RESTORE_SEL);
+    app.btn_exp_restore_all = make_btn(L"Restaurar todo", ID_BTN_EXP_RESTORE_ALL);
 
-    app.lv_exp_snaps = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_EXP_SNAPS), hinst, nullptr);
+    app.lv_exp_snaps = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_EXP_SNAPS), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_exp_snaps, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    if (app.lv_row_24) ListView_SetImageList(app.lv_exp_snaps, app.lv_row_24, LVSIL_SMALL);
     lv_add_col(app.lv_exp_snaps, 0, L"Fecha", 125);
     lv_add_col(app.lv_exp_snaps, 1, L"Tarea", 70);
     lv_add_col(app.lv_exp_snaps, 2, L"Arch", 42);
@@ -2469,23 +3360,47 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.edit_exp_search = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_EXP_SEARCH), hinst, nullptr);
     SendMessageW(app.edit_exp_search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Buscar archivo o carpeta (Ctrl+F · doble clic para abrir)..."));
 
-    app.lv_exp_files = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_OWNERDATA, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_EXP_FILES), hinst, nullptr);
+    app.lv_exp_files = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_OWNERDATA, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_EXP_FILES), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_exp_files, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    if (app.lv_row_24) ListView_SetImageList(app.lv_exp_files, app.lv_row_24, LVSIL_SMALL);
     lv_add_col(app.lv_exp_files, 0, L"Ruta", 320);
     lv_add_col(app.lv_exp_files, 1, L"Tamaño", 85);
 
-    app.edit_exp_preview = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_EXP_PREVIEW), hinst, nullptr);
+    app.tv_exp_tree = CreateWindowExW(
+        0, WC_TREEVIEWW, L"",
+        WS_CHILD | WS_BORDER | TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS | TVS_FULLROWSELECT,
+        0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_TV_EXP_TREE), hinst, nullptr);
+    TreeView_SetItemHeight(app.tv_exp_tree, 24);
+    app.exp_tree_icons = ImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK, 4, 1);
+    if (app.exp_tree_icons) {
+        const SHSTOCKICONID stock_ids[4] = {
+            SIID_DRIVEFIXED, SIID_FOLDER, SIID_FOLDEROPEN, SIID_DOCNOASSOC
+        };
+        for (SHSTOCKICONID sid : stock_ids) {
+            SHSTOCKICONINFO sii{sizeof(sii)};
+            if (SUCCEEDED(SHGetStockIconInfo(sid, SHGSI_ICON | SHGSI_SMALLICON, &sii)) && sii.hIcon) {
+                ImageList_AddIcon(app.exp_tree_icons, sii.hIcon);
+                DestroyIcon(sii.hIcon);
+            } else {
+                ImageList_AddIcon(app.exp_tree_icons, LoadIconW(nullptr, IDI_APPLICATION));
+            }
+        }
+        TreeView_SetImageList(app.tv_exp_tree, app.exp_tree_icons, TVSIL_NORMAL);
+    }
+
+    app.edit_exp_preview = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_BORDER | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_EDIT_EXP_PREVIEW), hinst, nullptr);
 
     // 8. Destinations View
-    app.btn_dest_new = make_btn(L"+ Nuevo destino", ID_BTN_DEST_NEW);
-    app.btn_dest_check = make_btn(L"Verificar integridad", ID_BTN_DEST_CHECK);
-    app.btn_dest_check_sample = make_btn(L"Verificar 10% (datos)", ID_BTN_DEST_CHECK_SAMPLE);
+    app.btn_dest_new = make_btn(L"Nuevo destino", ID_BTN_DEST_NEW);
+    app.btn_dest_check = make_btn(L"Integridad", ID_BTN_DEST_CHECK);
+    app.btn_dest_check_sample = make_btn(L"Verificar 10%", ID_BTN_DEST_CHECK_SAMPLE);
     app.btn_dest_compact = make_btn(L"Compactar", ID_BTN_DEST_COMPACT);
     app.btn_dest_del = make_btn(L"Quitar", ID_BTN_DEST_DEL);
-    app.btn_dest_key = make_btn(L"Ver Recovery Key", ID_BTN_DEST_KEY);
-    app.btn_dest_net = make_btn(L"Usuario de red", ID_BTN_DEST_NET);
-    app.lv_dests = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_DESTS), hinst, nullptr);
+    app.btn_dest_key = make_btn(L"Recovery Key", ID_BTN_DEST_KEY);
+    app.btn_dest_net = make_btn(L"Usuario red", ID_BTN_DEST_NET);
+    app.lv_dests = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_DESTS), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_dests, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    if (app.lv_row_28) ListView_SetImageList(app.lv_dests, app.lv_row_28, LVSIL_SMALL);
     lv_add_col(app.lv_dests, 0, L"Nombre", 150);
     lv_add_col(app.lv_dests, 1, L"Ubicación", 320);
     lv_add_col(app.lv_dests, 2, L"Protección", 165);
@@ -2499,9 +3414,61 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     }, reinterpret_cast<LPARAM>(app.font_ui));
     SendMessageW(app.edit_exp_preview, WM_SETFONT, reinterpret_cast<WPARAM>(app.font_mono), TRUE);
     SendMessageW(app.edit_run_logs, WM_SETFONT, reinterpret_cast<WPARAM>(app.font_mono), TRUE);
+    for (HWND ed : {app.edit_task_detail, app.edit_run_logs, app.edit_exp_preview, app.edit_task_search, app.edit_exp_search}) {
+        if (ed) SendMessageW(ed, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
+    }
+
+    // Native tooltips for icon toolbar buttons
+    app.tooltip_hwnd = CreateWindowExW(
+        WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+        app.hwnd, nullptr, hinst, nullptr);
+    if (app.tooltip_hwnd) {
+        SendMessageW(app.tooltip_hwnd, TTM_SETMAXTIPWIDTH, 0, 280);
+        auto add_tip = [&](HWND ctrl, const wchar_t* tip) {
+            if (!ctrl) return;
+            TOOLINFOW ti{sizeof(ti)};
+            ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+            ti.hwnd = app.hwnd;
+            ti.uId = reinterpret_cast<UINT_PTR>(ctrl);
+            ti.lpszText = const_cast<LPWSTR>(tip);
+            SendMessageW(app.tooltip_hwnd, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+        };
+        add_tip(app.btn_task_new, L"Crear una nueva tarea de respaldo");
+        add_tip(app.btn_task_run, L"Ejecutar respaldo de la tarea seleccionada");
+        add_tip(app.btn_task_cancel, L"Cancelar la ejecución en curso");
+        add_tip(app.btn_task_edit, L"Editar la tarea seleccionada");
+        add_tip(app.btn_task_dup, L"Duplicar la tarea seleccionada");
+        add_tip(app.btn_task_del, L"Eliminar la tarea seleccionada");
+        add_tip(app.btn_reset_filter, L"Limpiar búsqueda y filtros activos");
+        add_tip(app.btn_save_log, L"Guardar el log de ejecución en un archivo de texto");
+
+        add_tip(app.btn_exp_refresh, L"Actualizar lista de snapshots del destino");
+        add_tip(app.btn_exp_newrepo, L"Agregar o abrir un destino de respaldo");
+        add_tip(app.btn_exp_diff, L"Comparar cambios con el snapshot anterior");
+        add_tip(app.btn_exp_mount, L"Montar o desmontar snapshot como unidad virtual de solo lectura");
+        add_tip(app.btn_exp_open, L"Abrir el archivo seleccionado sin extraer todo el backup");
+        add_tip(app.btn_exp_restore_sel, L"Restaurar el archivo o carpeta seleccionada");
+        add_tip(app.btn_exp_restore_all, L"Restaurar el snapshot completo");
+
+        add_tip(app.btn_dest_new, L"Crear o registrar un nuevo destino de respaldo");
+        add_tip(app.btn_dest_check, L"Verificar integridad estructural del destino");
+        add_tip(app.btn_dest_check_sample, L"Verificar integridad leyendo un 10% de los datos");
+        add_tip(app.btn_dest_compact, L"Compactar y liberar espacio no utilizado en el destino");
+        add_tip(app.btn_dest_key, L"Ver o copiar la Recovery Key del destino");
+        add_tip(app.btn_dest_net, L"Configurar credenciales de usuario de red (SMB)");
+        add_tip(app.btn_dest_del, L"Quitar destino de la lista (no borra los archivos)");
+
+        add_tip(app.btn_service, L"Ver estado o configurar el Servicio de Windows");
+        add_tip(app.btn_options, L"Opciones (tema, inicio automático e interfaz)");
+    }
 
     app.sync_tray();
     app.apply_theme(aoni::gui::get_dark_mode());
+    auto [saved_snap_w, saved_prev_w] = aoni::gui::get_explorer_pane_widths();
+    app.exp_snap_w_pref = saved_snap_w;
+    app.exp_prev_w_pref = saved_prev_w;
     app.reload_db();
     app.set_view_mode(ViewMode::Dashboard);
 
