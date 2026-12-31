@@ -126,6 +126,7 @@ add_executable(aoni_tests
     tests/test_monitor.cpp
     tests/test_autostart.cpp
     tests/test_modeswitch.cpp
+    tests/test_unattended.cpp
 )
 target_include_directories(aoni_tests PRIVATE tests)
 target_compile_definitions(aoni_tests PRIVATE AONI_SOURCE_DIR="${CMAKE_SOURCE_DIR}")

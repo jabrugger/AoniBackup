@@ -374,16 +374,27 @@ EngineExecResult run_engine_raw(
     std::atomic<bool>* cancel_flag = nullptr,
     const std::string& from_password = "",
     const std::function<void()>& release_other_locks = nullptr) {
-    auto res = run_engine_once(repo_path, password, args, on_stdout_chunk, cancel_flag, from_password);
+    auto release = [&]() {
+        try { release_stale_locks(repo_path, password); } catch (const std::exception&) {}
+        if (release_other_locks) release_other_locks();
+    };
+    auto run = [&](const std::vector<std::string>& a) {
+        try {
+            return run_engine_once(repo_path, password, a, on_stdout_chunk, cancel_flag, from_password);
+        } catch (const BackupCancelledError&) {
+            // The killed process left its lock, and other computers cannot tell that it is stale.
+            release();
+            throw;
+        }
+    };
+    auto res = run(args);
     if (res.exit_code != ENGINE_EXIT_LOCKED) return res;
-
-    try { release_stale_locks(repo_path, password); } catch (const std::exception&) {}
-    if (release_other_locks) release_other_locks();
+    release();
 
     // Only cancellable commands may wait long for another computer.
     std::vector<std::string> retry = {"--retry-lock", cancel_flag ? "10m" : "1m"};
     retry.insert(retry.end(), args.begin(), args.end());
-    return run_engine_once(repo_path, password, retry, on_stdout_chunk, cancel_flag, from_password);
+    return run(retry);
 }
 
 std::string engine_error(const std::string& prefix, const EngineExecResult& res) {
@@ -791,7 +802,8 @@ fs::path AoniRepo::engine_exe_path() {
         "No se encontró el motor de backup (restic.exe) junto a la aplicación ni en PATH.");
 }
 
-void AoniRepo::init(const std::string& repo_path, const std::string& password, int zstd_level) {
+void AoniRepo::init(
+    const std::string& repo_path, const std::string& password, int zstd_level, const AoniRepo* same_chunks_as) {
     (void)zstd_level;
     fs::path root(utf8_to_wide(repo_path));
     std::error_code ec;
@@ -800,7 +812,16 @@ void AoniRepo::init(const std::string& repo_path, const std::string& password, i
     }
     fs::create_directories(root, ec);
 
-    auto res = run_engine_raw(repo_path, password, {"init", "--repository-version", "2"});
+    std::vector<std::string> args = {"init", "--repository-version", "2"};
+    if (same_chunks_as) {
+        args.insert(args.end(), {"--copy-chunker-params", "--from-repo", same_chunks_as->repo_path_});
+    }
+    auto res = run_engine_raw(
+        repo_path, password, args, nullptr, nullptr, same_chunks_as ? same_chunks_as->password_ : "",
+        [&]() {
+            if (!same_chunks_as) return;
+            try { same_chunks_as->unlock_stale_locks(); } catch (const std::exception&) {}
+        });
     if (res.exit_code != 0) {
         throw std::runtime_error(
             "No se pudo inicializar el repositorio: " +
@@ -837,6 +858,7 @@ std::unique_ptr<AoniRepo> AoniRepo::open(const std::string& repo_path, const std
     auto repo = std::make_unique<AoniRepo>();
     repo->repo_path_ = repo_path;
     repo->repo_id_ = cfg.value("id", "");
+    repo->chunker_polynomial_ = cfg.value("chunker_polynomial", "");
     repo->password_ = password;
     repo->zstd_level_ = std::clamp(zstd_level, 0, 22);
     repo->append_only_ = read_policy_append_only(repo_path);
@@ -1019,14 +1041,7 @@ BackupReport AoniRepo::backup(
         }
     };
 
-    EngineExecResult res;
-    try {
-        res = run_engine_lines(repo_path_, password_, args, handle_line, cancel_flag);
-    } catch (const BackupCancelledError&) {
-        // Release stale locks left by TerminateProcess (uses `unlock`, never `--remove-all`).
-        try { unlock_stale_locks(); } catch (...) {}
-        throw;
-    }
+    auto res = run_engine_lines(repo_path_, password_, args, handle_line, cancel_flag);
 
     // restic emits JSON error events on stderr during backup.
     if (!res.stderr_data.empty()) {
@@ -1055,8 +1070,13 @@ BackupReport AoniRepo::backup(
         report.files_failed = std::max<uint64_t>(1, error_events);
         // CRITICAL: Always tag partial snapshots on disk so retention never treats them as clean!
         // `restic tag` replaces the snapshot and produces a NEW snapshot ID; capture it before reading tree_id.
-        if (std::find(tags.begin(), tags.end(), "partial") == tags.end())
-            report.snapshot_id = change_snapshot_tag(report.snapshot_id, "partial", true);
+        if (std::find(tags.begin(), tags.end(), "partial") == tags.end()) {
+            try {
+                report.snapshot_id = change_snapshot_tag(report.snapshot_id, "partial", true);
+            } catch (const std::exception& ex) {
+                report.tag_error = ex.what(); // the data is safe: the caller remembers it is partial
+            }
+        }
     }
 
     // Fetch exact Merkle tree ID from snapshot metadata.
@@ -1416,18 +1436,24 @@ bool AoniRepo::snapshots_have_same_content(
     return saw_stats ? stats_clean : true;
 }
 
-size_t AoniRepo::delete_snapshots_and_prune(const std::vector<std::string>& snapshot_ids) {
+size_t AoniRepo::delete_snapshots_and_prune(
+    const std::vector<std::string>& snapshot_ids, std::atomic<bool>* cancel_flag) {
     if (snapshot_ids.empty()) return 0;
     if (append_only_) {
         throw std::runtime_error("Repository is in append-only mode: destructive operations are disabled.");
     }
 
-    std::vector<std::string> args = {"forget", "--prune"};
-    for (const auto& sid : snapshot_ids) args.push_back(sid);
-
-    auto res = run_engine_raw(repo_path_, password_, args);
-    if (res.exit_code != 0) {
-        throw std::runtime_error(engine_error("Error eliminando/purgando snapshots", res));
+    // In batches, because a Windows command line holds about 500 ids. Only the last one reclaims space.
+    constexpr size_t BATCH = 200;
+    for (size_t start = 0; start < snapshot_ids.size(); start += BATCH) {
+        const size_t end = std::min(start + BATCH, snapshot_ids.size());
+        std::vector<std::string> args = {"forget"};
+        if (end == snapshot_ids.size()) args.push_back("--prune");
+        args.insert(args.end(), snapshot_ids.begin() + start, snapshot_ids.begin() + end);
+        auto res = run_engine_raw(repo_path_, password_, args, nullptr, cancel_flag);
+        if (res.exit_code != 0) {
+            throw std::runtime_error(engine_error("Error eliminando/purgando snapshots", res));
+        }
     }
     return snapshot_ids.size();
 }
@@ -1461,7 +1487,7 @@ CompactReport AoniRepo::compact(double min_dead_ratio) {
     return rep;
 }
 
-CheckReport AoniRepo::check(bool read_data, int sample_percent) const {
+CheckReport AoniRepo::check(bool read_data, int sample_percent, std::atomic<bool>* cancel_flag) const {
     auto start_tp = std::chrono::steady_clock::now();
     std::vector<std::string> args = {"check"};
     int pct = std::clamp(sample_percent, 1, 100);
@@ -1473,7 +1499,7 @@ CheckReport AoniRepo::check(bool read_data, int sample_percent) const {
         }
     }
 
-    auto res = run_engine_raw(repo_path_, password_, args);
+    auto res = run_engine_raw(repo_path_, password_, args, nullptr, cancel_flag);
     CheckReport rep;
     rep.read_data = read_data;
     rep.ok = (res.exit_code == 0);
@@ -1523,12 +1549,13 @@ void AoniRepo::copy_snapshot_from(
     }
 }
 
-CheckReport AoniRepo::check_data_part(int part, int total) const {
+CheckReport AoniRepo::check_data_part(int part, int total, std::atomic<bool>* cancel_flag) const {
     if (total < 1 || part < 1 || part > total) throw std::invalid_argument("Parte de verificación inválida");
     auto start_tp = std::chrono::steady_clock::now();
     auto res = run_engine_raw(
         repo_path_, password_,
-        {"check", "--read-data-subset=" + std::to_string(part) + "/" + std::to_string(total)});
+        {"check", "--read-data-subset=" + std::to_string(part) + "/" + std::to_string(total)},
+        nullptr, cancel_flag);
     CheckReport rep;
     rep.read_data = true;
     rep.ok = (res.exit_code == 0);

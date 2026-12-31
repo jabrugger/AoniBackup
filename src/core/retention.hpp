@@ -23,6 +23,7 @@ struct RetentionPlan {
     std::vector<std::string> keep_ids;
     std::vector<std::string> delete_ids;
     std::vector<std::string> monthly_distinct_ids;
+    std::vector<std::string> monthly_unverified_ids; // months since the last verified snapshot
     std::vector<std::string> daily_window_ids;
     std::optional<std::string> skipped_reason;
 };

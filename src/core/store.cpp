@@ -30,6 +30,11 @@ struct Stmt {
     void bind_text(int idx, const std::string& v) {
         sqlite3_bind_text(s, idx, v.c_str(), static_cast<int>(v.size()), SQLITE_TRANSIENT);
     }
+    void run(const char* what) {
+        if (sqlite3_step(s) != SQLITE_DONE) {
+            throw std::runtime_error(std::string(what) + " failed: " + sqlite3_errmsg(sqlite3_db_handle(s)));
+        }
+    }
     void bind_int64(int idx, int64_t v) { sqlite3_bind_int64(s, idx, v); }
     void bind_null(int idx) { sqlite3_bind_null(s, idx); }
     std::string col_text(int idx) const {
@@ -445,7 +450,7 @@ std::optional<RepositoryConfig> Store::get_repository(const std::string& id_or_n
 bool Store::delete_repository(const std::string& id) {
     Stmt st(db_, "DELETE FROM repositories WHERE id=?1");
     st.bind_text(1, id);
-    sqlite3_step(st.s);
+    st.run("delete_repository");
     return sqlite3_changes(db_) > 0;
 }
 
@@ -467,13 +472,18 @@ void Store::upsert_task(const TaskConfig& t) {
     }
 }
 
-std::vector<TaskConfig> Store::list_tasks() const {
-    Stmt st(db_, "SELECT config_json FROM tasks ORDER BY name ASC");
+std::vector<TaskConfig> Store::list_tasks(std::vector<BrokenTask>* broken) const {
+    Stmt st(db_, "SELECT config_json, id, name, enabled FROM tasks ORDER BY name ASC");
     std::vector<TaskConfig> out;
-    while (sqlite3_step(st.s) == SQLITE_ROW) {
-        auto j = nlohmann::json::parse(st.col_text(0));
-        out.push_back(from_json_task(j));
+    int rc = SQLITE_ROW;
+    while ((rc = sqlite3_step(st.s)) == SQLITE_ROW) {
+        try {
+            out.push_back(from_json_task(nlohmann::json::parse(st.col_text(0))));
+        } catch (const std::exception& ex) {
+            if (broken) broken->push_back({st.col_text(1), st.col_text(2), sqlite3_column_int(st.s, 3) != 0, ex.what()});
+        }
     }
+    if (rc != SQLITE_DONE) throw std::runtime_error(std::string("list_tasks failed: ") + sqlite3_errmsg(db_));
     return out;
 }
 
@@ -487,7 +497,7 @@ std::optional<TaskConfig> Store::get_task(const std::string& id_or_name) const {
 bool Store::delete_task(const std::string& id) {
     Stmt st(db_, "DELETE FROM tasks WHERE id=?1");
     st.bind_text(1, id);
-    sqlite3_step(st.s);
+    st.run("delete_task");
     return sqlite3_changes(db_) > 0;
 }
 
@@ -520,7 +530,15 @@ void Store::update_run(const TaskRunRecord& run) {
     st.bind_text(3, run_status_str(run.status));
     st.bind_text(4, arr.dump());
     if (run.summary) st.bind_text(5, *run.summary); else st.bind_null(5);
-    sqlite3_step(st.s);
+    st.run("update_run");
+}
+
+size_t Store::fail_interrupted_runs(const std::string& reason) {
+    Stmt st(db_, "UPDATE task_runs SET status='failed', finished_at=?1, summary=?2 WHERE status='running'");
+    st.bind_text(1, now_utc_iso());
+    st.bind_text(2, reason);
+    st.run("fail_interrupted_runs");
+    return static_cast<size_t>(sqlite3_changes(db_));
 }
 
 std::vector<TaskRunRecord> Store::list_runs(const std::string& task_id, int limit) const {
@@ -560,7 +578,7 @@ void Store::append_log(const std::string& run_id, const std::string& level, cons
     st.bind_text(2, now_utc_iso());
     st.bind_text(3, level);
     st.bind_text(4, message);
-    sqlite3_step(st.s);
+    st.run("append_log");
 }
 
 std::vector<LogEntry> Store::list_logs(const std::string& run_id) const {
@@ -594,7 +612,7 @@ void Store::set_setting(const std::string& key, const std::string& value) {
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value");
     st.bind_text(1, key);
     st.bind_text(2, value);
-    sqlite3_step(st.s);
+    st.run("set_setting");
 }
 
 ConfigExportBundle Store::export_config() const {

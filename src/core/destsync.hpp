@@ -25,6 +25,7 @@ size_t sync_pending_destinations(
     Store& store, CredentialStore& creds, const std::string& task_id,
     std::atomic<bool>* cancel_flag = nullptr);
 
+/// Goes through every task even if one fails, then throws with what failed.
 size_t sync_all_pending(Store& store, CredentialStore& creds, std::atomic<bool>* cancel_flag = nullptr);
 
 } // namespace aoni

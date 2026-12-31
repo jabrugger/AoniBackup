@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <ctime>
+#include <iterator>
 
 namespace aoni {
 
@@ -76,6 +77,19 @@ bool schedule_is_due(
         }
     }
     return false;
+}
+
+bool retry_is_due(const ScheduleConfig& schedule, const std::vector<TaskRunRecord>& newest_first, int64_t now_unix) {
+    if (schedule.kind == ScheduleKind::Manual || !schedule.run_if_missed || newest_first.empty()) return false;
+    const int64_t last = newest_first.front().started_unix;
+    size_t failures = 0;
+    for (const auto& run : newest_first) {
+        // Only this series of attempts: yesterday's failures must not use up today's retries.
+        if (run.status != RunStatus::Failed || run.started_unix < last - 12 * 3600) break;
+        ++failures;
+    }
+    if (failures == 0 || failures > std::size(RETRY_DELAYS_MINUTES)) return false;
+    return now_unix >= last + RETRY_DELAYS_MINUTES[failures - 1] * 60LL;
 }
 
 std::optional<int64_t> schedule_next_run(

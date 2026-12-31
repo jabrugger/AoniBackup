@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -102,6 +103,7 @@ public:
     ServiceEngine& operator=(const ServiceEngine&) = delete;
 
     void start();
+    /// Cancels what is running and waits for it to end.
     void stop() noexcept;
 
 private:
@@ -111,13 +113,20 @@ private:
     bool enable_scheduler_ = true;
 
     std::atomic<bool> stop_flag_{false};
-    std::atomic<bool> cancel_active_{false};
     void* stop_event_ = nullptr; // HANDLE without leaking <windows.h>
     std::thread pipe_thread_;
     std::thread sched_thread_;
 
     std::mutex state_mu_;
+    struct ActiveRun {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
+        bool finished = false;
+    };
+    std::unordered_map<std::string, ActiveRun> runs_; // by task id; finished ones wait to be joined
     std::unordered_set<std::string> active_task_ids_;
+    std::unordered_map<std::string, int64_t> not_before_; // tasks that could not even start
+    std::string last_problem_;
     ServiceProgressInfo progress_;
     uint64_t last_finished_seq_ = 0;
     std::string last_finished_msg_;
@@ -133,6 +142,10 @@ private:
     void scheduler_loop();
     std::string handle_request(const std::string& json_line);
     void dispatch_task(const std::string& task_id);
+    void execute_task(const std::string& task_id, std::atomic<bool>& cancel);
+    /// Shows a failure that belongs to no run in the GUI and the tray monitor, once while it lasts.
+    void report_problem(const std::string& subject, const std::string& message);
+    void publish_result(const std::string& task, const std::string& status, const std::string& message); // needs state_mu_
 };
 
 /// Lightweight Named Pipe client used by the desktop GUI and CLI to control the running service.

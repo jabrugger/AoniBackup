@@ -48,10 +48,10 @@
 | `store.hpp/.cpp` | Persistencia SQLite3 (modo WAL, `busy_timeout`, foreign keys) para repositorios, tareas, historial de ejecuciones, logs, ajustes (`app_settings`) y exportación sin secretos con SHA-256; migraciones idempotentes vía `ensure_column`. |
 | `preflight.hpp/.cpp` | Verificaciones previas por destino (accesibilidad, escritura, repositorio inicializado y espacio libre mínimo). |
 | `hooks.hpp/.cpp` | Ejecución de hooks Pre/Post-Backup con timeout y soporte de códigos de salida (`0` OK, `2` Parcial, otro error). |
-| `retention.hpp/.cpp` | Cálculo de retención: días mínimos diarios + *N* versiones mensuales distintas por `tree_id` real. |
+| `retention.hpp/.cpp` | Cálculo de retención: días mínimos diarios + *N* versiones mensuales distintas por `tree_id` real. El snapshot más nuevo nunca se borra, y una tarea que siempre queda parcial conserva además una versión por mes desde la última completa. |
 | `scheduler.hpp/.cpp` | Evaluación de programación (`Manual`, `Daily`, `Weekly` con días ISO 1..7, `Interval` en minutos) y ejecución pendiente opcional (`run_if_missed` / *catch-up*). |
 | `power.hpp/.cpp` | Guardia RAII `KeepAwake` mediante `SetThreadExecutionState`. |
-| `runner.hpp/.cpp` | Orquestador de ejecución de tareas multidestino: hooks pre/post, VSS opcional, aislamiento de fallos por destino, registro de logs, resumen y retención automática. |
+| `runner.hpp/.cpp` | Orquestador de ejecución de tareas multidestino: hooks pre/post, VSS opcional, aislamiento de fallos por destino, registro de logs, resumen y retención automática. Cada destino se verifica y se purga por separado: uno caído o un archivo bloqueado no frenan a los demás; un post-hook fallido sí suspende la purga de todos. `find_due_tasks` decide qué ejecutar en cada ronda del planificador, incluidos los reintentos de tareas fallidas (5 min, 15 min, 1 h y 3 h). |
 | `webdav.hpp/.cpp` | `WebDavMount`: servidor WebDAV RFC 4918 estrictamente solo lectura en `127.0.0.1` (puerto efímero) con árbol `VNode` en memoria y streaming directo de a 2 MiB desde los chunks cifrados. |
 | `importers.hpp/.cpp` | Interfaz extensible `ImportProvider`, `ImporterRegistry` con autodetección por contenido/extensión, lector de archivos con autodetección de encoding (UTF-8, UTF-16 LE/BE BOM, CP_ACP) y parser XML liviano propio. |
 | `service.hpp/.cpp` | Modo **Servicio de Windows** (`AoniBackupService`): ciclo de vida SCM, traspaso de configuración al cambiar de modo, `ServiceEngine` (scheduler + ejecutor + Named Pipe JSON `\\.\pipe\AoniBackupService`) y `ServiceIpcClient`. |

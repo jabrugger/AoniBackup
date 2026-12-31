@@ -30,7 +30,7 @@ std::string quote_arg(const std::string& arg) {
 }
 } // namespace
 
-HookOutcome run_hook(const HookConfig& hook, const HookContext& ctx) {
+HookOutcome run_hook(const HookConfig& hook, const HookContext& ctx, std::atomic<bool>* cancel_flag) {
     auto start_tp = std::chrono::steady_clock::now();
 
     std::string cmdline = quote_arg(hook.command);
@@ -55,15 +55,25 @@ HookOutcome run_hook(const HookConfig& hook, const HookContext& ctx) {
         throw std::runtime_error("CreateProcessW failed for hook '" + hook.command + "' (error " + std::to_string(GetLastError()) + ")");
     }
 
-    DWORD timeout_ms = static_cast<DWORD>(std::min<uint64_t>(hook.timeout_secs * 1000ULL, 0x7FFFFFFFULL));
-    DWORD wait_res = WaitForSingleObject(pi.hProcess, timeout_ms);
+    const uint64_t deadline = GetTickCount64() + std::min<uint64_t>(hook.timeout_secs * 1000ULL, 0x7FFFFFFFULL);
+    DWORD wait_res = WAIT_TIMEOUT;
+    bool cancelled = false;
+    for (;;) {
+        const uint64_t now = GetTickCount64();
+        wait_res = WaitForSingleObject(pi.hProcess, now < deadline ? static_cast<DWORD>(std::min<uint64_t>(deadline - now, 200)) : 0);
+        if (wait_res != WAIT_TIMEOUT || now >= deadline) break;
+        if (cancel_flag && cancel_flag->load()) {
+            cancelled = true;
+            break;
+        }
+    }
 
     HookOutcome out;
     out.command = hook.command;
 
     if (wait_res == WAIT_TIMEOUT) {
         TerminateProcess(pi.hProcess, 1);
-        out.status = HookStatus::TimedOut;
+        out.status = cancelled ? HookStatus::Cancelled : HookStatus::TimedOut;
     } else {
         DWORD code = 1;
         GetExitCodeProcess(pi.hProcess, &code);

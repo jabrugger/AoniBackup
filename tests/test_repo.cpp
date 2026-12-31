@@ -247,12 +247,13 @@ TEST_CASE("multi_destination_e2e") {
     REQUIRE(run2.destination_results[0].status == aoni::RunStatus::Success);
     REQUIRE(run2.destination_results[1].status == aoni::RunStatus::Failed);
     REQUIRE(!fs::exists(repo_b_dir));
-    CHECK(run2.destination_results[0].pruned_snapshots == 0);
+    // The destination that did work is verified and pruned on its own.
+    CHECK(run2.destination_results[0].pruned_snapshots == 1);
     REQUIRE(aoni::pending_syncs(store, task.id).size() == 1);
     CHECK(aoni::pending_syncs(store, task.id)[0].dest_id == repo_b.id);
     auto after_failure = opened_a->list_snapshots(task.id);
-    CHECK(after_failure.size() == 2);
-    CHECK(std::any_of(after_failure.begin(), after_failure.end(), [&](const auto& s) { return s.id == sid; }));
+    REQUIRE(after_failure.size() == 1);
+    CHECK(after_failure[0].id == *run2.destination_results[0].snapshot_id);
     task.repository_ids = {repo_a.id};
     aoni::HookConfig hook;
     hook.command = "C:\\Windows\\System32\\cmd.exe";
@@ -262,7 +263,7 @@ TEST_CASE("multi_destination_e2e") {
     const auto run3 = aoni::run_task(store, creds, task.id);
     CHECK(run3.status == aoni::RunStatus::Partial);
     CHECK(run3.destination_results[0].pruned_snapshots == 0);
-    CHECK(opened_a->list_snapshots(task.id).size() == 3);
+    CHECK(opened_a->list_snapshots(task.id).size() == 2);
     task.post_hooks.clear();
     task.verify_files = {"not-present.txt"};
     store.upsert_task(task);

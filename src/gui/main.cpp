@@ -311,6 +311,7 @@ struct MainApp {
     std::mutex active_mu;
     std::unordered_set<std::string> active_task_ids;
     std::atomic<bool> cancel_active_backup{false};
+    std::string last_problem;
     std::mutex backup_serial_mu;
 
     // Cached repo handles for instant Explorer clicks
@@ -872,9 +873,10 @@ struct MainApp {
 
         {
             std::lock_guard<std::mutex> lk(active_mu);
+            // A task that is being cancelled must stay cancelled when another one is queued.
+            if (active_task_ids.empty()) cancel_active_backup.store(false, std::memory_order_relaxed);
             if (!active_task_ids.insert(task_id).second) return;
         }
-        cancel_active_backup.store(false, std::memory_order_relaxed);
         HWND h = hwnd;
         post_ui(h, [this, scheduled]() {
             refresh_tasks_lv();
@@ -904,11 +906,13 @@ struct MainApp {
                         ? (static_cast<double>(p.bytes_done) / (1024.0 * 1024.0)) / (static_cast<double>(p.elapsed_ms) / 1000.0)
                         : 0.0;
                     std::ostringstream os;
-                    os << "[" << p.destination_name << "] " << pct << "% · "
+                    const bool phase = p.files_total == 0 && p.bytes_total == 0 && !p.current_file.empty();
+                    if (phase) os << "[" << p.destination_name << "] " << p.current_file << "...";
+                    else os << "[" << p.destination_name << "] " << pct << "% · "
                        << p.files_done << "/" << p.files_total << " arch · "
                        << fmt_bytes(p.bytes_done) << "/" << fmt_bytes(p.bytes_total) << " · "
                        << std::fixed << std::setprecision(1) << mibs << " MiB/s";
-                    if (!p.current_file.empty()) {
+                    if (!phase && !p.current_file.empty()) {
                         std::string tail = p.current_file.size() > 48
                             ? "..." + p.current_file.substr(p.current_file.size() - 45)
                             : p.current_file;
@@ -1272,7 +1276,25 @@ struct MainApp {
         tray_added = (Shell_NotifyIconW(NIM_ADD, &nid) == TRUE);
     }
 
+    // A failure that belongs to no run: shown once while it lasts.
+    void report_problem_async(const std::string& message) {
+        post_ui(hwnd, [this, message]() {
+            set_status(message);
+            if (message == last_problem) return;
+            last_problem = message;
+            show_desktop_notification("AoniBackup — problema", message, aoni::RunStatus::Failed);
+        });
+    }
+
     void start_scheduler_loop() {
+        if (!aoni::is_service_installed()) {
+            try {
+                aoni::Store(aoni::Store::default_db_path()).fail_interrupted_runs(aoni::INTERRUPTED_BY_CRASH);
+                reload_db();
+            } catch (const std::exception& ex) {
+                set_status(std::string("Error en la base de datos: ") + ex.what());
+            }
+        }
         scheduler_thread = std::thread([this]() {
             int ticks_since_local_sched = 15;
             HWND h = hwnd;
@@ -1298,10 +1320,12 @@ struct MainApp {
                         if (snap->progress.running) {
                             const auto& p = snap->progress;
                             std::ostringstream os;
-                            os << "[Servicio · " << p.destination_name << "] " << p.pct << "% · "
+                            const bool phase = p.files_total == 0 && p.bytes_total == 0 && !p.current_file.empty();
+                            if (phase) os << "[Servicio · " << p.destination_name << "] " << p.current_file << "...";
+                            else os << "[Servicio · " << p.destination_name << "] " << p.pct << "% · "
                                << p.files_done << "/" << p.files_total << " arch · "
                                << fmt_bytes(p.bytes_done) << "/" << fmt_bytes(p.bytes_total);
-                            if (!p.current_file.empty()) {
+                            if (!phase && !p.current_file.empty()) {
                                 std::string tail = p.current_file.size() > 42
                                     ? "..." + p.current_file.substr(p.current_file.size() - 39)
                                     : p.current_file;
@@ -1359,10 +1383,15 @@ struct MainApp {
                     ++busy_operations;
                     std::thread([this]() {
                         try {
-                            aoni::Store store(aoni::Store::default_db_path());
-                            auto creds = aoni::create_default_credential_store();
-                            aoni::sync_all_pending(store, *creds, &stop_scheduler);
-                        } catch (...) {}
+                            std::unique_lock<std::mutex> serial(backup_serial_mu, std::try_to_lock);
+                            if (serial.owns_lock()) {
+                                aoni::Store store(aoni::Store::default_db_path());
+                                auto creds = aoni::create_default_credential_store();
+                                aoni::sync_all_pending(store, *creds, &stop_scheduler);
+                            }
+                        } catch (const std::exception& ex) {
+                            if (!stop_scheduler) report_problem_async(ex.what());
+                        }
                         --busy_operations;
                         syncing = false;
                     }).detach();
@@ -1371,17 +1400,12 @@ struct MainApp {
                     ticks_since_local_sched = 0;
                     try {
                         aoni::Store store(aoni::Store::default_db_path());
-                        auto all_tasks = store.list_tasks();
-                        int64_t now = aoni::now_unix_secs();
-                        for (const auto& t : all_tasks) {
-                            if (!t.enabled) continue;
-                            auto rlist = store.list_runs(t.id, 1);
-                            std::optional<int64_t> last_u = rlist.empty() ? std::nullopt : std::optional<int64_t>(rlist[0].started_unix);
-                            if (aoni::schedule_is_due(t.schedule, last_u, 0, now)) {
-                                run_task_async(t.id, true);
-                            }
-                        }
-                    } catch (...) {}
+                        const auto pass = aoni::find_due_tasks(store, aoni::now_unix_secs());
+                        for (const auto& p : pass.problems) report_problem_async(p.task + ": " + p.message);
+                        for (const auto& id : pass.due) run_task_async(id, true);
+                    } catch (const std::exception& ex) {
+                        report_problem_async(std::string("Planificador: ") + ex.what());
+                    }
                 }
                 for (int i = 0; i < 2 && !stop_scheduler; ++i) {
                     std::this_thread::sleep_for(std::chrono::seconds(1));

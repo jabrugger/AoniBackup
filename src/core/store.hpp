@@ -12,6 +12,14 @@ struct sqlite3;
 
 namespace aoni {
 
+/// A task whose stored configuration can no longer be read.
+struct BrokenTask {
+    std::string id;
+    std::string name;
+    bool enabled = true;
+    std::string error;
+};
+
 /// SQLite3 WAL-backed persistence for repositories, tasks, run history, and logs.
 class Store {
 public:
@@ -38,12 +46,15 @@ public:
     bool delete_repository(const std::string& id);
 
     void upsert_task(const TaskConfig& task);
-    std::vector<TaskConfig> list_tasks() const;
+    /// One unreadable task does not hide the others: it is left out and reported in `broken`.
+    std::vector<TaskConfig> list_tasks(std::vector<BrokenTask>* broken = nullptr) const;
     std::optional<TaskConfig> get_task(const std::string& id_or_name) const;
     bool delete_task(const std::string& id);
 
     void create_run(const TaskRunRecord& run);
     void update_run(const TaskRunRecord& run);
+    /// Runs still "running" when the engine starts were cut short (power loss, crash). Returns how many.
+    size_t fail_interrupted_runs(const std::string& reason);
     std::vector<TaskRunRecord> list_runs(const std::string& task_id = "", int limit = 50) const;
 
     void append_log(const std::string& run_id, const std::string& level, const std::string& message);

@@ -193,11 +193,8 @@ var
   ResultCode: Integer;
 begin
   { Stop Windows Service if running so binaries can be replaced or removed cleanly }
-  if Exec(ExpandConstant('{sys}\sc.exe'), 'stop AoniBackupService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-  begin
-    if ResultCode = 0 then
-      Sleep(1500);
-  end;
+  { "net stop" waits until the service has really ended, a running backup included; "sc stop" does not }
+  Exec(ExpandConstant('{sys}\net.exe'), 'stop AoniBackupService /y', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
   { Close tray GUI if running (WM_CLOSE only minimizes to tray) }
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
