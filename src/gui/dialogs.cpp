@@ -2,8 +2,11 @@
 #include "core/autostart.hpp"
 #include "core/service.hpp"
 #include "core/crypto.hpp"
+#include "gui/resource.h"
+#include "gui/theme.hpp"
 
 #include <commctrl.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 
 #include <algorithm>
@@ -1946,6 +1949,7 @@ struct OptionsDlgState {
     HWND chk_autostart = nullptr;
     HWND chk_reset_panes = nullptr;
     OptionsDialogResult result;
+    bool dark = false;
     bool accepted = false;
     bool running = true;
 };
@@ -1961,6 +1965,11 @@ LRESULT CALLBACK options_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 st->result.reset_explorer_panes = (SendMessageW(st->chk_reset_panes, BM_GETCHECK, 0, 0) == BST_CHECKED);
                 st->accepted = true;
                 st->running = false;
+                return 0;
+            }
+            if (id == 605 && st) {
+                show_about_dialog(hwnd, st->dark);
+                SetFocus(GetDlgItem(hwnd, 605));
                 return 0;
             }
             if (id == IDCANCEL && st) {
@@ -1997,6 +2006,7 @@ std::optional<OptionsDialogResult> show_options_dialog(
     }
 
     OptionsDlgState st;
+    st.dark = current_dark_mode;
     HWND dlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME, L"AoniOptionsDlg", L"Opciones — AoniBackup",
         WS_POPUP | WS_CAPTION | WS_SYSMENU,
@@ -2032,6 +2042,7 @@ std::optional<OptionsDialogResult> show_options_dialog(
         WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
         28, 222, 410, 22, dlg, reinterpret_cast<HMENU>(604), nullptr, nullptr);
 
+    CreateWindowW(L"BUTTON", L"Acerca de...", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 18, 256, 110, 28, dlg, reinterpret_cast<HMENU>(605), nullptr, nullptr);
     CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 258, 256, 98, 28, dlg, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
     CreateWindowW(L"BUTTON", L"Guardar", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, 366, 256, 98, 28, dlg, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
 
@@ -2041,6 +2052,173 @@ std::optional<OptionsDialogResult> show_options_dialog(
 
     if (!st.accepted) return std::nullopt;
     return st.result;
+}
+
+// ============================================================================
+// Modal: Acerca de
+// ============================================================================
+
+namespace {
+
+constexpr wchar_t ABOUT_URL[] = L"https://ideaworks.com.ar/";
+constexpr int ID_ABOUT_LINK = 701;
+constexpr int ID_ABOUT_NOTICES = 702;
+
+struct AboutState {
+    UiPalette pal{};
+    HBRUSH br_bg = nullptr;
+    HBRUSH br_surface = nullptr;
+    HWND muted = nullptr;
+    bool running = true;
+};
+
+/// Text of an embedded RCDATA resource, with the CRLF line breaks an EDIT control needs.
+std::wstring resource_text(int id) {
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    HRSRC res = FindResourceW(inst, MAKEINTRESOURCEW(id), RT_RCDATA);
+    if (!res) return {};
+    HGLOBAL mem = LoadResource(inst, res);
+    const char* data = mem ? static_cast<const char*>(LockResource(mem)) : nullptr;
+    if (!data) return {};
+    std::string out;
+    for (DWORD i = 0, n = SizeofResource(inst, res); i < n; ++i) {
+        if (data[i] == '\r') continue;
+        if (data[i] == '\n') out += '\r';
+        out += data[i];
+    }
+    return utf8_to_wide(out);
+}
+
+/// A multiline EDIT keeps Tab, Enter and Esc for itself; the read-only notices must let them reach the dialog.
+LRESULT CALLBACK about_notices_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    const LRESULT r = DefSubclassProc(hwnd, msg, wp, lp);
+    return msg == WM_GETDLGCODE ? r & ~(DLGC_WANTALLKEYS | DLGC_WANTTAB | DLGC_HASSETSEL) : r;
+}
+
+LRESULT CALLBACK about_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<AboutState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!st) return DefWindowProcW(hwnd, msg, wp, lp);
+    switch (msg) {
+        case WM_COMMAND:
+            if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL) {
+                st->running = false;
+                return 0;
+            }
+            break;
+        case WM_NOTIFY: {
+            const auto* hdr = reinterpret_cast<const NMHDR*>(lp);
+            if (hdr->idFrom == ID_ABOUT_LINK && (hdr->code == NM_CLICK || hdr->code == NM_RETURN)) {
+                ShellExecuteW(hwnd, L"open", ABOUT_URL, nullptr, nullptr, SW_SHOWNORMAL);
+                return 0;
+            }
+            break;
+        }
+        case WM_ERASEBKGND: {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            FillRect(reinterpret_cast<HDC>(wp), &rc, st->br_bg);
+            return 1;
+        }
+        case WM_CTLCOLORSTATIC: {
+            // Read-only edits also arrive here
+            HDC dc = reinterpret_cast<HDC>(wp);
+            HWND ctrl = reinterpret_cast<HWND>(lp);
+            const bool notices = GetDlgCtrlID(ctrl) == ID_ABOUT_NOTICES;
+            SetTextColor(dc, ctrl == st->muted ? st->pal.muted : st->pal.ink);
+            SetBkColor(dc, notices ? st->pal.surface : st->pal.bg);
+            return reinterpret_cast<LRESULT>(notices ? st->br_surface : st->br_bg);
+        }
+        case WM_CLOSE:
+            st->running = false;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+void show_about_dialog(HWND owner, bool dark) {
+    static bool reg = false;
+    if (!reg) {
+        INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LINK_CLASS};
+        InitCommonControlsEx(&icc);
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = about_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"AoniAboutDlg";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+
+    const UINT dpi = owner ? GetDpiForWindow(owner) : GetDpiForSystem();
+    auto px = [dpi](int v) { return MulDiv(v, static_cast<int>(dpi), 96); };
+
+    AboutState st;
+    st.pal = make_palette(dark);
+    st.br_bg = CreateSolidBrush(st.pal.bg);
+    st.br_surface = CreateSolidBrush(st.pal.surface);
+
+    const wchar_t* face = pick_font_face(L"Segoe UI Variable Text", L"Segoe UI");
+    HFONT font = CreateFontW(-px(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face);
+    HFONT title = CreateFontW(-px(20), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, face);
+
+    constexpr DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    RECT frame{0, 0, px(540), px(432)};
+    AdjustWindowRectExForDpi(&frame, style, FALSE, WS_EX_DLGMODALFRAME, dpi);
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"AoniAboutDlg", L"Acerca de AoniBackup", style,
+        0, 0, frame.right - frame.left, frame.bottom - frame.top,
+        owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
+
+    auto make = [&](const wchar_t* cls, const wchar_t* text, DWORD child_style, int x, int y, int w, int h, int id) {
+        HWND c = CreateWindowExW(
+            0, cls, text, WS_CHILD | WS_VISIBLE | child_style, px(x), px(y), px(w), px(h),
+            dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
+        SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        return c;
+    };
+
+    HWND icon = make(L"STATIC", L"", SS_ICON | SS_REALSIZEIMAGE, 20, 20, 48, 48, -1);
+    HICON app_icon = static_cast<HICON>(LoadImageW(
+        GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_AONI_APP), IMAGE_ICON, px(48), px(48), LR_DEFAULTCOLOR));
+    SendMessageW(icon, STM_SETICON, reinterpret_cast<WPARAM>(app_icon), 0);
+
+    HWND name = make(L"STATIC", L"AoniBackup", 0, 84, 18, 430, 28, -1);
+    SendMessageW(name, WM_SETFONT, reinterpret_cast<WPARAM>(title), TRUE);
+    st.muted = make(L"STATIC", L"Versión " AONI_VERSION, 0, 84, 48, 430, 20, -1);
+
+    make(L"STATIC", L"Jorge Andrés Brugger · ideaworks", 0, 20, 84, 500, 20, -1);
+    HWND link = make(L"SysLink", L"<a>https://ideaworks.com.ar/</a>", WS_TABSTOP, 20, 108, 500, 20, ID_ABOUT_LINK);
+    // Follow the palette: the system link blue is unreadable on the dark background
+    LITEM item{};
+    item.mask = LIF_ITEMINDEX | LIF_STATE;
+    item.state = item.stateMask = LIS_DEFAULTCOLORS;
+    SendMessageW(link, LM_SETITEM, 0, reinterpret_cast<LPARAM>(&item));
+
+    make(L"STATIC", L"Licencia MIT. Incluye componentes de terceros:", 0, 20, 142, 500, 20, -1);
+    const std::wstring notices = resource_text(IDR_AONI_LICENSE) + L"\r\n\r\n" + resource_text(IDR_AONI_THIRD_PARTY);
+    HWND edit = make(L"EDIT", L"", WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_READONLY, 20, 166, 500, 206, ID_ABOUT_NOTICES);
+    SetWindowTextW(edit, notices.c_str());
+    SetWindowSubclass(edit, about_notices_proc, 1, 0);
+
+    HWND close = make(L"BUTTON", L"Cerrar", BS_DEFPUSHBUTTON | WS_TABSTOP, 420, 388, 100, 28, IDOK);
+
+    if (dark) {
+        SetWindowTheme(edit, L"DarkMode_Explorer", nullptr);
+        SetWindowTheme(close, L"DarkMode_Explorer", nullptr);
+    }
+    apply_dwm_window_theme(dlg, dark, st.pal);
+    center_window(dlg, owner);
+    SetFocus(close);
+    run_modal_loop(dlg, owner, st.running);
+
+    if (app_icon) DestroyIcon(app_icon);
+    DeleteObject(font);
+    DeleteObject(title);
+    DeleteObject(st.br_bg);
+    DeleteObject(st.br_surface);
 }
 
 } // namespace aoni::gui

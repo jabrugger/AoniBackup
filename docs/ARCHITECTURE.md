@@ -129,7 +129,7 @@ Formato abierto, auditado, atómico y recuperable incluso fuera de AoniBackup:
   * **Tabla moderna de tareas (`NM_CUSTOMDRAW`):** barra lateral de color por fila (verde/ámbar/rojo/gris), columna visual **Últimas ejecuciones** (14 cuadraditos históricos), tamaño, estado coloreado, errores y último exitoso, más barra de acciones y buscador rápido.
   * **Panel inferior dividido:** detalles e historial de ejecuciones de la tarea seleccionada (izquierda) y visor de logs monoespaciado (derecha).
   * **Vistas `Explorador` y `Destinos`:** barra responsiva con `Montar / ■ Desmontar` WebDAV, `Abrir archivo`, restauración selectiva/completa, verificación de integridad (metadatos o muestreo del 10% de bloques), compactación de packs y alta/baja de destinos.
-* **Atajos de teclado:** `Ctrl+D` (tema Claro/Oscuro), `Ctrl+F` (buscar en Explorador), `Ctrl+N` (nueva tarea / nuevo destino según la vista), `F5` (actualizar).
+* **Atajos de teclado:** `Ctrl+D` (tema Claro/Oscuro), `Ctrl+F` (buscar en Explorador), `Ctrl+N` (nueva tarea / nuevo destino según la vista), `F5` (actualizar), `F1` (Acerca de).
 * **Integración Windows:** icono propio multiresolución, bandeja del sistema (cerrar minimiza al tray), inicio automático con `--minimized` y planificador en segundo plano.
 
 ---

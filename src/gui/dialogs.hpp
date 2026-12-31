@@ -129,4 +129,7 @@ std::optional<OptionsDialogResult> show_options_dialog(
     bool current_autostart,
     bool service_mode);
 
+/// Modal "Acerca de" dialog: name, build version, author, website, license and third-party notices.
+void show_about_dialog(HWND owner, bool dark);
+
 } // namespace aoni::gui
