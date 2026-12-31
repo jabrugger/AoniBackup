@@ -101,6 +101,9 @@ add_executable(AoniBackup WIN32
     src/gui/aoni.rc
     src/gui/AoniBackup.manifest
 )
+# aoni.rc embeds these as RCDATA, which the resource compiler does not report as dependencies
+set_source_files_properties(src/gui/aoni.rc PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/LICENSE;${CMAKE_SOURCE_DIR}/THIRD_PARTY_LICENSES.txt")
 # The version shown in the About dialog comes from project(), never typed by hand
 target_compile_definitions(AoniBackup PRIVATE AONI_VERSION="${PROJECT_VERSION}")
 target_link_libraries(AoniBackup PRIVATE
