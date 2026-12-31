@@ -124,6 +124,7 @@ enum ControlIds : int {
     // Tray menu
     ID_TRAY_SHOW = 2001,
     ID_TRAY_QUIT = 2002,
+    ID_TRAY_ABOUT = 2003,
 
     // Service popup menu
     ID_SVC_INSTALL = 2101,
@@ -2253,6 +2254,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (lp == WM_RBUTTONUP) {
                 HMENU menu = CreatePopupMenu();
                 AppendMenuW(menu, MF_STRING, ID_TRAY_SHOW, L"Abrir AoniBackup");
+                AppendMenuW(menu, MF_STRING, ID_TRAY_ABOUT, L"Acerca de AoniBackup...\tF1");
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
                 AppendMenuW(menu, MF_STRING, ID_TRAY_QUIT, L"Salir de AoniBackup");
                 POINT pt{};
@@ -2508,6 +2510,11 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (id == ID_TRAY_SHOW) {
                 ShowWindow(hwnd, SW_RESTORE);
                 SetForegroundWindow(hwnd);
+            } else if (id == ID_TRAY_ABOUT) {
+                // Disabled means another modal dialog is already open: just bring the app forward
+                ShowWindow(hwnd, IsIconic(hwnd) || !IsWindowVisible(hwnd) ? SW_RESTORE : SW_SHOW);
+                SetForegroundWindow(hwnd);
+                if (IsWindowEnabled(hwnd)) aoni::gui::show_about_dialog(hwnd, app->dark_mode);
             } else if (id == ID_TRAY_QUIT) {
                 app->allow_exit = true;
                 DestroyWindow(hwnd);
@@ -3501,6 +3508,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
             if (ctrl && (msg.wParam == 'N' || msg.wParam == 'n')) {
                 if (app.view_mode == ViewMode::Destinations) SendMessageW(app.hwnd, WM_COMMAND, ID_BTN_DEST_NEW, 0);
                 else SendMessageW(app.hwnd, WM_COMMAND, ID_BTN_TASK_NEW, 0);
+                continue;
+            }
+            if (msg.wParam == VK_F1) {
+                aoni::gui::show_about_dialog(app.hwnd, app.dark_mode);
                 continue;
             }
             if (msg.wParam == VK_F5) {

@@ -101,6 +101,8 @@ add_executable(AoniBackup WIN32
     src/gui/aoni.rc
     src/gui/AoniBackup.manifest
 )
+# The version shown in the About dialog comes from project(), never typed by hand
+target_compile_definitions(AoniBackup PRIVATE AONI_VERSION="${PROJECT_VERSION}")
 target_link_libraries(AoniBackup PRIVATE
     aoni_core
     comctl32

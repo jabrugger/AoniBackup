@@ -1,3 +1,7 @@
 #include "resource.h"
 
 IDI_AONI_APP ICON "../../assets/aoni.ico"
+
+// Embedded so the About dialog always shows the same notices as the repository
+IDR_AONI_LICENSE     RCDATA "../../LICENSE"
+IDR_AONI_THIRD_PARTY RCDATA "../../THIRD_PARTY_LICENSES.txt"
