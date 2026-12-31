@@ -3,12 +3,12 @@
 ; Override version: ISCC.exe /DMyAppVersion=0.2.0 installer\AoniBackup.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.10"
+  #define MyAppVersion "0.2.0-beta"
 #endif
 
 #define MyAppName "AoniBackup"
 #define MyAppPublisher "AoniBackup"
-#define MyAppURL "https://github.com/jabrugger/AoniBackup"
+#define MyAppURL "https://ideaworks.com.ar/software/aonibackup/"
 #define MyAppExeName "AoniBackup.exe"
 #define MyCliExeName "aoni.exe"
 

@@ -2060,7 +2060,7 @@ std::optional<OptionsDialogResult> show_options_dialog(
 
 namespace {
 
-constexpr wchar_t ABOUT_URL[] = L"https://ideaworks.com.ar/";
+constexpr wchar_t ABOUT_URL[] = L"https://ideaworks.com.ar/software/aonibackup/";
 constexpr int ID_ABOUT_LINK = 701;
 constexpr int ID_ABOUT_NOTICES = 702;
 
@@ -2190,7 +2190,7 @@ void show_about_dialog(HWND owner, bool dark) {
     st.muted = make(L"STATIC", L"Versión " AONI_VERSION, 0, 84, 48, 430, 20, -1);
 
     make(L"STATIC", L"Jorge Andrés Brugger · ideaworks", 0, 20, 84, 500, 20, -1);
-    HWND link = make(L"SysLink", L"<a>https://ideaworks.com.ar/</a>", WS_TABSTOP, 20, 108, 500, 20, ID_ABOUT_LINK);
+    HWND link = make(L"SysLink", L"<a>https://ideaworks.com.ar/software/aonibackup/</a>", WS_TABSTOP, 20, 108, 500, 20, ID_ABOUT_LINK);
     // Follow the palette: the system link blue is unreadable on the dark background
     LITEM item{};
     item.mask = LIF_ITEMINDEX | LIF_STATE;

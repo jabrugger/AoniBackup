@@ -1,46 +1,137 @@
-# AoniBackup
+<p align="center">
+  <img src="assets/aoni-256.png" width="112" alt="Icono de AoniBackup">
+</p>
 
-Aplicación de respaldo nativa para Windows (x64), **muy rápida**, **liviana (~2,6 MB)**, **simple de usar**, **confiable** y **segura**, escrita en **C++20 + Win32** bajo licencia **MIT**.
+<h1 align="center">AoniBackup</h1>
 
-## Características principales
+<p align="center">
+  Copias de seguridad cifradas y deduplicadas para Windows, con interfaz nativa y motor <a href="https://github.com/restic/restic">restic</a>.<br>
+  <a href="README.en.md">English</a> · <a href="https://ideaworks.com.ar/software/aonibackup/">Ficha del programa</a> · <a href="CHANGELOG.md">Cambios</a>
+</p>
 
-- **Motor nativo C++20 x64:** pipeline multihilo con progreso en vivo y cancelación, deduplicación por bloques (**FastCDC** + **BLAKE3** SIMD), compresión **Zstandard (`zstd`)** con salto automático de datos incompresibles, y cifrado autenticado **AES-256-GCM** acelerado por hardware vía **Windows CNG (`bcrypt.dll`)**.
-- **Credenciales transparentes:** claves guardadas en **Windows Credential Manager** + generación de **Recovery Key** exportable.
-- **Archivos en uso (VSS nativo):** soporte de **Volume Shadow Copy Service** (`vssapi.lib`) con limpieza RAII y fallback automático con aviso si no se ejecuta como Administrador.
-- **Multidestino con aislamiento de fallos:** discos locales/USB, carpetas de red (SMB/UNC) y unidades/carpetas sincronizadas en la nube, con verificación previa de accesibilidad y espacio libre.
-- **Retención inteligente:** cobertura diaria mínima + *N* versiones mensuales **distintas por cambios reales** (`tree_id` BLAKE3), protegiendo siempre ante ejecuciones parciales o fallidas.
-- **Hooks Pre/Post-Backup:** editor visual y soporte nativo para scripts externos con códigos de salida (`0` OK, `2` Parcial, error).
-- **Exploración sin extraer + Montaje virtual WebDAV:** `ListView` virtual para cientos de miles de archivos, vista previa en memoria (*0 escrituras en disco*), doble clic para abrir archivos efímeros en solo lectura y botón **Montar** (`\\localhost@<puerto>\aoni`, solo lectura, RFC 4918, sin drivers de kernel) para explorar snapshots de esta u otra PC directo en el Explorador de Windows.
-- **Importación extensible de tareas:** autodetección e importación con vista previa desde **Cobian Reflector / Backup 11 Gravity** (`.lst`), **KLS Backup** (`.bkp`/`.kls`/`.kbp`/`.xml`) y **AoniBackup** (`.json`), preparada para sumar otros backupers mediante `ImportProvider`.
-- **Modo dual (App en bandeja o Servicio de Windows):** instalá `AoniBackupService` para correr respaldos sin sesión iniciada y con **VSS automático sin UAC**, compartiendo base de datos (`%ProgramData%\AoniBackup`) y bóveda DPAPI máquina con la GUI vía Named Pipe en vivo.
-- **UI nativa Win32 + GDI+ (Common Controls v6):** barra lateral oscura, 3 tarjetas KPI con gráficos Donut, tabla de tareas con barra de estado e historial visual, panel inferior de detalles/logs, tema **Claro/Oscuro** (`Ctrl+D`), arranque instantáneo (< 20 ms), planificador automático, `KeepAwake`, bandeja del sistema e inicio con Windows.
+> **Estado: Beta (0.2.0-beta).** Respalda y restaura, pero todavía no tiene rodaje en equipos reales y el modo Servicio no se probó de punta a punta. No lo uses como única copia de datos que no puedas perder. Ver [límites](#límites).
 
-## Compilación y tests (Windows x64 + Visual Studio)
+![Panel de tareas con datos de ejemplo](docs/img/panel.png)
+
+## Qué hace
+
+- **Tareas de respaldo** con una o varias carpetas de origen y uno o varios destinos. Programación manual, diaria, semanal o por intervalo, con ejecución de las corridas perdidas y reintentos a los 5 min, 15 min, 1 h y 3 h.
+- **Destinos:** disco local o USB, carpeta de red (SMB/UNC, con usuario y contraseña propios) o una carpeta de nube montada en Windows. Si un destino no está disponible, los demás siguen y la copia pendiente se completa cuando vuelve.
+- **Cifrado y deduplicación** con el formato de repositorio v2 de restic (AES-256, compresión zstd).
+- **Recovery Key** por destino. Es la contraseña del repositorio: sirve para abrir los respaldos desde otra PC, con AoniBackup o con `restic`.
+- **Archivos en uso** mediante instantáneas VSS (requiere modo Servicio o permisos de administrador). Lo que no se pudo leer marca la corrida como parcial.
+- **Retención:** 35 días diarios y 6 versiones mensuales con cambios reales, configurable. La versión más nueva nunca se borra.
+- **Verificación** de cada repositorio antes de purgar, relectura semanal de una cuarta parte de los datos y verificación a pedido.
+- **Explorador** de snapshots con vista previa, comparación entre versiones, restauración total o parcial y montaje de solo lectura (WebDAV local).
+- **Hooks** antes y después del respaldo, notificaciones de Windows y webhook.
+- **Importación** de tareas desde Cobian Reflector / Backup 11, KLS Backup y JSON de AoniBackup.
+- **Dos modos:** aplicación en la bandeja, o servicio de Windows que respalda sin sesión iniciada.
+
+## Capturas
+
+| Explorador de snapshots | Destinos |
+|---|---|
+| ![Explorador](docs/img/explorador.png) | ![Destinos](docs/img/destinos.png) |
+
+<p align="center"><img src="docs/img/restaurar.png" width="440" alt="Diálogo de restauración"></p>
+
+Las capturas usan archivos y nombres inventados.
+
+## Instalación
+
+Requisitos: Windows 10 u 11 de 64 bits.
+
+1. Descargá `AoniBackup-<versión>-Setup.exe` desde [Releases](https://github.com/jabrugger/AoniBackup/releases).
+2. Compará el SHA-256 con el publicado en la release:
 
 ```powershell
-# Compilar en Release:
-.\build.ps1
-
-# Compilar y ejecutar las 11 suites de tests:
-.\build.ps1 -Config Release -RunTests
+Get-FileHash .\AoniBackup-0.2.0-beta-Setup.exe -Algorithm SHA256
 ```
 
-## CLI (`aoni.exe`)
+3. Ejecutalo. El ejecutable no está firmado, así que Windows SmartScreen puede advertirlo.
+4. Elegí el modo. **Servicio de Windows** respalda sin sesión iniciada y usa VSS sin pedir elevación; **Aplicación** corre en la bandeja de tu usuario. Mientras el proyecto esté en Beta, el modo Aplicación es el más probado.
+
+El instalador incluye `restic.exe`; no hace falta instalar nada más.
+
+## Primer respaldo
+
+1. **Destinos → Nuevo destino:** elegí el tipo y la carpeta. Dejá vacío el campo *Recovery Key existente*.
+2. **Guardá la Recovery Key fuera de la PC** (gestor de contraseñas o impresa). Sin la clave y sin este equipo, los respaldos no se pueden descifrar y nadie puede recuperarlos.
+3. **Panel de tareas → Nueva:** carpetas de origen, destinos y horario.
+4. **Respaldar**, y revisá el estado y el log.
+5. **Probá una restauración** antes de darlo por bueno.
+
+## Restaurar
+
+**En la misma PC:** *Explorador* → elegí destino y snapshot → *Restaurar* o *Restaurar todo*. Por defecto no sobrescribe archivos existentes.
+
+**En otra PC, o después de reinstalar:** instalá AoniBackup, *Destinos → Nuevo destino*, apuntá a la carpeta del respaldo, pegá la Recovery Key y restaurá desde el *Explorador*.
+
+**Sin AoniBackup**, con [restic](https://github.com/restic/restic/releases) (pide la Recovery Key como contraseña):
+
+```powershell
+restic -r D:\Backups\AoniBackup snapshots
+```
+
+```powershell
+restic -r D:\Backups\AoniBackup restore latest --target C:\Restaurado
+```
+
+## Dónde guarda las cosas
+
+| | Modo Aplicación | Modo Servicio |
+|---|---|---|
+| Configuración e historial | `%LOCALAPPDATA%\AoniBackup` | `%ProgramData%\AoniBackup` |
+| Claves | Administrador de credenciales de Windows | DPAPI de máquina (solo SYSTEM y Administradores) |
+
+## Límites
+
+- Solo Windows x64. La interfaz está solo en español.
+- Sin S3, SFTP, FTP ni APIs de nube: un destino es una carpeta que Windows pueda abrir. En modo Servicio, las unidades virtuales montadas en la sesión del usuario suelen no verse.
+- No hace imagen de disco ni restauración *bare metal*; respalda carpetas y archivos.
+- La CLI (`aoni.exe`) no respalda ni restaura. Donde pide la contraseña la recibe como argumento, visible en el historial de la consola.
+- El modo *append-only* es una protección local contra borrados accidentales, **no** contra ransomware: quien pueda escribir en el destino puede borrarlo. Mantené una copia desconectada.
+- Ejecutables sin firma digital y sin actualización automática.
+- Pendiente de validar en equipos reales: instalación, actualización y cambio de modo del servicio; VSS; recursos de red; volúmenes grandes.
+- La administración remota descrita en [docs/REMOTE.md](docs/REMOTE.md) es un diseño, no está implementada.
+
+## Compilar desde el código
+
+Requiere Visual Studio con las herramientas de C++ x64 (incluye CMake y Ninja) y conexión a internet en la primera compilación.
+
+```powershell
+./scripts/fetch_engine.ps1
+```
+
+```powershell
+./build.ps1 -Config Release -RunTests
+```
+
+Para armar el instalador con [Inno Setup 7](https://jrsoftware.org/isinfo.php):
+
+```powershell
+& "C:\Program Files\Inno Setup 7\ISCC.exe" installer\AoniBackup.iss
+```
+
+## CLI
 
 ```text
-aoni bench <carpeta_nueva_o_vacia> <source_dir> [zstd_level]
-aoni check <repo_dir> <password> [--read-data]
-aoni import-preview <file>
-aoni service-install [account] [password]
-aoni service-uninstall
-aoni service-start | service-stop | service-status
+aoni bench <carpeta_nueva_o_vacia> <origen> [nivel_zstd]
+aoni check <repo> <contraseña> [--read-data] [--sample <1..100>]
+aoni compact <repo> <contraseña> [porcentaje_minimo]
+aoni append-only <repo> <contraseña> <on|off>
+aoni diff <repo> <contraseña> <snapshot_base> <snapshot_nuevo>
+aoni import-preview <archivo>
+aoni import-discover
+aoni service-install [cuenta] [contraseña]
+aoni service-uninstall | service-start | service-stop | service-status
 ```
 
-## Documentación
+## Más
 
-- [Especificación Técnica y Arquitectura](docs/ARCHITECTURE.md)
-- [Hoja de Ruta (Roadmap)](docs/ROADMAP.md)
+- [Arquitectura](docs/ARCHITECTURE.md) · [Hoja de ruta](docs/ROADMAP.md)
+- [Seguridad](SECURITY.md) · [Cómo contribuir](CONTRIBUTING.md) · [Cambios](CHANGELOG.md)
 
 ## Licencia
 
-[MIT](LICENSE)
+[MIT](LICENSE) © Jorge Andrés Brugger · [ideaworks](https://ideaworks.com.ar/). Componentes de terceros en [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt).
