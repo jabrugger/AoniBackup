@@ -115,4 +115,18 @@ std::optional<NotificationConfig> show_notifications_dialog(
     HFONT font,
     const NotificationConfig& current);
 
+struct OptionsDialogResult {
+    bool dark_mode = false;
+    bool autostart = false;
+    bool reset_explorer_panes = false;
+};
+
+/// Modal options dialog (appearance theme, Windows autostart, and Explorer layout reset).
+std::optional<OptionsDialogResult> show_options_dialog(
+    HWND owner,
+    HFONT font,
+    bool current_dark_mode,
+    bool current_autostart,
+    bool service_mode);
+
 } // namespace aoni::gui

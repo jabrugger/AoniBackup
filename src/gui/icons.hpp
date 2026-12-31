@@ -48,6 +48,7 @@ enum class UiIcon {
     Import,
     Export,
     Bell,
+    Settings,
 };
 
 enum class ToolbarTone {
@@ -398,6 +399,24 @@ inline void draw_ui_icon(
             g.DrawArc(&pen, px(8.2f), py(13.6f), 3.6f * u, 3.4f * u, 0.0f, 180.0f);
             break;
         }
+        case UiIcon::Settings: {
+            // Minimalist gear: center hole + outer ring + 8 rounded radial teeth
+            g.DrawEllipse(&pen, px(7.4f), py(7.4f), 5.2f * u, 5.2f * u);
+            g.DrawEllipse(&pen, px(4.4f), py(4.4f), 11.2f * u, 11.2f * u);
+            constexpr float kPi = 3.14159265f;
+            for (int i = 0; i < 8; ++i) {
+                const float a = static_cast<float>(i) * (kPi * 0.25f);
+                const float ca = std::cosf(a);
+                const float sa = std::sinf(a);
+                g.DrawLine(
+                    &pen,
+                    cx + ca * 5.6f * u,
+                    cy + sa * 5.6f * u,
+                    cx + ca * 7.6f * u,
+                    cy + sa * 7.6f * u);
+            }
+            break;
+        }
     }
 }
 
@@ -634,6 +653,54 @@ inline void paint_sidebar_icon_item(
     txt_rc.right -= 8;
     DrawTextW(dc, text, -1, &txt_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     SelectObject(dc, old_f);
+}
+
+inline void paint_topbar_icon_button(
+    const DRAWITEMSTRUCT& dis,
+    const UiPalette& pal,
+    UiIcon icon) {
+    const RECT rc = dis.rcItem;
+    const int w = rc.right - rc.left;
+    const int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+
+    const bool disabled = (dis.itemState & ODS_DISABLED) != 0;
+    const bool pressed = (dis.itemState & ODS_SELECTED) != 0;
+    const bool hovered = !disabled && is_flat_btn_hovered(dis.hwndItem);
+
+    HDC mem_dc = CreateCompatibleDC(dis.hDC);
+    HBITMAP bmp = CreateCompatibleBitmap(dis.hDC, w, h);
+    HGDIOBJ old_bmp = SelectObject(mem_dc, bmp);
+
+    RECT local{0, 0, w, h};
+    SetDCBrushColor(mem_dc, pal.topbar_bg);
+    FillRect(mem_dc, &local, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+
+    const COLORREF fg = (hovered || pressed) ? pal.topbar_ink : pal.sidebar_muted;
+    const int y_off = (pressed && !disabled) ? 1 : 0;
+
+    {
+        Gdiplus::Graphics g(mem_dc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        if (hovered || pressed) {
+            Gdiplus::GraphicsPath pill;
+            add_rrect(pill, 1.0f, 1.0f, static_cast<Gdiplus::REAL>(w - 2), static_cast<Gdiplus::REAL>(h - 2), 6.0f);
+            Gdiplus::SolidBrush pbr(to_gp_col(pal.sidebar_hover));
+            g.FillPath(&pbr, &pill);
+        }
+        draw_ui_icon(
+            g, icon,
+            static_cast<float>(w) * 0.5f,
+            static_cast<float>(h) * 0.5f + static_cast<float>(y_off),
+            16.0f,
+            to_gp_col(fg),
+            1.6f);
+    }
+
+    BitBlt(dis.hDC, rc.left, rc.top, w, h, mem_dc, 0, 0, SRCCOPY);
+    SelectObject(mem_dc, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(mem_dc);
 }
 
 } // namespace aoni::gui

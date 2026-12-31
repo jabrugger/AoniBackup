@@ -65,6 +65,7 @@ enum ControlIds : int {
     ID_BTN_SERVICE = 1012,
     ID_BTN_AUTOSTART = 1009,
     ID_BTN_THEME = 1010,
+    ID_BTN_OPTIONS = 1014,
 
     // Left dark sidebar navigation
     ID_BTN_NAV_DASH = 1020,
@@ -263,8 +264,7 @@ struct MainApp {
 
     // Top dark header controls
     HWND btn_service = nullptr;
-    HWND btn_autostart = nullptr;
-    HWND btn_theme = nullptr;
+    HWND btn_options = nullptr;
     bool autostart_enabled = false;
     bool service_running_cached = false;
     uint64_t last_svc_seq = 0;
@@ -1368,9 +1368,8 @@ struct MainApp {
         br_surface = CreateSolidBrush(pal.surface);
 
         aoni::gui::apply_dwm_window_theme(hwnd, dark, pal);
-        if (btn_theme) {
-            SetWindowTextW(btn_theme, dark ? L"Claro" : L"Oscuro");
-            InvalidateRect(btn_theme, nullptr, FALSE);
+        if (btn_options) {
+            InvalidateRect(btn_options, nullptr, FALSE);
         }
 
         const wchar_t* lv_theme = dark ? L"DarkMode_Explorer" : L"Explorer";
@@ -1435,11 +1434,29 @@ struct MainApp {
         InvalidateRect(hwnd, nullptr, FALSE);
     }
 
+    int measure_text_px(const wchar_t* text, HFONT font) const {
+        if (!text || !*text || !hwnd) return 0;
+        HDC dc = GetDC(hwnd);
+        if (!dc) return 0;
+        HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, text, static_cast<int>(wcslen(text)), &sz);
+        if (old) SelectObject(dc, old);
+        ReleaseDC(hwnd, dc);
+        return static_cast<int>(sz.cx);
+    }
+
+    int measure_tb_btn_w(HWND btn, bool bold, int min_w = 58) const {
+        if (!btn) return min_w;
+        wchar_t buf[128]{};
+        if (GetWindowTextW(btn, buf, 128) <= 0) return min_w;
+        return std::max(min_w, measure_text_px(buf, bold ? font_tb_bold : font_tb) + 20);
+    }
+
     void layout(int w, int h) {
         // 1. Top dark header bar (right-aligned utilities)
-        MoveWindow(btn_theme, w - 96, 8, 84, 30, TRUE);
-        MoveWindow(btn_autostart, w - 260, 8, 156, 30, TRUE);
-        MoveWindow(btn_service, w - 392, 8, 124, 30, TRUE);
+        MoveWindow(btn_options, w - 42, 8, 30, 30, TRUE);
+        MoveWindow(btn_service, w - 174, 8, 124, 30, TRUE);
 
         // 2. Left dark sidebar navigation
         int sy_nav = TOPBAR_H + 14;
@@ -1471,21 +1488,28 @@ struct MainApp {
         dash_tb_rc = RECT{rx, act_y, rx + rw, act_y + TOOLBAR_H};
         int tb_y = act_y + 3;
         int tb_h = 48;
+        int w_new = measure_tb_btn_w(btn_task_new, true);
+        int w_run = measure_tb_btn_w(btn_task_run, false);
+        int w_can = measure_tb_btn_w(btn_task_cancel, true);
+        int w_edit = measure_tb_btn_w(btn_task_edit, false);
+        int w_dup = measure_tb_btn_w(btn_task_dup, false);
+        int w_del = measure_tb_btn_w(btn_task_del, true);
+        int w_rst = measure_tb_btn_w(btn_reset_filter, false);
+
         int ax = rx + 6;
-        MoveWindow(btn_task_new, ax, tb_y, 62, tb_h, TRUE); ax += 64;
-        MoveWindow(btn_task_run, ax, tb_y, 72, tb_h, TRUE); ax += 74;
-        MoveWindow(btn_task_cancel, ax, tb_y, 68, tb_h, TRUE); ax += 70;
+        MoveWindow(btn_task_new, ax, tb_y, w_new, tb_h, TRUE); ax += w_new + 2;
+        MoveWindow(btn_task_run, ax, tb_y, w_run, tb_h, TRUE); ax += w_run + 2;
+        MoveWindow(btn_task_cancel, ax, tb_y, w_can, tb_h, TRUE); ax += w_can + 2;
         ax += 5;
         dash_tb_div_x = ax;
         ax += 6;
-        MoveWindow(btn_task_edit, ax, tb_y, 60, tb_h, TRUE); ax += 62;
-        MoveWindow(btn_task_dup, ax, tb_y, 64, tb_h, TRUE); ax += 66;
-        MoveWindow(btn_task_del, ax, tb_y, 66, tb_h, TRUE); ax += 68;
+        MoveWindow(btn_task_edit, ax, tb_y, w_edit, tb_h, TRUE); ax += w_edit + 2;
+        MoveWindow(btn_task_dup, ax, tb_y, w_dup, tb_h, TRUE); ax += w_dup + 2;
+        MoveWindow(btn_task_del, ax, tb_y, w_del, tb_h, TRUE); ax += w_del + 2;
 
-        int btn_rst_w = 64;
-        int srch_w = std::clamp(rw - (ax - rx) - btn_rst_w - 22, 120, 260);
-        MoveWindow(btn_reset_filter, rx + rw - 6 - btn_rst_w, tb_y, btn_rst_w, tb_h, TRUE);
-        MoveWindow(edit_task_search, rx + rw - 6 - btn_rst_w - 8 - srch_w, act_y + 14, srch_w, 26, TRUE);
+        int srch_w = std::clamp(rw - (ax - rx) - w_rst - 22, 120, 260);
+        MoveWindow(btn_reset_filter, rx + rw - 6 - w_rst, tb_y, w_rst, tb_h, TRUE);
+        MoveWindow(edit_task_search, rx + rw - 6 - w_rst - 8 - srch_w, act_y + 14, srch_w, 26, TRUE);
 
         int table_y = act_y + TOOLBAR_H + 10;
         int rem_h = std::max(160, (ry + rh) - table_y);
@@ -1506,22 +1530,30 @@ struct MainApp {
         MoveWindow(edit_task_detail, rx, lower_y, left_col_w, det_h, TRUE);
         MoveWindow(lv_runs, rx, lower_y + det_h + 8, left_col_w, std::max(44, lower_h - det_h - 8), TRUE);
         MoveWindow(edit_run_logs, right_col_x, lower_y, right_col_w, lower_h, TRUE);
-        MoveWindow(btn_save_log, rx + rw - 104, lower_y - 24, 104, 22, TRUE);
+        int w_savelog = std::max(96, 13 + 5 + measure_text_px(L"Guardar log", font_tb) + 18);
+        MoveWindow(btn_save_log, rx + rw - w_savelog, lower_y - 24, w_savelog, 22, TRUE);
 
-        // ViewMode::Explorer (responsive flat toolbar strip)
-        const int w_ref = 68, w_new = 88, w_diff = 68, w_mnt = 74, w_open = 58, w_rsel = 72, w_rall = 88;
+        // ViewMode::Explorer (responsive flat toolbar strip, dynamically sized labels)
+        const int w_ref = measure_tb_btn_w(btn_exp_refresh, false);
+        const int w_enew = measure_tb_btn_w(btn_exp_newrepo, true);
+        const int w_diff = measure_tb_btn_w(btn_exp_diff, false);
+        const int w_mnt = std::max(58, std::max(measure_text_px(L"Montar", font_tb_bold), measure_text_px(L"Desmontar", font_tb_bold)) + 20);
+        const int w_open = measure_tb_btn_w(btn_exp_open, false);
+        const int w_rsel = measure_tb_btn_w(btn_exp_restore_sel, false);
+        const int w_rall = measure_tb_btn_w(btn_exp_restore_all, false);
         const int right_total = w_diff + 2 + w_mnt + 2 + w_open + 2 + w_rsel + 2 + w_rall;
+        const int single_row_min_w = 10 + 140 + 8 + w_ref + 2 + w_enew + 14 + right_total + 8;
         int py = ry + TOOLBAR_H + 10;
 
-        if (rw >= 716) {
+        if (rw >= single_row_min_w) {
             exp_tb_rc = RECT{rx, ry, rx + rw, ry + TOOLBAR_H};
             int r_start = rx + rw - 8 - right_total;
             exp_tb_div_x = r_start - 7;
             int left_max_right = exp_tb_div_x - 6;
-            int cb_w = std::clamp(left_max_right - (rx + 10) - 8 - w_ref - 2 - w_new, 130, 260);
+            int cb_w = std::clamp(left_max_right - (rx + 10) - 8 - w_ref - 2 - w_enew, 140, 260);
             MoveWindow(cb_exp_repo, rx + 10, ry + 15, cb_w, 200, TRUE);
             MoveWindow(btn_exp_refresh, rx + 10 + cb_w + 8, ry + 3, w_ref, 48, TRUE);
-            MoveWindow(btn_exp_newrepo, rx + 10 + cb_w + 8 + w_ref + 2, ry + 3, w_new, 48, TRUE);
+            MoveWindow(btn_exp_newrepo, rx + 10 + cb_w + 8 + w_ref + 2, ry + 3, w_enew, 48, TRUE);
 
             int ex = r_start;
             MoveWindow(btn_exp_diff, ex, ry + 3, w_diff, 48, TRUE); ex += w_diff + 2;
@@ -1532,10 +1564,10 @@ struct MainApp {
         } else {
             exp_tb_rc = RECT{rx, ry, rx + rw, ry + 94};
             exp_tb_div_x = 0;
-            int cb_w = std::max(120, rw - 20 - 8 - w_ref - 2 - w_new);
+            int cb_w = std::max(120, rw - 20 - 8 - w_ref - 2 - w_enew);
             MoveWindow(cb_exp_repo, rx + 10, ry + 12, cb_w, 200, TRUE);
             MoveWindow(btn_exp_refresh, rx + 10 + cb_w + 8, ry + 3, w_ref, 44, TRUE);
-            MoveWindow(btn_exp_newrepo, rx + 10 + cb_w + 8 + w_ref + 2, ry + 3, w_new, 44, TRUE);
+            MoveWindow(btn_exp_newrepo, rx + 10 + cb_w + 8 + w_ref + 2, ry + 3, w_enew, 44, TRUE);
 
             int ex = rx + 6;
             int ry2 = ry + 48;
@@ -1554,22 +1586,46 @@ struct MainApp {
         exp_area_h = ph;
         layout_explorer_panes();
 
-        // ViewMode::Destinations
-        dest_tb_rc = RECT{rx, ry, rx + rw, ry + TOOLBAR_H};
-        int dx = rx + 6;
-        int dy = ry + 3;
-        int dh = 48;
-        MoveWindow(btn_dest_new, dx, dy, 88, dh, TRUE); dx += 90;
-        dest_tb_divs[0] = dx + 5; dx += 11;
-        MoveWindow(btn_dest_check, dx, dy, 70, dh, TRUE); dx += 72;
-        MoveWindow(btn_dest_check_sample, dx, dy, 84, dh, TRUE); dx += 86;
-        MoveWindow(btn_dest_compact, dx, dy, 76, dh, TRUE); dx += 78;
-        dest_tb_divs[1] = dx + 5; dx += 11;
-        MoveWindow(btn_dest_key, dx, dy, 86, dh, TRUE); dx += 88;
-        MoveWindow(btn_dest_net, dx, dy, 78, dh, TRUE); dx += 80;
-        dest_tb_divs[2] = dx + 5; dx += 11;
-        MoveWindow(btn_dest_del, dx, dy, 64, dh, TRUE);
-        MoveWindow(lv_dests, rx, ry + TOOLBAR_H + 10, rw, rh - (TOOLBAR_H + 10), TRUE);
+        // ViewMode::Destinations (responsive, dynamically sized labels)
+        const int w_dnew = measure_tb_btn_w(btn_dest_new, true);
+        const int w_dchk = measure_tb_btn_w(btn_dest_check, false);
+        const int w_dsmp = measure_tb_btn_w(btn_dest_check_sample, false);
+        const int w_dcmp = measure_tb_btn_w(btn_dest_compact, false);
+        const int w_dkey = measure_tb_btn_w(btn_dest_key, false);
+        const int w_dnet = measure_tb_btn_w(btn_dest_net, false);
+        const int w_ddel = measure_tb_btn_w(btn_dest_del, true);
+        const int dest_1row_w = 6 + w_dnew + 2 + 11 + w_dchk + 2 + w_dsmp + 2 + w_dcmp + 2 + 11 + w_dkey + 2 + w_dnet + 2 + 11 + w_ddel + 6;
+
+        if (rw >= dest_1row_w) {
+            dest_tb_rc = RECT{rx, ry, rx + rw, ry + TOOLBAR_H};
+            int dx = rx + 6;
+            int dy = ry + 3;
+            int dh = 48;
+            MoveWindow(btn_dest_new, dx, dy, w_dnew, dh, TRUE); dx += w_dnew + 2;
+            dest_tb_divs[0] = dx + 5; dx += 11;
+            MoveWindow(btn_dest_check, dx, dy, w_dchk, dh, TRUE); dx += w_dchk + 2;
+            MoveWindow(btn_dest_check_sample, dx, dy, w_dsmp, dh, TRUE); dx += w_dsmp + 2;
+            MoveWindow(btn_dest_compact, dx, dy, w_dcmp, dh, TRUE); dx += w_dcmp + 2;
+            dest_tb_divs[1] = dx + 5; dx += 11;
+            MoveWindow(btn_dest_key, dx, dy, w_dkey, dh, TRUE); dx += w_dkey + 2;
+            MoveWindow(btn_dest_net, dx, dy, w_dnet, dh, TRUE); dx += w_dnet + 2;
+            dest_tb_divs[2] = dx + 5; dx += 11;
+            MoveWindow(btn_dest_del, dx, dy, w_ddel, dh, TRUE);
+            MoveWindow(lv_dests, rx, ry + TOOLBAR_H + 10, rw, rh - (TOOLBAR_H + 10), TRUE);
+        } else {
+            dest_tb_rc = RECT{rx, ry, rx + rw, ry + 94};
+            dest_tb_divs[0] = dest_tb_divs[1] = dest_tb_divs[2] = 0;
+            int dx1 = rx + 6;
+            MoveWindow(btn_dest_new, dx1, ry + 3, w_dnew, 44, TRUE); dx1 += w_dnew + 2;
+            MoveWindow(btn_dest_check, dx1, ry + 3, w_dchk, 44, TRUE); dx1 += w_dchk + 2;
+            MoveWindow(btn_dest_check_sample, dx1, ry + 3, w_dsmp, 44, TRUE); dx1 += w_dsmp + 2;
+            MoveWindow(btn_dest_compact, dx1, ry + 3, w_dcmp, 44, TRUE);
+            int dx2 = rx + 6;
+            MoveWindow(btn_dest_key, dx2, ry + 48, w_dkey, 43, TRUE); dx2 += w_dkey + 2;
+            MoveWindow(btn_dest_net, dx2, ry + 48, w_dnet, 43, TRUE); dx2 += w_dnet + 2;
+            MoveWindow(btn_dest_del, dx2, ry + 48, w_ddel, 43, TRUE);
+            MoveWindow(lv_dests, rx, ry + 104, rw, std::max(60, rh - 104), TRUE);
+        }
 
         InvalidateRect(hwnd, nullptr, FALSE);
     }
@@ -1738,8 +1794,6 @@ struct MainApp {
 
     void refresh_autostart_button() {
         autostart_enabled = aoni::gui::get_autostart();
-        SetWindowTextW(btn_autostart, autostart_enabled ? L"☑ Inicio automático" : L"☐ Inicio automático");
-        InvalidateRect(btn_autostart, nullptr, FALSE);
     }
 
     void setup_tray() {
@@ -2111,11 +2165,9 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 active_tab = (app->view_mode == ViewMode::Dashboard && app->task_filter == TaskFilter::Scheduled);
             } else if (id == ID_BTN_SERVICE) {
                 var = app->service_running_cached ? FlatBtnVariant::TopBarPrimary : FlatBtnVariant::TopBarGhost;
-            } else if (id == ID_BTN_THEME) {
-                aoni::gui::paint_theme_toggle_button(*dis, app->pal, app->dark_mode, app->font_ui);
+            } else if (id == ID_BTN_OPTIONS) {
+                aoni::gui::paint_topbar_icon_button(*dis, app->pal, UiIcon::Settings);
                 return TRUE;
-            } else if (id == ID_BTN_AUTOSTART) {
-                var = FlatBtnVariant::TopBarGhost;
             }
             aoni::gui::paint_flat_button(*dis, app->pal, var, active_tab, app->font_ui, app->font_bold);
             return TRUE;
@@ -2403,13 +2455,38 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (id == ID_TRAY_QUIT) {
                 app->allow_exit = true;
                 DestroyWindow(hwnd);
-            } else if (id == ID_BTN_AUTOSTART) {
-                bool want = !app->autostart_enabled;
-                if (aoni::gui::set_autostart(want)) {
-                    app->autostart_enabled = want;
-                    SetWindowTextW(app->btn_autostart, want ? L"☑ Inicio automático" : L"☐ Inicio automático");
-                    InvalidateRect(app->btn_autostart, nullptr, FALSE);
-                    app->set_status(want ? "Inicio automático con Windows activado." : "Inicio automático desactivado.");
+            } else if (id == ID_BTN_OPTIONS) {
+                const bool svc_mode = aoni::is_service_installed();
+                app->autostart_enabled = aoni::gui::get_autostart();
+                if (auto res = aoni::gui::show_options_dialog(
+                        hwnd, app->font_ui, app->dark_mode, app->autostart_enabled, svc_mode)) {
+                    std::string status_msg = "Opciones guardadas.";
+                    if (res->dark_mode != app->dark_mode) {
+                        aoni::gui::set_dark_mode(res->dark_mode);
+                        app->apply_theme(res->dark_mode);
+                    }
+                    if (res->autostart != app->autostart_enabled) {
+                        if (aoni::gui::set_autostart(res->autostart)) {
+                            app->autostart_enabled = res->autostart;
+                            status_msg = res->autostart
+                                ? "Opciones guardadas · Inicio automático activado."
+                                : "Opciones guardadas · Inicio automático desactivado.";
+                        } else {
+                            status_msg = "No se pudo cambiar el inicio automático (verificá permisos).";
+                        }
+                    }
+                    if (res->reset_explorer_panes) {
+                        app->exp_snap_w_pref = 0;
+                        app->exp_prev_w_pref = 0;
+                        aoni::gui::set_explorer_pane_widths(0, 0);
+                        app->layout_explorer_panes();
+                        if (app->view_mode == ViewMode::Explorer) {
+                            RECT area{app->exp_area_x, app->exp_area_y, app->exp_area_x + app->exp_area_w, app->exp_area_y + app->exp_area_h};
+                            InvalidateRect(hwnd, &area, FALSE);
+                        }
+                        status_msg = "Paneles del Explorador restablecidos.";
+                    }
+                    app->set_status(status_msg);
                 }
             } else if (id == ID_BTN_TASK_NEW) {
                 auto outcome = aoni::gui::show_task_editor_dialog(
@@ -3131,8 +3208,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.service_running_cached = aoni::is_service_running();
     app.btn_service = make_btn(app.service_running_cached ? L"● Servicio activo" : L"Servicio", ID_BTN_SERVICE, WS_VISIBLE);
     app.autostart_enabled = aoni::gui::get_autostart();
-    app.btn_autostart = make_btn(app.autostart_enabled ? L"☑ Inicio automático" : L"☐ Inicio automático", ID_BTN_AUTOSTART, WS_VISIBLE);
-    app.btn_theme = make_btn(L"Oscuro", ID_BTN_THEME, WS_VISIBLE);
+    app.btn_options = make_btn(L"", ID_BTN_OPTIONS, WS_VISIBLE);
 
     // 2. Left Dark Sidebar Navigation
     app.btn_nav_dash = make_btn(L"Panel de tareas", ID_BTN_NAV_DASH, WS_VISIBLE);
@@ -3195,7 +3271,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
     app.btn_exp_mount = make_btn(L"Montar", ID_BTN_EXP_MOUNT);
     app.btn_exp_open = make_btn(L"Abrir", ID_BTN_EXP_OPEN);
     app.btn_exp_restore_sel = make_btn(L"Restaurar", ID_BTN_EXP_RESTORE_SEL);
-    app.btn_exp_restore_all = make_btn(L"Todo", ID_BTN_EXP_RESTORE_ALL);
+    app.btn_exp_restore_all = make_btn(L"Restaurar todo", ID_BTN_EXP_RESTORE_ALL);
 
     app.lv_exp_snaps = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0, 0, 10, 10, app.hwnd, reinterpret_cast<HMENU>(ID_LV_EXP_SNAPS), hinst, nullptr);
     ListView_SetExtendedListViewStyle(app.lv_exp_snaps, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
@@ -3300,6 +3376,9 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR cmdline, int show_cmd) {
         add_tip(app.btn_dest_key, L"Ver o copiar la Recovery Key del destino");
         add_tip(app.btn_dest_net, L"Configurar credenciales de usuario de red (SMB)");
         add_tip(app.btn_dest_del, L"Quitar destino de la lista (no borra los archivos)");
+
+        add_tip(app.btn_service, L"Ver estado o configurar el Servicio de Windows");
+        add_tip(app.btn_options, L"Opciones (tema, inicio automático e interfaz)");
     }
 
     app.sync_tray();

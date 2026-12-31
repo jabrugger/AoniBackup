@@ -1938,4 +1938,109 @@ std::optional<RestoreDialogResult> show_restore_options_dialog(
     return st.result;
 }
 
+namespace {
+
+struct OptionsDlgState {
+    HWND rb_light = nullptr;
+    HWND rb_dark = nullptr;
+    HWND chk_autostart = nullptr;
+    HWND chk_reset_panes = nullptr;
+    OptionsDialogResult result;
+    bool accepted = false;
+    bool running = true;
+};
+
+LRESULT CALLBACK options_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<OptionsDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_COMMAND: {
+            int id = LOWORD(wp);
+            if (id == IDOK && st) {
+                st->result.dark_mode = (SendMessageW(st->rb_dark, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                st->result.autostart = (SendMessageW(st->chk_autostart, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                st->result.reset_explorer_panes = (SendMessageW(st->chk_reset_panes, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                st->accepted = true;
+                st->running = false;
+                return 0;
+            }
+            if (id == IDCANCEL && st) {
+                st->running = false;
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            if (st) st->running = false;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+std::optional<OptionsDialogResult> show_options_dialog(
+    HWND owner,
+    HFONT font,
+    bool current_dark_mode,
+    bool current_autostart,
+    bool service_mode) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = options_dlg_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"AoniOptionsDlg";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+
+    OptionsDlgState st;
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, L"AoniOptionsDlg", L"Opciones — AoniBackup",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        0, 0, 490, 326, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
+
+    CreateWindowW(L"STATIC", L"Apariencia", WS_CHILD | WS_VISIBLE, 18, 16, 440, 18, dlg, nullptr, nullptr, nullptr);
+    st.rb_light = CreateWindowW(
+        L"BUTTON", L"Tema claro",
+        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP,
+        28, 38, 320, 22, dlg, reinterpret_cast<HMENU>(601), nullptr, nullptr);
+    st.rb_dark = CreateWindowW(
+        L"BUTTON", L"Tema oscuro (atajo rápido: Ctrl+D)",
+        WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_TABSTOP,
+        28, 62, 380, 22, dlg, reinterpret_cast<HMENU>(602), nullptr, nullptr);
+    SendMessageW(current_dark_mode ? st.rb_dark : st.rb_light, BM_SETCHECK, BST_CHECKED, 0);
+
+    CreateWindowW(L"STATIC", L"Inicio con Windows", WS_CHILD | WS_VISIBLE, 18, 98, 440, 18, dlg, nullptr, nullptr, nullptr);
+    st.chk_autostart = CreateWindowW(
+        L"BUTTON", L"Iniciar automáticamente con Windows",
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+        28, 120, 410, 22, dlg, reinterpret_cast<HMENU>(603), nullptr, nullptr);
+    SendMessageW(st.chk_autostart, BM_SETCHECK, current_autostart ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    const wchar_t* autostart_desc = service_mode
+        ? L"En modo Servicio, los respaldos ya corren siempre con Windows. Esta opción inicia el monitor en la bandeja al abrir sesión para ver el estado y recibir notificaciones."
+        : L"En modo Aplicación, inicia AoniBackup minimizado en la bandeja al abrir sesión para ejecutar los respaldos programados.";
+    CreateWindowW(L"STATIC", autostart_desc, WS_CHILD | WS_VISIBLE, 46, 146, 410, 44, dlg, nullptr, nullptr, nullptr);
+
+    CreateWindowW(L"STATIC", L"Interfaz", WS_CHILD | WS_VISIBLE, 18, 200, 440, 18, dlg, nullptr, nullptr, nullptr);
+    st.chk_reset_panes = CreateWindowW(
+        L"BUTTON", L"Restablecer anchos de paneles del Explorador",
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+        28, 222, 410, 22, dlg, reinterpret_cast<HMENU>(604), nullptr, nullptr);
+
+    CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 258, 256, 98, 28, dlg, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
+    CreateWindowW(L"BUTTON", L"Guardar", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, 366, 256, 98, 28, dlg, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
+
+    set_font_all(dlg, font);
+    center_window(dlg, owner);
+    run_modal_loop(dlg, owner, st.running);
+
+    if (!st.accepted) return std::nullopt;
+    return st.result;
+}
+
 } // namespace aoni::gui
