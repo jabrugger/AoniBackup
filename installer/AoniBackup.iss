@@ -3,7 +3,7 @@
 ; Override version: ISCC.exe /DMyAppVersion=0.2.0 installer\AoniBackup.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.8"
+  #define MyAppVersion "0.1.9"
 #endif
 
 #define MyAppName "AoniBackup"
