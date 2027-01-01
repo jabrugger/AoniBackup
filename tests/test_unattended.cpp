@@ -7,6 +7,7 @@
 #include "core/service.hpp"
 
 #include <sqlite3.h>
+#include <tlhelp32.h>
 
 #include <atomic>
 #include <chrono>
@@ -51,6 +52,30 @@ bool wait_until(const std::function<bool()>& ready, int seconds) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     return false;
+}
+
+/// A lock file under its final name, which the engine gives it once it is completely written.
+bool has_written_lock(const fs::path& locks) {
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(locks, ec)) {
+        if (e.path().filename().wstring().size() == 64) return true;
+    }
+    return false;
+}
+
+HANDLE open_child_process(const wchar_t* exe_name) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return nullptr;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    HANDLE found = nullptr;
+    for (BOOL more = Process32FirstW(snap, &entry); more && !found; more = Process32NextW(snap, &entry)) {
+        if (entry.th32ParentProcessID == GetCurrentProcessId() && _wcsicmp(entry.szExeFile, exe_name) == 0) {
+            found = OpenProcess(SYNCHRONIZE, FALSE, entry.th32ProcessID);
+        }
+    }
+    CloseHandle(snap);
+    return found;
 }
 
 } // namespace
@@ -126,6 +151,43 @@ TEST_CASE("verification and hooks can be cancelled, and leave no lock behind") {
     const auto out = aoni::run_hook(hook, {}, &cancel);
     CHECK(out.status == aoni::HookStatus::Cancelled);
     CHECK(out.duration_ms < 5000);
+
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+}
+
+TEST_CASE("cancelling removes the lock even while the engine's process still looks alive") {
+    const auto tmp = make_temp_dir("cancel_held");
+    fs::create_directories(tmp / L"src");
+    write_random(tmp / L"src" / L"datos.bin", 64);
+    const auto key = aoni::generate_recovery_key();
+    aoni::AoniRepo::init(u8(tmp / L"repo"), key, 1);
+    auto repo = aoni::AoniRepo::open(u8(tmp / L"repo"), key, 1);
+    (void)repo->backup({u8(tmp / L"src")}, {}, {}, "T", "T");
+
+    // What a kill in the middle of writing a lock leaves behind.
+    const auto half_written = tmp / L"repo" / L"locks" / (std::string(64, '0') + "-tmp-1");
+
+    // An open handle keeps the killed process and its id around, as an antivirus may do. The engine
+    // then takes its lock for a live one.
+    HANDLE process = nullptr;
+    std::atomic<bool> cancel{false}, done{false};
+    std::thread canceller([&]() {
+        wait_until([&]() {
+            if (done.load()) return true;
+            if (!has_written_lock(tmp / L"repo" / L"locks")) return false;
+            process = open_child_process(L"restic.exe");
+            return process != nullptr;
+        }, 20);
+        std::ofstream(half_written) << "a medias";
+        cancel = true;
+    });
+    CHECK_THROWS_AS((void)repo->check_data_part(1, 1, &cancel), aoni::BackupCancelledError);
+    done = true;
+    canceller.join();
+    CHECK(process != nullptr);
+    CHECK(fs::is_empty(tmp / L"repo" / L"locks"));
+    if (process) CloseHandle(process);
 
     std::error_code ec;
     fs::remove_all(tmp, ec);

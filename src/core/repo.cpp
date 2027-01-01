@@ -183,7 +183,8 @@ EngineExecResult run_engine_once(
     const std::vector<std::string>& args,
     const std::function<bool(const char*, size_t)>& on_stdout_chunk = nullptr,
     std::atomic<bool>* cancel_flag = nullptr,
-    const std::string& from_password = "") {
+    const std::string& from_password = "",
+    const std::function<void(uint32_t)>& release_locks_of_cancelled = nullptr) {
     fs::path exe = AoniRepo::engine_exe_path();
     std::wstring cmdline = quote_win_arg(exe.wstring());
     for (const auto& a : args) {
@@ -341,15 +342,20 @@ EngineExecResult run_engine_once(
     if (cancel_thread.joinable()) cancel_thread.join();
 
     CloseHandle(out_r);
-    WaitForSingleObject(pi.hProcess, 5000);
+    // A killed process can take a while to end, and its lock must not be touched before that.
+    const bool exited =
+        WaitForSingleObject(pi.hProcess, cancelled.load() ? 30000 : 5000) == WAIT_OBJECT_0;
     DWORD exit_code = 1;
     GetExitCodeProcess(pi.hProcess, &exit_code);
-    CloseHandle(pi.hProcess);
     if (err_thread.joinable()) err_thread.join();
 
     if (cancelled.load(std::memory_order_relaxed)) {
+        // Before closing the handle, so that no other process can have taken the id yet.
+        if (exited && release_locks_of_cancelled) release_locks_of_cancelled(pi.dwProcessId);
+        CloseHandle(pi.hProcess);
         throw BackupCancelledError();
     }
+    CloseHandle(pi.hProcess);
 
     res.exit_code = exit_code;
     res.stderr_data = trim_ws(std::move(err_buf));
@@ -357,7 +363,7 @@ EngineExecResult run_engine_once(
     return res;
 }
 
-void release_stale_locks(const std::string& repo_path, const std::string& password);
+void release_stale_locks(const std::string& repo_path, const std::string& password, uint32_t killed_pid = 0);
 
 /// Runs the engine and recovers from the locks that a killed process leaves behind: when the
 /// repository is locked, stale locks are released and the command waits for the live ones.
@@ -368,23 +374,18 @@ EngineExecResult run_engine_raw(
     const std::function<bool(const char*, size_t)>& on_stdout_chunk = nullptr,
     std::atomic<bool>* cancel_flag = nullptr,
     const std::string& from_password = "",
-    const std::function<void()>& release_other_locks = nullptr) {
-    auto release = [&]() {
-        try { release_stale_locks(repo_path, password); } catch (const std::exception&) {}
-        if (release_other_locks) release_other_locks();
+    const std::function<void(uint32_t)>& release_other_locks = nullptr) {
+    auto release = [&](uint32_t killed_pid) {
+        try { release_stale_locks(repo_path, password, killed_pid); } catch (const std::exception&) {}
+        if (release_other_locks) release_other_locks(killed_pid);
     };
     auto run = [&](const std::vector<std::string>& a) {
-        try {
-            return run_engine_once(repo_path, password, a, on_stdout_chunk, cancel_flag, from_password);
-        } catch (const BackupCancelledError&) {
-            // The killed process left its lock, and other computers cannot tell that it is stale.
-            release();
-            throw;
-        }
+        // A killed process leaves its lock, and other computers cannot tell that it is stale.
+        return run_engine_once(repo_path, password, a, on_stdout_chunk, cancel_flag, from_password, release);
     };
     auto res = run(args);
     if (res.exit_code != ENGINE_EXIT_LOCKED) return res;
-    release();
+    release(0);
 
     // Only cancellable commands may wait long for another computer.
     std::vector<std::string> retry = {"--retry-lock", cancel_flag ? "10m" : "1m"};
@@ -813,9 +814,11 @@ void AoniRepo::init(
     }
     auto res = run_engine_raw(
         repo_path, password, args, nullptr, nullptr, same_chunks_as ? same_chunks_as->password_ : "",
-        [&]() {
+        [&](uint32_t killed_pid) {
             if (!same_chunks_as) return;
-            try { same_chunks_as->unlock_stale_locks(); } catch (const std::exception&) {}
+            try {
+                release_stale_locks(same_chunks_as->repo_path_, same_chunks_as->password_, killed_pid);
+            } catch (const std::exception&) {}
         });
     if (res.exit_code != 0) {
         throw std::runtime_error(
@@ -895,15 +898,40 @@ std::vector<RepoLockInfo> read_locks(const std::string& repo_path, const std::st
     return out;
 }
 
+bool held_by_this_computer(const RepoLockInfo& lock) {
+    wchar_t host[256]{};
+    DWORD host_len = 256;
+    return GetComputerNameExW(ComputerNamePhysicalDnsHostname, host, &host_len) &&
+           to_lower_w(host) == to_lower_w(utf8_to_wide(lock.hostname));
+}
+
+// The engine writes a lock under a temporary name and then renames it. A kill in between leaves a
+// file that it neither lists nor removes. A live writer renames it at once and holds it open until
+// then, which makes the removal fail; if it still lost the file, the engine writes it again.
+void remove_abandoned_temp_locks(const fs::path& locks_dir) {
+    std::vector<fs::path> found;
+    std::error_code ec;
+    for (fs::directory_iterator it(locks_dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().filename().wstring().find(L"-tmp-") != std::wstring::npos) found.push_back(it->path());
+    }
+    if (found.empty()) return;
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    for (const auto& file : found) fs::remove(file, ec);
+}
+
+void remove_lock_file(const fs::path& file) {
+    SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_NORMAL); // the engine writes them read-only
+    // An antivirus that is scanning the new file holds it for a moment.
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        if (DeleteFileW(file.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
+
 // The engine takes a process it may not open for a dead one, so an unprivileged `unlock` would
 // remove the lock of a backup that the service is running right now.
 bool held_by_inaccessible_process(const RepoLockInfo& lock) {
-    wchar_t host[256]{};
-    DWORD host_len = 256;
-    if (!GetComputerNameExW(ComputerNamePhysicalDnsHostname, host, &host_len) ||
-        to_lower_w(host) != to_lower_w(utf8_to_wide(lock.hostname))) {
-        return false;
-    }
+    if (!held_by_this_computer(lock)) return false;
     if (now_unix_secs() - lock.created_unix > 30 * 60) return false; // stale by age for the engine
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, lock.pid);
     if (process) {
@@ -913,8 +941,20 @@ bool held_by_inaccessible_process(const RepoLockInfo& lock) {
     return GetLastError() == ERROR_ACCESS_DENIED;
 }
 
-void release_stale_locks(const std::string& repo_path, const std::string& password) {
-    const auto locks = read_locks(repo_path, password);
+// `killed_pid` is an engine process that we ended and that has already exited. Its locks are removed
+// here: the engine's `unlock` keeps them while anything still holds a handle to the process, or once
+// Windows has given its id to another one, which can be the `unlock` itself.
+void release_stale_locks(const std::string& repo_path, const std::string& password, uint32_t killed_pid) {
+    const fs::path locks_dir = fs::path(utf8_to_wide(repo_path)) / L"locks";
+    if (killed_pid) remove_abandoned_temp_locks(locks_dir);
+    auto locks = read_locks(repo_path, password);
+    if (killed_pid) {
+        std::erase_if(locks, [&](const RepoLockInfo& lock) {
+            if (lock.pid != killed_pid || !held_by_this_computer(lock)) return false;
+            remove_lock_file(locks_dir / utf8_to_wide(lock.id));
+            return true;
+        });
+    }
     if (locks.empty() || std::any_of(locks.begin(), locks.end(), held_by_inaccessible_process)) return;
     auto res = run_engine_once(repo_path, password, {"unlock"});
     if (res.exit_code != 0) {
@@ -1578,8 +1618,10 @@ void AoniRepo::copy_snapshot_from(
     auto res = run_engine_raw(
         repo_path_, password_, {"copy", "--from-repo", source.repo_path_, snapshot_id},
         nullptr, cancel_flag, source.password_,
-        [&source]() {
-            try { source.unlock_stale_locks(); } catch (const std::exception&) {}
+        [&source](uint32_t killed_pid) {
+            try {
+                release_stale_locks(source.repo_path_, source.password_, killed_pid);
+            } catch (const std::exception&) {}
         });
     if (res.exit_code != 0 || res.aborted_by_callback) {
         throw std::runtime_error(engine_error("No se pudo copiar el snapshot", res));
