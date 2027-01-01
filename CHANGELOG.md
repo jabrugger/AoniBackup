@@ -4,7 +4,12 @@
 
 ## Español
 
-### 0.2.0-beta (sin publicar)
+### 0.2.1-beta (2027-01-01)
+
+- Cancelar un respaldo, una verificación o detener el servicio ya no deja bloqueos en el repositorio, tampoco si el motor murió mientras escribía uno.
+- `fetch_engine.ps1` descarga el motor sin usar la API de GitHub, con la misma verificación SHA-256.
+
+### 0.2.0-beta (2026-12-31)
 
 Primera versión pública.
 
@@ -30,7 +35,12 @@ Primera versión pública.
 
 ## English
 
-### 0.2.0-beta (unreleased)
+### 0.2.1-beta (2027-01-01)
+
+- Cancelling a backup or a check, or stopping the service, no longer leaves locks in the repository, even if the engine died while writing one.
+- `fetch_engine.ps1` downloads the engine without the GitHub API, with the same SHA-256 verification.
+
+### 0.2.0-beta (2026-12-31)
 
 First public version.
 

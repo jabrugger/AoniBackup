@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(AoniBackup VERSION 0.2.0 LANGUAGES C CXX)
+project(AoniBackup VERSION 0.2.1 LANGUAGES C CXX)
 # Maturity label shown after the version ("-beta", "-rc", empty for a final release).
 # installer/AoniBackup.iss repeats the full version.
 set(AONI_VERSION_LABEL "-beta")
