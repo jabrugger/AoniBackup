@@ -9,7 +9,7 @@
   <a href="README.md">Español</a> · <a href="https://ideaworks.com.ar/software/aonibackup/">Product page</a> · <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-> **Status: Beta (0.2.0-beta).** It backs up and restores, but it has little real-world mileage and service mode has not been tested end to end. Do not use it as the only copy of data you cannot lose. See [limitations](#limitations).
+> **Status: Beta (0.2.1-beta).** It backs up and restores, but it has little real-world mileage and service mode has not been tested end to end. Do not use it as the only copy of data you cannot lose. See [limitations](#limitations).
 
 ![Task panel with sample data](docs/img/panel.png)
 
@@ -45,7 +45,7 @@ Requirements: 64-bit Windows 10 or 11.
 2. Compare its SHA-256 with the one published in the release:
 
 ```powershell
-Get-FileHash .\AoniBackup-0.2.0-beta-Setup.exe -Algorithm SHA256
+Get-FileHash .\AoniBackup-0.2.1-beta-Setup.exe -Algorithm SHA256
 ```
 
 3. Run it. The binaries are not signed, so Windows SmartScreen may warn you.

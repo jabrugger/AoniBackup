@@ -4,7 +4,7 @@
 
 ---
 
-## 1. Tamaños (Release x64, 0.2.0-beta)
+## 1. Tamaños (Release x64, 0.2.1-beta)
 
 | Archivo | Tamaño aproximado |
 |---|---|
